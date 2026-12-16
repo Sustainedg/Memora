@@ -233,6 +233,10 @@ async def _ensure_api_server(home: Path, data_root: Path) -> dict[str, object]:
                 and response.json().get("info", {}).get("title") == "Basic Memory API"
             ):
                 return {"running": True, "url": url}
+    process = _api_processes.pop(home, None)
+    if process is not None and process.returncode is None:
+        process.terminate()
+        await process.wait()
     return {
         "running": False,
         "reason": "Basic Memory API did not start; inspect its workspace log",
