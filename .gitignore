@@ -5,3 +5,7 @@ __pycache__/
 .ruff_cache/
 platform-data/
 .verification/
+
+frontend/node_modules/
+frontend/dist/
+frontend/tsconfig.tsbuildinfo

@@ -25,5 +25,8 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/basic_memory_platform"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"frontend/dist" = "basic_memory_platform/frontend"
+
 [tool.ruff.lint]
 ignore = ["B008"]

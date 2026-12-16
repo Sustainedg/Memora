@@ -47,3 +47,20 @@ The dashboard includes an embedding setup panel (FastEmbed or OpenAI-compatible 
 a live provider connection test, note/storage/vector summaries, and up to five Markdown
 previews. API keys are returned only as a configured/not-configured state; leaving the
 key input empty preserves a saved key. The `clear_api_key` setup field removes it.
+
+## Web interface development
+
+The independently built TypeScript/Vite frontend lives in `frontend/` and is served
+by the FastAPI application from the packaged static assets. For local development:
+
+```powershell
+cd frontend
+corepack enable
+pnpm install --frozen-lockfile
+pnpm dev
+```
+
+The Vite development server uses the same origin for API requests by default; run the
+platform on port 8787 and configure a proxy in `vite.config.ts` when developing the UI.
+Build assets with `pnpm build` from `frontend/`. Docker builds the frontend and Python
+application in separate stages.

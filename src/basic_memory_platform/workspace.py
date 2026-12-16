@@ -1,9 +1,12 @@
 """Read-only views over each user's isolated Basic Memory data files."""
 
 import asyncio
+import re
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+
+WIKILINK = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]")
 
 
 def _summary(home: Path) -> dict[str, object]:
@@ -105,3 +108,39 @@ async def workspace_summary(home: Path) -> dict[str, object]:
             finally:
                 await connection.close()
     return summary
+
+
+def _graph(home: Path) -> dict[str, list[dict[str, object]]]:
+    """Build a workspace-local graph from Markdown files and Obsidian wikilinks."""
+    notes_dir = home / "notes"
+    if not notes_dir.is_dir():
+        return {"nodes": [], "edges": []}
+    safe_root = notes_dir.resolve()
+    files = [
+        path for path in notes_dir.rglob("*.md")
+        if not path.is_symlink() and path.resolve().is_relative_to(safe_root)
+    ]
+    by_title = {path.stem.casefold(): path for path in files}
+    by_path = {path.relative_to(notes_dir).with_suffix("").as_posix().casefold(): path for path in files}
+    nodes = []
+    edges = set()
+    for path in files:
+        relative = path.relative_to(notes_dir).as_posix()
+        source = relative[:-3]
+        content = path.read_text("utf-8", errors="replace")
+        nodes.append({"id": relative, "title": path.stem, "path": relative, "links": 0})
+        for target in WIKILINK.findall(content):
+            destination = by_path.get(target.strip().casefold()) or by_title.get(target.strip().casefold())
+            if destination:
+                edges.add((relative, destination.relative_to(notes_dir).as_posix()))
+    counts = {node["id"]: 0 for node in nodes}
+    for source, target in edges:
+        counts[source] += 1
+        counts[target] += 1
+    for node in nodes:
+        node["links"] = counts[node["id"]]
+    return {"nodes": nodes, "edges": [{"source": s, "target": t} for s, t in sorted(edges)]}
+
+
+async def workspace_graph(home: Path) -> dict[str, list[dict[str, object]]]:
+    return await asyncio.to_thread(_graph, home)

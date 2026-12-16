@@ -1,0 +1,9 @@
+{
+  "name": "basic-memory-platform-ui",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {"dev": "vite --host 0.0.0.0", "build": "tsc -b && vite build", "check": "tsc -b"},
+  "dependencies": {"d3": "^7.9.0", "marked": "^15.0.7", "dompurify": "^3.2.4"},
+  "devDependencies": {"@types/d3": "^7.4.3", "typescript": "~5.7.2", "vite": "^6.1.0"}
+}

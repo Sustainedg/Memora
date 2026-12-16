@@ -1,6 +1,7 @@
 """Standalone control plane; Basic Memory is managed as an external package."""
 
 import asyncio
+import hashlib
 import json
 import os
 from contextlib import asynccontextmanager
@@ -11,7 +12,7 @@ from uuid import uuid4
 import httpx
 import jwt
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import FileResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pwdlib import PasswordHash
 from pydantic import BaseModel, EmailStr, Field
@@ -144,22 +145,80 @@ class EmbeddingSettings(BaseModel):
     clear_api_key: bool = False
 
 
+class NoteWrite(BaseModel):
+    content: str = Field(max_length=2_000_000)
+    expected_sha256: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
+
+
+WORKSPACE_SETTING_DEFAULTS: dict[str, object] = {
+    "env": "dev", "log_level": "INFO", "semantic_vector_index": "pgvector",
+    "semantic_embedding_batch_size": 64, "semantic_embedding_request_concurrency": 4,
+    "semantic_embedding_timeout": 30.0, "semantic_embedding_sync_batch_size": 100,
+    "semantic_vector_k": 10, "semantic_min_similarity": 0.5,
+    "default_search_type": "hybrid", "reranker_enabled": False,
+    "reranker_provider": "fastembed", "reranker_model": "jinaai/jina-reranker-v1-tiny-en",
+    "reranker_candidates": 20, "index_changes": True, "index_batch_size": 50,
+    "index_parse_max_concurrent": 4, "index_entity_max_concurrent": 4,
+    "index_delay": 1, "watch_project_reload_interval": 5,
+    "date_order": "YMD", "kebab_filenames": False,
+    "write_note_overwrite_default": False, "read_only": False,
+    "enable_posix_tools": False, "enable_project_delete": False,
+    "ensure_frontmatter_on_sync": True, "permalinks_include_project": False,
+    "cli_output_style": "rich", "auto_update": False, "update_check_interval": 86400,
+}
+WORKSPACE_SETTING_BOUNDS: dict[str, tuple[float, float]] = {
+    "semantic_embedding_batch_size": (1, 4096), "semantic_embedding_request_concurrency": (1, 128),
+    "semantic_embedding_timeout": (1, 600), "semantic_embedding_sync_batch_size": (1, 10000),
+    "semantic_vector_k": (1, 1000), "semantic_min_similarity": (0, 1),
+    "reranker_candidates": (1, 1000), "index_batch_size": (1, 10000),
+    "index_parse_max_concurrent": (1, 128), "index_entity_max_concurrent": (1, 128),
+    "index_delay": (0, 3600), "watch_project_reload_interval": (1, 3600),
+    "update_check_interval": (60, 31536000),
+}
+WORKSPACE_SETTING_CHOICES: dict[str, set[str]] = {
+    "env": {"dev", "user", "test"}, "log_level": {"TRACE", "DEBUG", "INFO", "WARNING", "ERROR"},
+    "semantic_vector_index": {"pgvector", "milvus"}, "default_search_type": {"text", "vector", "hybrid"},
+    "reranker_provider": {"fastembed", "openai", "litellm"}, "date_order": {"YMD", "DMY", "MDY"},
+    "cli_output_style": {"rich", "plain"},
+}
+WORKSPACE_SETTING_TEXT = {"reranker_model"}
+WORKSPACE_SETTING_BOOLEANS = {key for key, value in WORKSPACE_SETTING_DEFAULTS.items() if isinstance(value, bool)}
+
+
 def token_for(user: User) -> str:
     expiry = datetime.now(UTC) + timedelta(hours=12)
     return jwt.encode({"sub": user.id, "exp": expiry}, SECRET, algorithm="HS256")
 
 
-@app.get("/", response_class=HTMLResponse)
-async def dashboard() -> str:
-    """Serve a minimal usable account and installation control panel."""
-    return """<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<title>Basic Memory Platform</title><style>body{font:16px system-ui;background:#f4f5f7;color:#17202a;margin:3rem auto;max-width:900px;padding:0 1rem}section{background:white;padding:1.4rem;margin:1rem 0;border-radius:12px}input,button,select{font:inherit;padding:.65rem;margin:.3rem}button{cursor:pointer}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:.6rem}.cards p{background:#f4f5f7;padding:1rem;border-radius:8px}.cards strong{font-size:1.2rem}article{border-top:1px solid #ddd;padding-top:.6rem}article pre,#status{white-space:pre-wrap;overflow-wrap:anywhere}</style>
-<h1>Basic Memory</h1><section><h2>Account</h2><input id="email" type="email" placeholder="Email"><input id="password" type="password" placeholder="Password (12+ characters)"><button onclick="auth('register')">Register</button><button onclick="auth('login')">Sign in</button><p id="message"></p></section>
-<section id="adminControls" style="display:none"><h2>Installation management</h2><button onclick="call('/api/installation')">Check version</button><button onclick="call('/api/installation/install','POST')">Install Basic Memory</button><button onclick="call('/api/installation/upgrade','POST')">Upgrade Basic Memory</button></section>
-<section id="platformOverview" style="display:none"><h2>Platform overview</h2><button onclick="call('/api/admin/overview')">Refresh all users</button><pre id="platformStatus"></pre></section>
-<section><h2>Embedding setup</h2><select id="provider"><option value="fastembed">Local FastEmbed</option><option value="openai">OpenAI compatible API</option></select><input id="model" placeholder="Model name"><input id="dimensions" type="number" placeholder="Dimensions (optional)"><input id="api_base" placeholder="API base URL"><input id="api_key" type="password" placeholder="API key"><button onclick="embedding('test')">Test connection</button><button onclick="embedding('save')">Save settings</button></section>
-<section><h2>Workspace overview</h2><button onclick="call('/api/dashboard')">Refresh status</button><div class="cards"><p>Notes<br><strong id="notes">—</strong></p><p>Storage<br><strong id="storage">—</strong></p><p>Vectors ready<br><strong id="vectors">—</strong></p><p>Database<br><strong id="backend">—</strong></p></div><p id="runtime">Sign in to load your workspace.</p><div id="previews"></div><pre id="status"></pre></section>
-<script>async function auth(action){let r=await fetch('/api/'+action,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:email.value,password:password.value})});let x=await r.json();if(!r.ok){message.textContent=x.detail||'Request failed';return}sessionStorage.token=x.access_token;message.textContent='Signed in';let me=await fetch('/api/me',{headers:{Authorization:'Bearer '+sessionStorage.token}});let profile=await me.json();adminControls.style.display=profile.is_admin?'block':'none';platformOverview.style.display=profile.is_admin?'block':'none';await loadSettings();await call(profile.is_admin?'/api/admin/overview':'/api/dashboard')}async function loadSettings(){let r=await fetch('/api/setup/embedding',{headers:{Authorization:'Bearer '+sessionStorage.token}});let x=await r.json();provider.value=x.provider;model.value=x.model;api_base.value=x.api_base||'';dimensions.value=x.dimensions||'';api_key.placeholder=x.key_saved?'API key saved (blank keeps existing)':'API key (optional)'}function settings(){return {provider:provider.value,model:model.value,dimensions:dimensions.value?Number(dimensions.value):null,api_base:api_base.value||null,api_key:api_key.value||null}}async function embedding(action){let test=action==='test';let r=await fetch(test?'/api/setup/embedding/test':'/api/setup/embedding',{method:test?'POST':'PUT',headers:{'Content-Type':'application/json',Authorization:'Bearer '+sessionStorage.token},body:JSON.stringify(settings())});let x=await r.json();message.textContent=JSON.stringify(x);if(!test&&r.ok)await loadSettings()}async function call(path,method='GET'){let r=await fetch(path,{method,headers:{Authorization:'Bearer '+sessionStorage.token}});let x=await r.json();if(!r.ok){status.textContent=x.detail||JSON.stringify(x);return}if(path==='/api/dashboard'){notes.textContent=x.notes;storage.textContent=(x.storage_bytes/1048576).toFixed(2)+' MB';vectors.textContent=x.vectors.ready+' / '+x.vectors.total+' ('+x.vectors.pending+' pending)';backend.textContent=x.database_backend||'sqlite';runtime.textContent=x.runtime.running?'Basic Memory API running':'API: '+(x.runtime.reason||'stopped');previews.replaceChildren();for(const item of x.previews){let article=document.createElement('article');let heading=document.createElement('h3');heading.textContent=item.path;let body=document.createElement('pre');body.textContent=item.preview;article.append(heading,body);previews.append(article)}}else if(path==='/api/admin/overview'){platformStatus.textContent=JSON.stringify(x,null,2)}else{status.textContent=JSON.stringify(x,null,2)}}</script></html>"""
+_PACKAGED_FRONTEND = Path(__file__).resolve().parent / "frontend"
+_DEVELOPMENT_FRONTEND = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+FRONTEND_DIST = (
+    _PACKAGED_FRONTEND
+    if (_PACKAGED_FRONTEND / "index.html").is_file()
+    else _DEVELOPMENT_FRONTEND
+)
+
+
+@app.get("/", include_in_schema=False)
+async def frontend_index() -> Response:
+    """Serve the separately built frontend when it is available."""
+    index = FRONTEND_DIST / "index.html"
+    if index.is_file():
+        return FileResponse(index)
+    return Response(
+        "Frontend is not built. Run `npm --prefix frontend run build`.",
+        status_code=503,
+        media_type="text/plain",
+    )
+
+
+@app.get("/assets/{asset_path:path}", include_in_schema=False)
+async def frontend_asset(asset_path: str) -> Response:
+    asset = (FRONTEND_DIST / "assets" / asset_path).resolve()
+    assets_root = (FRONTEND_DIST / "assets").resolve()
+    if not asset.is_relative_to(assets_root) or not asset.is_file():
+        raise HTTPException(404, "Asset not found")
+    return FileResponse(asset)
 
 
 @app.post("/api/register")
@@ -419,6 +478,63 @@ async def embedding_settings(
     }
 
 
+@app.get("/api/setup/config")
+async def workspace_settings(user: User = Depends(authenticated_user)) -> dict[str, object]:
+    """Return editable Basic Memory runtime settings, never returning credentials."""
+    workspace = await user_workspace(user)
+    config_path = Path(workspace.data_dir) / "config" / "config.json"
+    config = json.loads(config_path.read_text("utf-8")) if config_path.exists() else {}
+    values = {key: config.get(key, default) for key, default in WORKSPACE_SETTING_DEFAULTS.items()}
+    values["database_backend"] = config.get("database_backend", "sqlite")
+    values["database_url_configured"] = bool(config.get("database_url"))
+    values["semantic_embedding_api_key_configured"] = bool(config.get("semantic_embedding_api_key"))
+    values["reranker_api_key_configured"] = bool(config.get("reranker_api_key"))
+    return {
+        **values,
+        "editable_settings": {
+            key: values[key] for key in WORKSPACE_SETTING_DEFAULTS
+        },
+    }
+
+
+@app.put("/api/setup/config")
+async def save_workspace_settings(
+    values: dict[str, object], user: User = Depends(authenticated_user)
+) -> dict[str, str]:
+    """Validate and persist only explicitly supported non-secret settings."""
+    unknown = set(values) - WORKSPACE_SETTING_DEFAULTS.keys()
+    if unknown:
+        raise HTTPException(422, f"Unsupported settings: {', '.join(sorted(unknown))}")
+    clean: dict[str, object] = {}
+    for key, value in values.items():
+        if key in WORKSPACE_SETTING_BOOLEANS:
+            if not isinstance(value, bool):
+                raise HTTPException(422, f"{key} must be a boolean")
+        elif key in WORKSPACE_SETTING_CHOICES:
+            if not isinstance(value, str) or value not in WORKSPACE_SETTING_CHOICES[key]:
+                raise HTTPException(422, f"Invalid value for {key}")
+        elif key in WORKSPACE_SETTING_TEXT:
+            if not isinstance(value, str) or not value.strip() or len(value) > 200:
+                raise HTTPException(422, f"{key} must be a non-empty string under 200 characters")
+        else:
+            low, high = WORKSPACE_SETTING_BOUNDS[key]
+            if isinstance(value, bool) or not isinstance(value, (float, int)) or not low <= value <= high:
+                raise HTTPException(422, f"{key} must be between {low} and {high}")
+        clean[key] = value
+    workspace = await user_workspace(user)
+    config_dir = Path(workspace.data_dir) / "config"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    config_path = config_dir / "config.json"
+    existing = json.loads(config_path.read_text("utf-8")) if config_path.exists() else {}
+    existing.update(clean)
+    temporary = config_path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+    temporary.replace(config_path)
+    if os.name != "nt":
+        config_path.chmod(0o600)
+    return {"status": "saved"}
+
+
 @app.get("/api/dashboard")
 async def dashboard_status(
     user: User = Depends(authenticated_user),
@@ -431,6 +547,93 @@ async def dashboard_status(
     runtime = await ensure_api_server(Path(workspace.data_dir), DATA_ROOT)
     summary = await workspace_summary(Path(workspace.data_dir))
     return {**summary, "runtime": runtime, "api_base": "/api/memory"}
+
+
+@app.get("/api/workspace/graph")
+async def graph_data(user: User = Depends(authenticated_user)) -> dict[str, object]:
+    """Return the signed-in user's Markdown wikilink graph."""
+    from basic_memory_platform.workspace import workspace_graph
+
+    workspace = await user_workspace(user)
+    return await workspace_graph(Path(workspace.data_dir))
+
+
+@app.get("/api/workspace/notes/{note_path:path}")
+async def read_note(note_path: str, user: User = Depends(authenticated_user)) -> dict[str, str]:
+    """Read one Markdown note after enforcing workspace path containment."""
+    workspace = await user_workspace(user)
+    root = (Path(workspace.data_dir) / "notes").resolve()
+    candidate = root / note_path
+    note = candidate.resolve()
+    if (
+        candidate.is_symlink()
+        or not note.is_relative_to(root)
+        or note.suffix.lower() != ".md"
+        or not note.is_file()
+    ):
+        raise HTTPException(404, "Note not found")
+    return {"path": note.relative_to(root).as_posix(), "content": note.read_text("utf-8", errors="replace")}
+
+
+def _workspace_note_path(workspace: Workspace, note_path: str) -> tuple[Path, Path]:
+    root = (Path(workspace.data_dir) / "notes").resolve()
+    relative = Path(note_path)
+    if relative.is_absolute() or any(part in {".", ".."} for part in relative.parts):
+        raise HTTPException(422, "Note path must stay inside the workspace")
+    if relative.suffix.lower() != ".md" or not relative.name.strip():
+        raise HTTPException(422, "Note path must end in .md")
+    candidate = root / relative
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(root):
+        raise HTTPException(422, "Note path must stay inside the workspace")
+    parent = candidate.parent
+    while parent != root:
+        if parent.is_symlink():
+            raise HTTPException(422, "Note path cannot use a symbolic link")
+        parent = parent.parent
+    if candidate.is_symlink():
+        raise HTTPException(422, "Note path cannot use a symbolic link")
+    return root, candidate
+
+
+@app.post("/api/workspace/notes")
+async def create_note(
+    data: NoteWrite,
+    path: str,
+    user: User = Depends(authenticated_user),
+) -> dict[str, str]:
+    """Create a Markdown note in the current user's workspace."""
+    workspace = await user_workspace(user)
+    _, target = _workspace_note_path(workspace, path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with target.open("x", encoding="utf-8", newline="") as note_file:
+            note_file.write(data.content)
+    except FileExistsError as error:
+        raise HTTPException(409, "A note already exists at this path") from error
+    return {"path": path, "sha256": hashlib.sha256(data.content.encode()).hexdigest()}
+
+
+@app.put("/api/workspace/notes/{note_path:path}")
+async def update_note(
+    note_path: str,
+    data: NoteWrite,
+    user: User = Depends(authenticated_user),
+) -> dict[str, str]:
+    """Update an existing Markdown note with an optimistic concurrency check."""
+    workspace = await user_workspace(user)
+    _, target = _workspace_note_path(workspace, note_path)
+    if not target.is_file():
+        raise HTTPException(404, "Note not found")
+    current = target.read_text("utf-8", errors="replace")
+    current_hash = hashlib.sha256(current.encode()).hexdigest()
+    if data.expected_sha256 and data.expected_sha256 != current_hash:
+        raise HTTPException(409, "Note changed since it was opened; reload before saving")
+    temporary = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
+    temporary.write_text(data.content, encoding="utf-8", newline="")
+    temporary.replace(target)
+    digest = hashlib.sha256(data.content.encode()).hexdigest()
+    return {"path": note_path, "sha256": digest}
 
 
 @app.api_route(

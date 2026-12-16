@@ -87,6 +87,22 @@ class PlatformAuthTests(unittest.TestCase):
         self.assertNotIn("api_key", member_settings)
         self.assertFalse(admin_settings["configured"])
 
+    def test_workspace_settings_save_and_validate_supported_fields(self) -> None:
+        headers = {"Authorization": f"Bearer {self.member_token}"}
+        saved = self.client.put(
+            "/api/setup/config",
+            headers=headers,
+            json={"default_search_type": "hybrid", "read_only": True},
+        )
+        self.assertEqual(saved.status_code, 200)
+        settings = self.client.get("/api/setup/config", headers=headers).json()
+        self.assertEqual(settings["default_search_type"], "hybrid")
+        self.assertTrue(settings["read_only"])
+        rejected = self.client.put(
+            "/api/setup/config", headers=headers, json={"database_url": "sqlite:///other.db"}
+        )
+        self.assertEqual(rejected.status_code, 422)
+
     def test_workspace_summary_reports_uninstalled_runtime(self) -> None:
         response = self.client.get(
             "/api/dashboard", headers={"Authorization": f"Bearer {self.member_token}"}
@@ -94,6 +110,56 @@ class PlatformAuthTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertFalse(response.json()["runtime"]["running"])
         self.assertEqual(response.json()["notes"], 0)
+
+    def test_graph_and_note_routes_are_workspace_scoped(self) -> None:
+        headers = {"Authorization": f"Bearer {self.member_token}"}
+        response = self.client.get("/api/workspace/graph", headers=headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"nodes": [], "edges": []})
+        note = self.client.get("/api/workspace/notes/../config/config.json", headers=headers)
+        self.assertEqual(note.status_code, 404)
+        unauthenticated = self.client.get("/api/workspace/graph")
+        self.assertEqual(unauthenticated.status_code, 401)
+
+    def test_notes_can_be_created_read_and_updated_without_path_escape(self) -> None:
+        headers = {"Authorization": f"Bearer {self.member_token}"}
+        created = self.client.post(
+            "/api/workspace/notes",
+            params={"path": "ideas/first.md"},
+            headers=headers,
+            json={"content": "# First\n"},
+        )
+        self.assertEqual(created.status_code, 200)
+        content = self.client.get(
+            "/api/workspace/notes/ideas/first.md", headers=headers
+        ).json()
+        self.assertEqual(content["content"], "# First\n")
+        duplicate = self.client.post(
+            "/api/workspace/notes",
+            params={"path": "ideas/first.md"},
+            headers=headers,
+            json={"content": "overwrite"},
+        )
+        self.assertEqual(duplicate.status_code, 409)
+        updated = self.client.put(
+            "/api/workspace/notes/ideas/first.md",
+            headers=headers,
+            json={"content": "# Updated\n", "expected_sha256": created.json()["sha256"]},
+        )
+        self.assertEqual(updated.status_code, 200)
+        stale = self.client.put(
+            "/api/workspace/notes/ideas/first.md",
+            headers=headers,
+            json={"content": "# Stale\n", "expected_sha256": created.json()["sha256"]},
+        )
+        self.assertEqual(stale.status_code, 409)
+        escape = self.client.post(
+            "/api/workspace/notes",
+            params={"path": "../escape.md"},
+            headers=headers,
+            json={"content": "no"},
+        )
+        self.assertEqual(escape.status_code, 422)
 
     def test_admin_overview_aggregates_workspaces_and_is_forbidden_to_members(
         self,
