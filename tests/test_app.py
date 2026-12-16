@@ -1,0 +1,99 @@
+"""HTTP-level checks for platform registration and administrator boundaries."""
+
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+_data_directory = tempfile.TemporaryDirectory()
+_root = Path(_data_directory.name)
+os.environ["BMP_DATA_DIR"] = str(_root)
+os.environ["BMP_DATABASE_URL"] = (
+    f"sqlite+aiosqlite:///{(_root / 'platform.db').as_posix()}"
+)
+os.environ["BMP_SECRET_KEY"] = "test-only-platform-signing-secret"
+
+from fastapi.testclient import TestClient
+
+app = None
+
+
+def setUpModule() -> None:
+    global app
+    from basic_memory_platform.app import app as platform_app
+
+    app = platform_app
+
+
+class PlatformAuthTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.client_context = TestClient(app)
+        cls.client = cls.client_context.__enter__()
+        first = cls.client.post(
+            "/api/register",
+            json={"email": "admin@example.com", "password": "correct horse battery"},
+        )
+        cls.admin_token = first.json()["access_token"]
+        second = cls.client.post(
+            "/api/register",
+            json={"email": "member@example.com", "password": "another secure phrase"},
+        )
+        cls.member_token = second.json()["access_token"]
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.client_context.__exit__(None, None, None)
+        _data_directory.cleanup()
+
+    def test_first_account_is_admin_and_later_accounts_are_not(self) -> None:
+        admin = self.client.get(
+            "/api/me", headers={"Authorization": f"Bearer {self.admin_token}"}
+        )
+        member = self.client.get(
+            "/api/me", headers={"Authorization": f"Bearer {self.member_token}"}
+        )
+        self.assertTrue(admin.json()["is_admin"])
+        self.assertFalse(member.json()["is_admin"])
+
+    def test_package_management_requires_admin(self) -> None:
+        response = self.client.post(
+            "/api/installation/upgrade",
+            headers={"Authorization": f"Bearer {self.member_token}"},
+        )
+        self.assertEqual(response.status_code, 403)
+
+    def test_embedding_credentials_remain_workspace_scoped_and_hidden(self) -> None:
+        headers = {"Authorization": f"Bearer {self.member_token}"}
+        saved = self.client.put(
+            "/api/setup/embedding",
+            headers=headers,
+            json={
+                "provider": "openai",
+                "model": "text-embedding-3-small",
+                "api_key": "member-private-key",
+            },
+        )
+        self.assertEqual(saved.status_code, 200)
+        member_settings = self.client.get(
+            "/api/setup/embedding", headers=headers
+        ).json()
+        admin_settings = self.client.get(
+            "/api/setup/embedding",
+            headers={"Authorization": f"Bearer {self.admin_token}"},
+        ).json()
+        self.assertTrue(member_settings["key_saved"])
+        self.assertNotIn("api_key", member_settings)
+        self.assertFalse(admin_settings["configured"])
+
+    def test_workspace_summary_reports_uninstalled_runtime(self) -> None:
+        response = self.client.get(
+            "/api/dashboard", headers={"Authorization": f"Bearer {self.member_token}"}
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json()["runtime"]["running"])
+        self.assertEqual(response.json()["notes"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

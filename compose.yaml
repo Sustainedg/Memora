@@ -1,0 +1,16 @@
+services:
+  platform:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      BMP_HOST: 0.0.0.0
+      BMP_DATA_DIR: /var/lib/basic-memory-platform
+      BMP_SECRET_KEY: ${BMP_SECRET_KEY:?Set BMP_SECRET_KEY in .env}
+      BMP_DATABASE_URL: ${BMP_DATABASE_URL:-sqlite+aiosqlite:////var/lib/basic-memory-platform/platform.db}
+    volumes:
+      - platform-data:/var/lib/basic-memory-platform
+
+volumes:
+  platform-data:
