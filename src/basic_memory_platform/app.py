@@ -156,9 +156,10 @@ async def dashboard() -> str:
 <title>Basic Memory Platform</title><style>body{font:16px system-ui;background:#f4f5f7;color:#17202a;margin:3rem auto;max-width:900px;padding:0 1rem}section{background:white;padding:1.4rem;margin:1rem 0;border-radius:12px}input,button,select{font:inherit;padding:.65rem;margin:.3rem}button{cursor:pointer}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:.6rem}.cards p{background:#f4f5f7;padding:1rem;border-radius:8px}.cards strong{font-size:1.2rem}article{border-top:1px solid #ddd;padding-top:.6rem}article pre,#status{white-space:pre-wrap;overflow-wrap:anywhere}</style>
 <h1>Basic Memory</h1><section><h2>Account</h2><input id="email" type="email" placeholder="Email"><input id="password" type="password" placeholder="Password (12+ characters)"><button onclick="auth('register')">Register</button><button onclick="auth('login')">Sign in</button><p id="message"></p></section>
 <section id="adminControls" style="display:none"><h2>Installation management</h2><button onclick="call('/api/installation')">Check version</button><button onclick="call('/api/installation/install','POST')">Install Basic Memory</button><button onclick="call('/api/installation/upgrade','POST')">Upgrade Basic Memory</button></section>
+<section id="platformOverview" style="display:none"><h2>Platform overview</h2><button onclick="call('/api/admin/overview')">Refresh all users</button><pre id="platformStatus"></pre></section>
 <section><h2>Embedding setup</h2><select id="provider"><option value="fastembed">Local FastEmbed</option><option value="openai">OpenAI compatible API</option></select><input id="model" placeholder="Model name"><input id="dimensions" type="number" placeholder="Dimensions (optional)"><input id="api_base" placeholder="API base URL"><input id="api_key" type="password" placeholder="API key"><button onclick="embedding('test')">Test connection</button><button onclick="embedding('save')">Save settings</button></section>
 <section><h2>Workspace overview</h2><button onclick="call('/api/dashboard')">Refresh status</button><div class="cards"><p>Notes<br><strong id="notes">—</strong></p><p>Storage<br><strong id="storage">—</strong></p><p>Vectors ready<br><strong id="vectors">—</strong></p><p>Database<br><strong id="backend">—</strong></p></div><p id="runtime">Sign in to load your workspace.</p><div id="previews"></div><pre id="status"></pre></section>
-<script>async function auth(action){let r=await fetch('/api/'+action,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:email.value,password:password.value})});let x=await r.json();if(!r.ok){message.textContent=x.detail||'Request failed';return}sessionStorage.token=x.access_token;message.textContent='Signed in';let me=await fetch('/api/me',{headers:{Authorization:'Bearer '+sessionStorage.token}});adminControls.style.display=(await me.json()).is_admin?'block':'none';await loadSettings();await call('/api/installation')}async function loadSettings(){let r=await fetch('/api/setup/embedding',{headers:{Authorization:'Bearer '+sessionStorage.token}});let x=await r.json();provider.value=x.provider;model.value=x.model;api_base.value=x.api_base||'';dimensions.value=x.dimensions||'';api_key.placeholder=x.key_saved?'API key saved (blank keeps existing)':'API key (optional)'}function settings(){return {provider:provider.value,model:model.value,dimensions:dimensions.value?Number(dimensions.value):null,api_base:api_base.value||null,api_key:api_key.value||null}}async function embedding(action){let test=action==='test';let r=await fetch(test?'/api/setup/embedding/test':'/api/setup/embedding',{method:test?'POST':'PUT',headers:{'Content-Type':'application/json',Authorization:'Bearer '+sessionStorage.token},body:JSON.stringify(settings())});let x=await r.json();message.textContent=JSON.stringify(x);if(!test&&r.ok)await loadSettings()}async function call(path,method='GET'){let r=await fetch(path,{method,headers:{Authorization:'Bearer '+sessionStorage.token}});let x=await r.json();if(!r.ok){status.textContent=x.detail||JSON.stringify(x);return}if(path==='/api/dashboard'){notes.textContent=x.notes;storage.textContent=(x.storage_bytes/1048576).toFixed(2)+' MB';vectors.textContent=x.vectors.ready+' / '+x.vectors.total+' ('+x.vectors.pending+' pending)';backend.textContent=x.database_backend||'sqlite';runtime.textContent=x.runtime.running?'Basic Memory API running':'API: '+(x.runtime.reason||'stopped');previews.replaceChildren();for(const item of x.previews){let article=document.createElement('article');let heading=document.createElement('h3');heading.textContent=item.path;let body=document.createElement('pre');body.textContent=item.preview;article.append(heading,body);previews.append(article)}}else{status.textContent=JSON.stringify(x,null,2)}}</script></html>"""
+<script>async function auth(action){let r=await fetch('/api/'+action,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:email.value,password:password.value})});let x=await r.json();if(!r.ok){message.textContent=x.detail||'Request failed';return}sessionStorage.token=x.access_token;message.textContent='Signed in';let me=await fetch('/api/me',{headers:{Authorization:'Bearer '+sessionStorage.token}});let profile=await me.json();adminControls.style.display=profile.is_admin?'block':'none';platformOverview.style.display=profile.is_admin?'block':'none';await loadSettings();await call(profile.is_admin?'/api/admin/overview':'/api/dashboard')}async function loadSettings(){let r=await fetch('/api/setup/embedding',{headers:{Authorization:'Bearer '+sessionStorage.token}});let x=await r.json();provider.value=x.provider;model.value=x.model;api_base.value=x.api_base||'';dimensions.value=x.dimensions||'';api_key.placeholder=x.key_saved?'API key saved (blank keeps existing)':'API key (optional)'}function settings(){return {provider:provider.value,model:model.value,dimensions:dimensions.value?Number(dimensions.value):null,api_base:api_base.value||null,api_key:api_key.value||null}}async function embedding(action){let test=action==='test';let r=await fetch(test?'/api/setup/embedding/test':'/api/setup/embedding',{method:test?'POST':'PUT',headers:{'Content-Type':'application/json',Authorization:'Bearer '+sessionStorage.token},body:JSON.stringify(settings())});let x=await r.json();message.textContent=JSON.stringify(x);if(!test&&r.ok)await loadSettings()}async function call(path,method='GET'){let r=await fetch(path,{method,headers:{Authorization:'Bearer '+sessionStorage.token}});let x=await r.json();if(!r.ok){status.textContent=x.detail||JSON.stringify(x);return}if(path==='/api/dashboard'){notes.textContent=x.notes;storage.textContent=(x.storage_bytes/1048576).toFixed(2)+' MB';vectors.textContent=x.vectors.ready+' / '+x.vectors.total+' ('+x.vectors.pending+' pending)';backend.textContent=x.database_backend||'sqlite';runtime.textContent=x.runtime.running?'Basic Memory API running':'API: '+(x.runtime.reason||'stopped');previews.replaceChildren();for(const item of x.previews){let article=document.createElement('article');let heading=document.createElement('h3');heading.textContent=item.path;let body=document.createElement('pre');body.textContent=item.preview;article.append(heading,body);previews.append(article)}}else if(path==='/api/admin/overview'){platformStatus.textContent=JSON.stringify(x,null,2)}else{status.textContent=JSON.stringify(x,null,2)}}</script></html>"""
 
 
 @app.post("/api/register")
@@ -288,6 +289,37 @@ async def installation(_: User = Depends(authenticated_user)) -> dict[str, objec
 @app.get("/api/me")
 async def me(user: User = Depends(authenticated_user)) -> dict[str, object]:
     return {"id": user.id, "email": user.email, "is_admin": user.is_admin}
+
+
+@app.get("/api/admin/overview")
+async def platform_overview(
+    _: User = Depends(administrator),
+) -> dict[str, object]:
+    """Aggregate workspace health without exposing other users' note contents."""
+    from basic_memory_platform.manager import installation_status
+    from basic_memory_platform.workspace import workspace_summary
+
+    async with sessions() as session:
+        user_count = await session.scalar(select(func.count()).select_from(User))
+        workspaces = (await session.scalars(select(Workspace))).all()
+    summaries = await asyncio.gather(
+        *(workspace_summary(Path(workspace.data_dir)) for workspace in workspaces)
+    )
+    try:
+        installation = await installation_status(DATA_ROOT)
+    except httpx.HTTPError:
+        installation = {"installed": False, "error": "Could not reach PyPI"}
+    return {
+        "users": user_count,
+        "workspaces": len(workspaces),
+        "notes": sum(int(summary["notes"]) for summary in summaries),
+        "storage_bytes": sum(int(summary["storage_bytes"]) for summary in summaries),
+        "vectors": {
+            key: sum(int(summary["vectors"][key]) for summary in summaries)
+            for key in ("total", "ready", "pending")
+        },
+        "basic_memory": installation,
+    }
 
 
 @app.post("/api/installation/install")

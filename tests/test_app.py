@@ -4,6 +4,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 _data_directory = tempfile.TemporaryDirectory()
 _root = Path(_data_directory.name)
@@ -93,6 +94,27 @@ class PlatformAuthTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertFalse(response.json()["runtime"]["running"])
         self.assertEqual(response.json()["notes"], 0)
+
+    def test_admin_overview_aggregates_workspaces_and_is_forbidden_to_members(
+        self,
+    ) -> None:
+        with patch(
+            "basic_memory_platform.manager.installation_status",
+            new=AsyncMock(return_value={"installed": False, "version": None}),
+        ):
+            response = self.client.get(
+                "/api/admin/overview",
+                headers={"Authorization": f"Bearer {self.admin_token}"},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["users"], 2)
+        self.assertEqual(response.json()["workspaces"], 2)
+        self.assertEqual(response.json()["notes"], 0)
+        forbidden = self.client.get(
+            "/api/admin/overview",
+            headers={"Authorization": f"Bearer {self.member_token}"},
+        )
+        self.assertEqual(forbidden.status_code, 403)
 
 
 if __name__ == "__main__":
