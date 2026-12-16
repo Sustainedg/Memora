@@ -29,6 +29,10 @@ can install or upgrade the shared Basic Memory runtime. Later registrations rece
 workspace-only access. Run one platform process/replica so first-account assignment
 and package upgrades remain serialized.
 
+The administrator overview aggregates registered users, workspace count, notes,
+storage, vector readiness, and Basic Memory version. It reports aggregate counts only;
+workspace note contents stay visible to their owners.
+
 Set a long random `BMP_SECRET_KEY` and keep `BMP_DATA_DIR` on persistent storage.
 Back up that directory and the PostgreSQL databases configured through `BMP_DATABASE_URL`.
 
