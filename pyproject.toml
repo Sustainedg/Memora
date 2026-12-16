@@ -1,0 +1,24 @@
+[project]
+name = "basic-memory-platform"
+version = "0.1.0"
+description = "Standalone management platform for self-hosted Basic Memory"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi[standard]>=0.115",
+    "sqlalchemy>=2.0",
+    "aiosqlite>=0.20",
+    "pydantic[email]>=2.9",
+    "pwdlib[argon2]>=0.2.1",
+    "pyjwt>=2.8",
+    "httpx>=0.28",
+]
+
+[project.scripts]
+basic-memory-platform = "basic_memory_platform.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/basic_memory_platform"]
