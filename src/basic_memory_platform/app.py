@@ -72,11 +72,12 @@ def token_for(user: User) -> str:
 
 @app.get("/", response_class=HTMLResponse)
 async def dashboard() -> str:
-    """Serve a tiny bootstrap screen; full UI is the next independent milestone."""
-    return """<!doctype html><html><head><meta charset='utf-8'><title>Basic Memory</title></head>
-<body><main><h1>Basic Memory</h1><p>Standalone management platform</p>
-<p><a href='/docs'>Open platform API</a></p><button onclick='fetch("/api/installation").then(r=>r.json()).then(x=>alert(JSON.stringify(x)))'>Check installation</button>
-</main></body></html>"""
+    """Serve a minimal usable account and installation control panel."""
+    return """<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Basic Memory Platform</title><style>body{font:16px system-ui;background:#f4f5f7;color:#17202a;margin:3rem auto;max-width:760px;padding:0 1rem}section{background:white;padding:1.4rem;margin:1rem 0;border-radius:12px}input,button{font:inherit;padding:.65rem;margin:.3rem}button{cursor:pointer}#status{white-space:pre-wrap}</style>
+<h1>Basic Memory</h1><section><h2>Account</h2><input id="email" type="email" placeholder="Email"><input id="password" type="password" placeholder="Password (12+ characters)"><button onclick="auth('register')">Register</button><button onclick="auth('login')">Sign in</button><p id="message"></p></section>
+<section><h2>Installation</h2><button onclick="call('/api/installation')">Check version</button><button onclick="call('/api/installation/install','POST')">Install Basic Memory</button><button onclick="call('/api/installation/upgrade','POST')">Upgrade Basic Memory</button><pre id="status">Sign in to manage Basic Memory.</pre></section>
+<script>async function auth(action){let r=await fetch('/api/'+action,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:email.value,password:password.value})});let x=await r.json();if(!r.ok){message.textContent=x.detail||'Request failed';return}sessionStorage.token=x.access_token;message.textContent='Signed in';await call('/api/installation')}async function call(path,method='GET'){let r=await fetch(path,{method,headers:{Authorization:'Bearer '+sessionStorage.token}});let x=await r.json();status.textContent=JSON.stringify(x,null,2)}</script></html>"""
 
 
 @app.post("/api/register")
