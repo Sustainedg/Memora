@@ -1,0 +1,1126 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>后端架构图 · Basic Memory Platform</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      :root {
+        --ink: #142e40;
+        --sub: #536878;
+        --line: #d8e2e6;
+        --teal: #087567;
+        --mint: #e4f6f0;
+        --blue: #345fbb;
+        --purple: #7251ad;
+        --ochre: #a05912;
+      }
+      body {
+        margin: 0;
+        background: #f5f8f9;
+        color: var(--ink);
+        font:
+          15px/1.65 "Segoe UI",
+          "Microsoft YaHei",
+          sans-serif;
+      }
+      main,
+      header > div {
+        max-width: 1232px;
+        margin: auto;
+        padding: 0 36px;
+      }
+      header {
+        background: white;
+        border-bottom: 1px solid var(--line);
+      }
+      .flex,
+      nav,
+      button,
+      .label,
+      .brand,
+      .top,
+      .n,
+      .tag,
+      .project {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      header > div,
+      .top {
+        justify-content: space-between;
+      }
+      header > div {
+        height: 64px;
+      }
+      .brand {
+        font-size: 17px;
+        font-weight: 700;
+        letter-spacing: -0.4px;
+      }
+      .logo,
+      .icon {
+        display: grid;
+        place-items: center;
+        border-radius: 10px;
+        width: 36px;
+        height: 36px;
+        flex: none;
+        background: var(--ink);
+        color: white;
+      }
+      svg {
+        width: 21px;
+        height: 21px;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 1.7;
+        stroke-linejoin: round;
+        stroke-linecap: round;
+      }
+      button {
+        cursor: pointer;
+        border: none;
+        background: transparent;
+        color: inherit;
+        font: inherit;
+        border-radius: 8px;
+        padding: 7px 13px;
+        font-weight: 600;
+      }
+      button:hover {
+        background: #edf3f6;
+      }
+      button:focus-visible {
+        outline: 3px solid #008cbe;
+        outline-offset: 3px;
+      }
+      #print {
+        font-size: 13px;
+        color: var(--sub);
+        border: 1px solid var(--line);
+      }
+      #print svg {
+        width: 16px;
+        height: 16px;
+      }
+      h1,
+      h2,
+      h3,
+      p {
+        margin: 0;
+      }
+      h1 {
+        font-size: clamp(28px, 3vw, 38px);
+        letter-spacing: -1.2px;
+        line-height: 1.3;
+      }
+      h2 {
+        font-size: 23px;
+        letter-spacing: -0.6px;
+      }
+      h3 {
+        font-size: 16px;
+      }
+      .intro {
+        padding: 30px 0 22px;
+      }
+      .intro p,
+      .hint,
+      small,
+      footer {
+        color: var(--sub);
+      }
+      .intro p {
+        margin-top: 7px;
+      }
+      .tag {
+        padding: 3px 10px;
+        font-size: 12px;
+        font-weight: 600;
+        border-radius: 6px;
+        background: var(--mint);
+        color: var(--teal);
+      }
+      .tag:before {
+        content: "";
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: currentColor;
+      }
+      nav {
+        background: #e6edf0;
+        border-radius: 11px;
+        padding: 4px;
+        gap: 2px;
+        font-size: 14px;
+        flex-wrap: wrap;
+      }
+      nav button {
+        color: var(--sub);
+        white-space: nowrap;
+        justify-content: center;
+      }
+      nav button[aria-pressed="true"] {
+        background: white;
+        box-shadow: 0 2px 5px #102d4517;
+        color: var(--ink);
+      }
+      nav svg {
+        width: 17px;
+        height: 17px;
+      }
+      .panel,
+      dialog {
+        background: white;
+        border: 1px solid var(--line);
+        border-radius: 18px;
+        box-shadow: 0 5px 16px #17385305;
+        overflow: hidden;
+      }
+      .canvas {
+        position: relative;
+        background:
+          radial-gradient(#dce5e9 0.8px, transparent 0.9px) 0 0/16px 16px,
+          #fbfcfd;
+        padding: 20px 3% 25px;
+        display: grid;
+        grid-template-columns: 24% 31% 30%;
+        justify-content: space-between;
+        gap: 11px 0;
+        isolation: isolate;
+      }
+      .label {
+        font-size: 13px;
+        font-weight: 650;
+        color: #4d6371;
+        margin-bottom: 4px;
+      }
+      .label b,
+      .serial {
+        font:
+          600 12px Consolas,
+          monospace;
+        color: #647b88;
+      }
+      .label:after {
+        content: "";
+        height: 1px;
+        background: var(--line);
+        flex: 1;
+      }
+      #lines {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        z-index: -1;
+        overflow: visible;
+      }
+      .n {
+        position: relative;
+        min-height: 83px;
+        width: 100%;
+        text-align: left;
+        background: white;
+        border: 1px solid #d5e0e5;
+        box-shadow: 0 2px 4px #18384b08;
+        border-radius: 12px;
+        padding: 13px 28px 13px 15px;
+        gap: 13px;
+        transition:
+          background 0.2s,
+          border-color 0.2s,
+          transform 0.2s;
+      }
+      .n:after {
+        content: "›";
+        position: absolute;
+        right: 13px;
+        top: 50%;
+        transform: translateY(-52%);
+        color: #8294a0;
+        font-size: 19px;
+        font-weight: 400;
+      }
+      .n:hover,
+      .n.active {
+        border-color: var(--accent);
+        background: white;
+      }
+      .n:hover {
+        transform: translateY(-2px);
+        box-shadow: 0 5px 12px #18384b12;
+      }
+      .n span:last-child {
+        min-width: 0;
+      }
+      .n strong {
+        display: block;
+        font-size: 16px;
+      }
+      .n small {
+        font-size: 13px;
+        display: block;
+        font-weight: 400;
+        line-height: 1.55;
+        margin-top: 2px;
+      }
+      .icon {
+        color: var(--accent);
+        background: var(--tint);
+        width: 39px;
+        height: 39px;
+      }
+      .c0 {
+        --accent: var(--blue);
+        --tint: #ecf2ff;
+      }
+      .c1 {
+        --accent: var(--teal);
+        --tint: var(--mint);
+      }
+      .c2 {
+        --accent: var(--purple);
+        --tint: #f2edff;
+      }
+      .c3 {
+        --accent: var(--ochre);
+        --tint: #fff2df;
+      }
+      .dim {
+        background: #f6f8f9;
+        box-shadow: none;
+        border-color: #e2e9ed;
+      }
+      .dim .icon {
+        background: #e8edef;
+        color: #718694;
+      }
+      .dim strong,
+      .dim small {
+        color: #687c88;
+      }
+      #entrance {
+        grid-column: 1;
+        grid-row: 2/6;
+        align-self: center;
+        display: grid;
+        gap: 32px;
+      }
+      #entrance .n {
+        display: grid;
+        padding: 18px;
+        gap: 6px;
+      }
+      #entrance .n strong {
+        font-size: 18px;
+      }
+      #entrance .n small {
+        max-width: 19em;
+      }
+      #entrance #api {
+        background: var(--ink);
+        border-color: var(--ink);
+        color: white;
+      }
+      #api small,
+      #api:after {
+        color: #d3e5ec;
+      }
+      #api .icon {
+        background: #ffffff18;
+        color: #82e2cd;
+      }
+      #auth {
+        border-color: #9bb6c4;
+      }
+      .explain {
+        padding: 18px 3% 21px;
+        border-top: 1px solid var(--line);
+      }
+      .explain .top {
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .hint {
+        font-size: 13px;
+      }
+      #summary {
+        margin-top: 6px;
+        font-size: 15px;
+      }
+      #steps {
+        display: flex;
+        gap: 22px;
+        margin-top: 14px;
+        padding: 0;
+        list-style: none;
+        margin-bottom: 0;
+        counter-reset: i;
+      }
+      #steps:empty {
+        display: none;
+      }
+      #steps li {
+        flex: 1;
+        line-height: 1.6;
+        font-size: 14px;
+        color: var(--sub);
+        border-top: 2px solid #b4dbd1;
+        padding-top: 9px;
+      }
+      #steps b {
+        display: block;
+        color: var(--ink);
+        margin-bottom: 4px;
+      }
+      #steps b:before {
+        counter-increment: i;
+        content: "0" counter(i);
+        color: var(--teal);
+        font:
+          600 13px Consolas,
+          monospace;
+        margin-right: 8px;
+      }
+      code {
+        font:
+          13px/1.6 Consolas,
+          monospace;
+        overflow-wrap: anywhere;
+        color: #24516b;
+        background: #edf3f7;
+        border-radius: 5px;
+        padding: 3px 7px;
+      }
+      section {
+        margin-top: 36px;
+      }
+      section > p {
+        color: var(--sub);
+        margin: 4px 0 16px;
+      }
+      .spaces,
+      .phases {
+        display: grid;
+        grid-template-columns: repeat(2, 1fr);
+        gap: 16px;
+      }
+      .space {
+        padding: 22px;
+      }
+      .space h3 {
+        font-size: 18px;
+        color: var(--accent);
+      }
+      .project {
+        background: var(--tint);
+        color: var(--accent);
+        border-radius: 9px;
+        padding: 12px 14px;
+        flex: 1;
+        font-weight: 600;
+        flex-wrap: wrap;
+        gap: 5px;
+      }
+      .project small {
+        flex-basis: 100%;
+        font-weight: 400;
+      }
+      .space > .flex {
+        margin: 16px 0;
+      }
+      .space p,
+      .phases p {
+        font-size: 14px;
+        color: var(--sub);
+      }
+      .common {
+        background: #fff5e8;
+        border: 1px solid #f1dfc7;
+        color: #774713;
+        margin-top: 12px;
+        padding: 13px 20px;
+        border-radius: 12px;
+      }
+      .phases {
+        grid-template-columns: repeat(3, 1fr);
+        margin: 14px 0;
+      }
+      .phases > div {
+        padding: 18px 20px;
+        border-top: 3px solid #cbd8dd;
+      }
+      .phases > div:first-child {
+        border-color: var(--teal);
+      }
+      .phases h3 {
+        margin-bottom: 6px;
+      }
+      footer {
+        padding: 20px 0 35px;
+        font-size: 13px;
+      }
+      dialog {
+        width: min(510px, 92vw);
+        padding: 25px;
+        color: var(--ink);
+        overflow: auto;
+      }
+      dialog::backdrop {
+        background: #0c283c66;
+        backdrop-filter: blur(3px);
+      }
+      dialog p {
+        margin: 14px 0;
+      }
+      dialog code {
+        display: block;
+        margin-top: 7px;
+      }
+      dialog button {
+        font-size: 23px;
+        line-height: 1;
+      }
+      @media (max-width: 1060px) {
+        .intro {
+          align-items: flex-start;
+          flex-direction: column;
+          gap: 15px;
+        }
+        .n {
+          padding: 12px 20px 12px 10px;
+          gap: 8px;
+        }
+        .n .icon {
+          width: 31px;
+          height: 31px;
+        }
+        .n strong {
+          font-size: 15px;
+        }
+        .n:after {
+          right: 7px;
+        }
+      }
+      @media (max-width: 760px) {
+        main,
+        header > div {
+          padding: 0 15px;
+        }
+        header > div {
+          height: 56px;
+        }
+        .brand {
+          font-size: 15px;
+        }
+        #print {
+          padding: 7px;
+          font-size: 0;
+          gap: 0;
+        }
+        nav {
+          width: 100%;
+          font-size: 13px;
+        }
+        nav button {
+          flex: 1;
+          padding: 8px 3px;
+        }
+        nav svg {
+          display: none;
+        }
+        .intro {
+          padding: 19px 0 14px;
+        }
+        .intro p {
+          font-size: 14px;
+        }
+        .canvas {
+          grid-template-columns: 46% 46%;
+          padding: 15px 3%;
+        }
+        #entrance {
+          grid-column: 1/3;
+          grid-row: 2;
+          grid-template-columns: 46% 46%;
+          justify-content: space-between;
+          gap: 0;
+          align-items: stretch;
+          margin-bottom: 15px;
+        }
+        .label:first-of-type {
+          grid-column: 1/3;
+          grid-row: 1;
+        }
+        .label {
+          grid-row: 3;
+          font-size: 12px;
+        }
+        .n,
+        #entrance .n {
+          display: block;
+          padding: 11px 8px;
+          min-height: 0;
+        }
+        .n strong,
+        #entrance .n strong {
+          font-size: 14px;
+          margin-top: 6px;
+        }
+        .n small {
+          font-size: 12px;
+        }
+        .n:after {
+          top: 20px;
+          right: 10px;
+        }
+        #steps,
+        .space > .flex {
+          flex-direction: column;
+          align-items: stretch;
+          gap: 9px;
+        }
+        .spaces,
+        .phases {
+          grid-template-columns: 1fr;
+          gap: 10px;
+        }
+        .explain {
+          padding: 14px;
+        }
+        section {
+          margin-top: 24px;
+        }
+        h2 {
+          font-size: 20px;
+        }
+        .space {
+          padding: 15px;
+        }
+      }
+      @media print {
+        body {
+          background: white;
+        }
+        header,
+        nav,
+        .hint,
+        dialog {
+          display: none;
+        }
+        main {
+          padding: 0;
+        }
+        .panel,
+        .canvas,
+        .phases {
+          break-inside: avoid;
+        }
+        * {
+          print-color-adjust: exact;
+        }
+        section {
+          margin-top: 15px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="flex">
+        <div class="brand">
+          <span class="logo" id="logo"></span>Basic Memory Platform
+        </div>
+        <button id="print">打印 / 保存 PDF</button>
+      </div>
+    </header>
+    <main>
+      <div class="top intro">
+        <div>
+          <div class="flex">
+            <h1>后端架构图</h1>
+            <span class="tag">第一阶段</span>
+          </div>
+          <p>
+            每人一个工作区，里面可以有多个项目。平台管权限，项目存笔记，引擎按工作区运行。
+          </p>
+        </div>
+        <nav aria-label="切换业务场景"></nav>
+      </div>
+      <div class="panel">
+        <div class="canvas">
+          <svg id="lines" aria-hidden="true"></svg>
+          <div class="label"><b>01</b>请求从哪里来</div>
+          <div class="label"><b>02</b>平台做什么</div>
+          <div class="label"><b>03</b>用到哪些资源</div>
+          <div id="entrance"></div>
+        </div>
+        <div class="explain" aria-live="polite">
+          <div class="top">
+            <h3 id="caption"></h3>
+            <span id="endpoint"></span>
+          </div>
+          <p id="summary"></p>
+          <ol id="steps"></ol>
+        </div>
+      </div>
+      <section>
+        <h2>两个用户，能看到彼此的笔记吗？</h2>
+        <p>
+          以小林和小周为例。即使两人都有一篇「工作 /
+          周报.md」，平台也会根据登录身份和项目编号找到各自的文件。
+        </p>
+        <div class="spaces">
+          <article class="space panel c1">
+            <div class="top">
+              <h3>小林的工作区</h3>
+              <small>Workspace A</small>
+            </div>
+            <div class="flex">
+              <div class="project">
+                工作 · 项目 A1<small>周报.md　客户回访记录</small>
+              </div>
+              <div class="project">
+                生活 · 项目 A2<small>行程.md　周末徒步计划</small>
+              </div>
+            </div>
+            <p>两个项目各有目录，共用小林的引擎进程和工作区数据库。</p>
+          </article>
+          <article class="space panel c2">
+            <div class="top">
+              <h3>小周的工作区</h3>
+              <small>Workspace B</small>
+            </div>
+            <div class="flex">
+              <div class="project">
+                工作 · 项目 B1<small>周报.md　产品发布计划</small>
+              </div>
+              <div class="project">
+                学习 · 项目 B2<small>课程.md　英语学习笔记</small>
+              </div>
+            </div>
+            <p>
+              小周有自己的引擎进程和数据库。小林用 B1 的编号读笔记会收到 404。
+            </p>
+          </article>
+        </div>
+        <div class="common">
+          <strong>两人共用的部分</strong>　平台服务、账号与项目登记库、Basic
+          Memory
+          安装版本。管理员更换版本会影响所有工作区，但不会把两人的笔记目录合并。
+        </div>
+      </section>
+      <section>
+        <h2>现在做到哪一步了？</h2>
+        <div class="phases">
+          <div class="panel">
+            <h3>01　用户与项目 · 已实现</h3>
+            <p>
+              用户管理自己的项目。登录凭证代表整个人类账户，不能用它把 Agent
+              限制在单个项目内。
+            </p>
+          </div>
+          <div class="panel">
+            <h3>02　Agent 独立项目 · 规划中</h3>
+            <p>
+              每个启用的 Agent
+              有独立身份和一个专属私有项目。即使在同一工作区，也不能互读。
+            </p>
+          </div>
+          <div class="panel">
+            <h3>03　项目共享 · 待设计</h3>
+            <p>
+              将来再明确谁可以访问哪些项目、能读还是能写，以及如何撤销权限。
+            </p>
+          </div>
+        </div>
+      </section>
+      <footer>
+        第一阶段实现快照 · 单实例部署 ·
+        示意数据，页面不连接服务。图中按职责归类，省略响应回程和部分内部调用。
+      </footer>
+    </main>
+    <dialog aria-labelledby="title">
+      <div class="top">
+        <h2 id="title"></h2>
+        <button id="close" aria-label="关闭">×</button>
+      </div>
+      <p id="desc"></p>
+      <p id="example"></p>
+      <small>对应代码 · backend/basic_memory_platform/</small>
+      <div id="source"></div>
+    </dialog>
+    <script>
+      const $ = (s) => document.querySelector(s);
+      const symbols = {
+        layers: "M12 2 2 7l10 5 10-5z M2 12l10 5 10-5 M2 17l10 5 10-5",
+        print: "M6 9V3h12v6 M6 17H3V9h18v8h-3 M6 14h12v7H6z M17 11.5h1",
+        grid: "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
+        api: "M2 4h20v13H2z M8 21h8 M12 17v4 M6 8l3 2.5L6 13 M12 13h5",
+        auth: "M12 2l9 4v6q-1 7-9 10-8-3-9-10V6z M8 12l3 3 5-6",
+        project:
+          "M2 6q0-2 2-2h6l3 3h7q2 0 2 2v9q0 2-2 2H4q-2 0-2-2z M8 14l3 3 5-6",
+        db: "M4 6a8 3.5 0 1 0 16 0 8 3.5 0 1 0-16 0 M4 6v12a8 3.5 0 0 0 16 0V6 M4 12a8 3.5 0 0 0 16 0",
+        note: "M5 2h9l5 5v15H5z M14 2v6h5 M9 12h6 M9 16h5",
+        file: "M3 4h18v16H3z M6 15V9l3 3 3-3v6 M17 9v6m-2-2 2 2 2-2",
+        sync: "M20 5v5h-5 M4 19v-5h5 M20 10a8.2 8.2 0 0 0-15-3 M4 14a8.2 8.2 0 0 0 15 3",
+        engine:
+          "M5 5h14v14H5z M9 9h6v6H9z M9 2v3 M15 2v3 M9 19v3 M15 19v3 M2 9h3 M2 15h3 M19 9h3 M19 15h3",
+        install: "M12 3v12 M7 10l5 5 5-5 M3 15v5h18v-5",
+        pkg: "M12 2 3 7v10l9 5 9-5V7z M3 7l9 5 9-5 M12 12v10 M7.5 4.5l9 5",
+      };
+      function el(tag, text, cls) {
+        const e = document.createElement(tag);
+        if (text) e.textContent = text;
+        if (cls) e.className = cls;
+        return e;
+      }
+      function svg(tag, attrs) {
+        const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+        for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+        return e;
+      }
+      function icon(key) {
+        const i = svg("svg", { viewBox: "0 0 24 24", "aria-hidden": true });
+        i.append(svg("path", { d: symbols[key] }));
+        return i;
+      }
+      $("#logo").append(icon("layers"));
+      $("#print").prepend(icon("print"));
+      $("#print").onclick = () => window.print();
+      const items = [
+        [
+          "api",
+          "平台入口 · FastAPI",
+          "接收网页发来的 API 请求",
+          "浏览器负责显示页面。用户每点一次打开、保存或安装，网页就把相应请求交给平台，再由路由找到处理函数。",
+          "平台还在启动时检查数据库迁移、恢复待发布的项目配置，并检查上次安装是否中断。",
+          ["app.py", "api/notes.py · api/projects.py · api/admin.py"],
+        ],
+        [
+          "auth",
+          "身份与权限",
+          "确认是谁，能操作什么",
+          "登录时平台签发令牌（JWT）。后续请求携带令牌，后端验证后查找账户。需要工作区时，由后端根据账户查找所属工作区。",
+          "登录凭证缺失或失效返回 401。普通用户提交管理员安装请求返回 403。项目内容另有归属检查。",
+          [
+            "auth.py · authenticated_user / administrator / user_workspace",
+            "api/dependencies.py · owner_access",
+          ],
+        ],
+        [
+          "project",
+          "工作区与项目管理",
+          "查归属、建项目、设默认、归档",
+          "一个账户拥有一个工作区。每个项目都有自己的平台编号。访问笔记时，平台只在当前工作区内找有效项目，并核验项目目录。",
+          "显式指定的项目无效时，平台会停止请求。仅旧版兼容入口可以省略项目编号并选用默认项目。",
+          [
+            "api/dependencies.py · owner_access",
+            "application/projects.py · get_active",
+            "domain/projects.py",
+          ],
+        ],
+        [
+          "db",
+          "平台数据库",
+          "登记用户、工作区和项目关系",
+          "平台用 SQLAlchemy 访问 SQLite 或 PostgreSQL，保存所有账户和项目登记信息，包括哪个项目是默认项目，以及项目对应的引擎编号。",
+          "它像一本目录册。项目登记在这里，笔记正文则保存在项目文件夹中。数据库结构由 Alembic 迁移管理。",
+          [
+            "infrastructure/db/models.py",
+            "infrastructure/db/session.py",
+            "migrations/",
+          ],
+        ],
+        [
+          "note",
+          "笔记与图谱",
+          "在已核验的项目内读写文件",
+          "笔记路由先调用 owner_access，得到当前用户有权使用的项目根目录。文件模块检查相对路径，防止请求跑到项目目录外。",
+          "读取时返回内容摘要。编辑器保存时用摘要检查文件是否被别人改过，版本冲突返回 409。本地图谱也可直接从笔记生成。",
+          [
+            "api/notes.py · _scope / read_note",
+            "infrastructure/notes/filesystem.py",
+            "infrastructure/notes/views.py",
+          ],
+        ],
+        [
+          "file",
+          "Markdown 文件",
+          "每个项目使用独立目录",
+          "在 BMP_DATA_DIR/users/{user_id}/ 下，旧默认项目沿用 notes/。新项目使用 projects/{project_id}/。两个项目中可以存在同名笔记。",
+          "平台编辑器会在 history/{project_id}/ 内按文件保留最多 30 份旧正文。外部编辑不保证留存历史。",
+          [
+            "infrastructure/project_storage.py",
+            "infrastructure/notes/filesystem.py",
+          ],
+        ],
+        [
+          "sync",
+          "项目同步",
+          "把项目清单交给工作区引擎",
+          "平台项目编号和引擎内部编号可以不同。显式同步会发布工作区配置，请求引擎重新登记项目，核实对应关系后写回平台数据库。",
+          "这是登记项目的过程，不会把不同项目的笔记合并。工作区引擎未能运行时，同步可能返回 synced 为 false。",
+          [
+            "api/projects.py · sync_registry",
+            "application/projects.py · synchronize",
+          ],
+        ],
+        [
+          "engine",
+          "工作区引擎进程",
+          "按需启动，工作区之间分开运行",
+          "同一工作区的多个项目使用同一个 Basic Memory API 子进程。它只监听本机回环地址，平台通过项目映射将引擎请求转给它。",
+          "引擎的数据按工作区分开。SQLite 使用各自的数据文件，PostgreSQL 使用各自的数据库。平台管理这些子进程的启动和停止。",
+          [
+            "manager.py · ensure_api_server",
+            "api/workspace.py · _proxy_project_memory",
+            "workspace.py",
+          ],
+        ],
+        [
+          "install",
+          "后台安装任务",
+          "仅管理员提交，平台一次执行一个",
+          "安装请求受理后返回 202 和任务编号，后台继续执行。重复提交正在运行的任务返回 409。登录用户都能查询当前或最近一次任务。",
+          "网页刷新后可以重新查询进度。开始和结束状态写入 installation.json，过程中的最近 12 条事件保留在内存。平台进程重启后，未完成任务标为中断。",
+          [
+            "api/admin.py · start_installation / job_status",
+            "application/installations.py · InstallationService",
+          ],
+        ],
+        [
+          "pkg",
+          "共用的引擎安装环境",
+          "所有工作区使用同一个安装版本",
+          "管理员选择的 Basic Memory 版本安装在平台管理的公共环境里。各工作区从这里启动自己的进程。",
+          "更换版本会停止工作区进程，后续按需启动。安装期间依赖引擎的请求可能暂不可用，本地笔记和图谱仍能使用。",
+          [
+            "infrastructure/runtime/packages.py",
+            "application/installations.py",
+            "manager.py",
+          ],
+        ],
+      ];
+      const scenes = [
+        [
+          "grid",
+          "全貌",
+          [0, 1, 2, 3],
+          "如何读这张图",
+          "从左到右看，四行代表四类工作。蓝色查归属，绿色读文件，紫色调用工作区引擎，橙色更换整个平台的引擎版本。",
+          "",
+          [],
+        ],
+        [
+          "note",
+          "打开笔记",
+          [0, 1],
+          "打开「工作 / 周报.md」",
+          "读笔记只需要平台数据库和项目文件。即使引擎暂时离线，也能打开已有的 Markdown 笔记。",
+          "GET /api/workspace/projects/{id}/notes/{path}",
+          [
+            ["确认身份", "验证登录令牌，找到小林的工作区。"],
+            ["查项目", "核对 A1 属于小林且处于活动状态。"],
+            ["读取文件", "只在 A1 的目录内寻找周报.md。"],
+            ["返回正文", "同时返回内容摘要，供下次保存时检查冲突。"],
+          ],
+        ],
+        [
+          "sync",
+          "同步项目",
+          [0, 2],
+          "让引擎认识新项目",
+          "平台和引擎各有一套项目编号。同步把两边对应起来，普通笔记读取不会触发这项操作。",
+          "POST /api/workspace/projects/sync",
+          [
+            ["确定范围", "从登录身份找到当前工作区。"],
+            ["发布配置", "锁定该工作区，写出项目清单。"],
+            ["调用引擎", "按需启动该工作区进程，请求同步清单。"],
+            ["核对编号", "检查项目映射是否齐全且唯一，再写回平台库。"],
+          ],
+        ],
+        [
+          "install",
+          "安装引擎",
+          [3],
+          "为什么刷新网页后还能看到安装进度？",
+          "安装由平台后台执行。网页只负责查询进度。平台本身重启会中断任务，无法从中断处续装。",
+          "POST /api/installation/install",
+          [
+            ["检查权限", "平台确认提交者是管理员。"],
+            ["接受任务", "返回 202。已有任务执行时返回 409。"],
+            ["安装公共版本", "停止工作区引擎进程，在共用环境中安装。"],
+            [
+              "重新查进度",
+              "网页轮询 GET /api/installation/job，刷新后重新查询。",
+            ],
+          ],
+        ],
+      ];
+      const dialog = $("dialog");
+      $("#close").onclick = () => dialog.close();
+      dialog.onclick = (e) => {
+        if (e.target === dialog && !dialog.matches(":hover")) dialog.close();
+      };
+      items.forEach(([id, name, sub, desc, example, src], i) => {
+        const b = el(
+          "button",
+          null,
+          "n c" + Math.max(0, Math.floor((i - 2) / 2)),
+        );
+        b.id = id;
+        b.setAttribute("aria-haspopup", "dialog");
+        const mark = el("span", null, "icon"),
+          words = el("span");
+        mark.append(icon(id));
+        words.append(el("strong", name), el("small", sub));
+        b.append(mark, words);
+        b.onclick = () => {
+          $("#title").textContent = name;
+          $("#desc").textContent = desc;
+          $("#example").textContent = example;
+          $("#source").replaceChildren(...src.map((s) => el("code", s)));
+          dialog.showModal();
+        };
+        $(i < 2 ? "#entrance" : ".canvas").append(b);
+      });
+      let current = 0;
+      function select(i) {
+        current = i;
+        const [, , rows, title, summary, endpoint, steps] = scenes[i];
+        document
+          .querySelectorAll("nav button")
+          .forEach((b, j) => b.setAttribute("aria-pressed", i === j));
+        items.slice(2).forEach(([id], j) => {
+          const b = $("#" + id),
+            included = rows.includes(Math.floor(j / 2));
+          b.classList.toggle("active", !!i && included);
+          b.classList.toggle("dim", !included);
+        });
+        $("#caption").textContent = title;
+        $("#summary").textContent = summary;
+        $("#endpoint").replaceChildren(
+          endpoint
+            ? el("code", endpoint)
+            : el("span", "点击任一模块查看说明和源码位置", "hint"),
+        );
+        $("#steps").replaceChildren(
+          ...steps.map(([name, body]) => {
+            const li = el("li");
+            li.append(el("b", name), body);
+            return li;
+          }),
+        );
+        draw();
+      }
+      scenes.forEach(([key, label], i) => {
+        const b = el("button", label);
+        b.prepend(icon(key));
+        b.onclick = () => select(i);
+        $("nav").append(b);
+      });
+      function draw() {
+        const chart = $(".canvas").getBoundingClientRect(),
+          lines = $("#lines");
+        lines.replaceChildren();
+        const pos = (id) => {
+          const r = $("#" + id).getBoundingClientRect();
+          return {
+            l: r.left - chart.left,
+            r: r.right - chart.left,
+            t: r.top - chart.top,
+            b: r.bottom - chart.top,
+            x: r.left - chart.left + r.width / 2,
+            y: r.top - chart.top + r.height / 2,
+          };
+        };
+        const api = pos("api"),
+          auth = pos("auth"),
+          mobile = matchMedia("(max-width:760px)").matches;
+        function link(d, x, y, c, down = false) {
+          lines.append(svg("path", { d, stroke: c, "stroke-width": 1.6 }));
+          lines.append(
+            svg("path", {
+              d: down
+                ? "M" + x + " " + y + "l-4 -7h8z"
+                : "M" + x + " " + y + "l-7 -4v8z",
+              fill: c,
+              stroke: "none",
+            }),
+          );
+        }
+        if (mobile)
+          link(
+            "M" + api.r + " " + api.y + "H" + auth.l,
+            auth.l - 2,
+            api.y,
+            "#698698",
+          );
+        else
+          link(
+            "M" + api.x + " " + api.b + "V" + auth.t,
+            api.x,
+            auth.t - 2,
+            "#698698",
+            true,
+          );
+        const active = scenes[current][2];
+        const first = pos("project"),
+          last = pos("install");
+        const branch = auth.r + (first.l - auth.r) * 0.39;
+        if (!mobile)
+          lines.append(
+            svg("path", {
+              d:
+                "M" +
+                auth.r +
+                " " +
+                auth.y +
+                "H" +
+                branch +
+                "M" +
+                branch +
+                " " +
+                first.y +
+                "V" +
+                last.y,
+              stroke: "#9bafba",
+              "stroke-width": 1.6,
+            }),
+          );
+        for (let i = 0; i < 4; i++) {
+          const id = items[2 + i * 2][0],
+            a = pos(id),
+            b = pos(items[3 + i * 2][0]);
+          const c = active.includes(i)
+            ? getComputedStyle($("#" + id + " .icon")).color
+            : "#bac8d0";
+          if (!mobile) {
+            link("M" + branch + " " + a.y + "H" + a.l, a.l - 2, a.y, c);
+            lines.append(
+              svg("circle", {
+                cx: branch,
+                cy: a.y,
+                r: 3.4,
+                fill: c,
+                stroke: "white",
+              }),
+            );
+          }
+          link("M" + a.r + " " + a.y + "H" + b.l, b.l - 2, a.y, c);
+        }
+      }
+      select(0);
+      new ResizeObserver(draw).observe($(".canvas"));
+      window.addEventListener("beforeprint", draw);
+    </script>
+  </body>
+</html>

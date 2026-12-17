@@ -3,13 +3,16 @@
 import asyncio
 import json
 import os
+import tempfile
 import unittest
 from pathlib import Path
 
 import httpx
-
 from basic_memory_platform.manager import ensure_api_server, stop_workspace_apis
-from basic_memory_platform.workspace import workspace_summary
+from basic_memory_platform.workspace import (
+    resolve_basic_memory_project_id,
+    workspace_summary,
+)
 
 
 @unittest.skipUnless(
@@ -17,6 +20,55 @@ from basic_memory_platform.workspace import workspace_summary
     "Set BMP_TEST_RUNTIME_ROOT to a data root containing basic-memory-runtime",
 )
 class InstalledRuntimeTests(unittest.TestCase):
+    def test_two_project_mappings_and_same_path_previews(self) -> None:
+        data_root = Path(os.environ["BMP_TEST_RUNTIME_ROOT"]).resolve()
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            home = Path(tmp)
+            config = home / "config"
+            config.mkdir()
+            roots = {"main": home / "notes", "research": home / "projects" / "two"}
+            for name, root in roots.items():
+                root.mkdir(parents=True)
+                (root / "same.md").write_text(f"# Only {name}", encoding="utf-8")
+            (config / "config.json").write_text(
+                json.dumps(
+                    {
+                        "database_backend": "sqlite",
+                        "default_project": "main",
+                        "projects": {
+                            k: {"path": str(v), "mode": "local"}
+                            for k, v in roots.items()
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            async def verify() -> None:
+                try:
+                    runtime = await ensure_api_server(home, data_root)
+                    self.assertTrue(runtime["running"], runtime.get("reason"))
+                    async with httpx.AsyncClient(trust_env=False, timeout=30) as client:
+                        response = await client.post(
+                            f"{runtime['url']}/v2/projects/config/sync"
+                        )
+                        response.raise_for_status()
+                    ids = set()
+                    for name, root in roots.items():
+                        external = await resolve_basic_memory_project_id(home, root)
+                        self.assertTrue(external)
+                        ids.add(external)
+                        summary = await workspace_summary(home, root, external)
+                        self.assertEqual(summary["notes"], 1)
+                        self.assertIn(
+                            f"# Only {name}", summary["previews"][0]["preview"]
+                        )
+                    self.assertEqual(len(ids), 2)
+                finally:
+                    await stop_workspace_apis()
+
+            asyncio.run(verify())
+
     def test_workspace_api_starts_and_serves_upstream_openapi(self) -> None:
         data_root = Path(os.environ["BMP_TEST_RUNTIME_ROOT"]).resolve()
         home = data_root / "integration-workspace"

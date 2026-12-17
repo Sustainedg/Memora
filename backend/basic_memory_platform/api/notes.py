@@ -1,0 +1,129 @@
+"""Human note routes; authorization is resolved before entering the file adapter."""
+
+from asyncio import to_thread
+from dataclasses import asdict
+from pathlib import Path
+from typing import NoReturn
+
+from fastapi import APIRouter, Depends, HTTPException
+
+from basic_memory_platform.api.dependencies import Action, owner_access
+from basic_memory_platform.auth import authenticated_user
+from basic_memory_platform.infrastructure.db.models import User
+from basic_memory_platform.infrastructure.notes.filesystem import (
+    NoteAlreadyExists,
+    NoteConflict,
+    NoteNotFound,
+    NotePathInvalid,
+    markdown_files,
+)
+from basic_memory_platform.schemas import NoteWrite
+
+router = APIRouter(prefix="/api/workspace", tags=["notes"])
+
+
+def _http_note_error(
+    error: NoteNotFound | NoteAlreadyExists | NoteConflict | NotePathInvalid,
+) -> NoReturn:
+    if isinstance(error, NoteNotFound):
+        raise HTTPException(404, "Note not found") from error
+    if isinstance(error, NoteAlreadyExists):
+        raise HTTPException(409, "A note already exists at this path") from error
+    if isinstance(error, NoteConflict):
+        raise HTTPException(
+            409, "Note changed since it was opened; reload before saving"
+        ) from error
+    if isinstance(error, NotePathInvalid):
+        raise HTTPException(422, "Note path must stay inside the Project") from error
+    raise error
+
+
+def _project_id(project_id: str) -> str:
+    return project_id
+
+
+async def _scope(
+    user: User, project_id: str | None, action: Action
+) -> tuple[Path, Path]:
+    access = await owner_access(user, project_id, action)
+    return access.root, Path(access.workspace.data_dir) / "history" / access.project.id
+
+
+@router.get("/projects/{project_id}/notes/{note_path:path}")
+async def read_note(
+    note_path: str,
+    user: User = Depends(authenticated_user),
+    project_id: str | None = Depends(_project_id),
+) -> dict[str, str]:
+    root, _ = await _scope(user, project_id, Action.READ)
+    try:
+        return asdict(await markdown_files.read(root, note_path))
+    except (NoteNotFound, NotePathInvalid) as error:
+        _http_note_error(error)
+
+
+@router.post("/projects/{project_id}/notes")
+async def create_note(
+    data: NoteWrite,
+    path: str,
+    user: User = Depends(authenticated_user),
+    project_id: str | None = Depends(_project_id),
+) -> dict[str, str]:
+    root, _ = await _scope(user, project_id, Action.WRITE)
+    try:
+        return asdict(await markdown_files.create(root, path, data.content))
+    except (NoteAlreadyExists, NotePathInvalid) as error:
+        _http_note_error(error)
+
+
+@router.put("/projects/{project_id}/notes/{note_path:path}")
+async def update_note(
+    note_path: str,
+    data: NoteWrite,
+    user: User = Depends(authenticated_user),
+    project_id: str | None = Depends(_project_id),
+) -> dict[str, str]:
+    root, history = await _scope(user, project_id, Action.WRITE)
+    try:
+        return asdict(
+            await markdown_files.update(
+                root, note_path, data.content, data.expected_sha256, history=history
+            )
+        )
+    except (NoteNotFound, NoteConflict, NotePathInvalid) as error:
+        _http_note_error(error)
+
+
+@router.get("/projects/{project_id}/history")
+async def history(
+    project_id: str,
+    path: str,
+    revision: str | None = None,
+    user: User = Depends(authenticated_user),
+) -> list[dict[str, object]] | dict[str, str]:
+    root, folder = await _scope(user, project_id, Action.HISTORY)
+    try:
+        return await to_thread(markdown_files.revisions, root, path, folder, revision)
+    except (NoteNotFound, NotePathInvalid) as error:
+        _http_note_error(error)
+
+
+@router.get("/notes/{note_path:path}")
+async def read_default_note(
+    note_path: str, user: User = Depends(authenticated_user)
+) -> dict[str, str]:
+    return await read_note(note_path, user, None)
+
+
+@router.post("/notes")
+async def create_default_note(
+    data: NoteWrite, path: str, user: User = Depends(authenticated_user)
+) -> dict[str, str]:
+    return await create_note(data, path, user, None)
+
+
+@router.put("/notes/{note_path:path}")
+async def update_default_note(
+    note_path: str, data: NoteWrite, user: User = Depends(authenticated_user)
+) -> dict[str, str]:
+    return await update_note(note_path, data, user, None)

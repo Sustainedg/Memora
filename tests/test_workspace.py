@@ -17,14 +17,14 @@ class WorkspaceSummaryTests(unittest.IsolatedAsyncioTestCase):
             (home / "notes" / "one.md").write_text("# One\nBody", encoding="utf-8")
             database = sqlite3.connect(home / "config" / "memory.db")
             database.executescript(
-                "CREATE TABLE entity (id INTEGER, content_type TEXT);"
-                "INSERT INTO entity VALUES (1, 'text/markdown'), (2, 'text/plain');"
-                "CREATE TABLE search_vector_chunks (id INTEGER, embedding_status TEXT);"
-                "INSERT INTO search_vector_chunks VALUES (1, 'ready'), (2, 'pending');"
+                "CREATE TABLE project (id INTEGER PRIMARY KEY, external_id TEXT);"
+                "INSERT INTO project VALUES (1, 'project-one');"
+                "CREATE TABLE search_vector_chunks (id INTEGER, project_id INTEGER, embedding_status TEXT);"
+                "INSERT INTO search_vector_chunks VALUES (1, 1, 'ready'), (2, 1, 'pending');"
             )
             database.close()
 
-            result = await workspace_summary(home)
+            result = await workspace_summary(home, memory_project_id="project-one")
 
             self.assertEqual(result["notes"], 1)
             self.assertGreater(result["storage_bytes"], 0)

@@ -13,14 +13,19 @@ class WorkspaceGraphTests(unittest.IsolatedAsyncioTestCase):
             notes.mkdir()
             nested = notes / "topics"
             nested.mkdir()
-            (notes / "one.md").write_text("Links [[topics/two#Part|the note]] and [[missing]]", encoding="utf-8")
+            (notes / "one.md").write_text(
+                "Links [[topics/two#Part|the note]] and [[missing]]", encoding="utf-8"
+            )
             (nested / "two.md").write_text("Back [[one]]", encoding="utf-8")
             graph = await workspace_graph(home)
             self.assertEqual(len(graph["nodes"]), 2)
-            self.assertEqual(graph["edges"], [
-                {"source": "one.md", "target": "topics/two.md"},
-                {"source": "topics/two.md", "target": "one.md"},
-            ])
+            self.assertEqual(
+                graph["edges"],
+                [
+                    {"source": "one.md", "target": "topics/two.md"},
+                    {"source": "topics/two.md", "target": "one.md"},
+                ],
+            )
 
     async def test_graph_does_not_follow_symlinked_notes(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -34,3 +39,7 @@ class WorkspaceGraphTests(unittest.IsolatedAsyncioTestCase):
             except OSError:
                 self.skipTest("Symlinks are unavailable")
             self.assertEqual((await workspace_graph(root))["nodes"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

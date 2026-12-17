@@ -1,0 +1,57 @@
+import type * as d3 from "d3";
+
+export type GraphNode = d3.SimulationNodeDatum & {
+  id: string;
+  title: string;
+  path: string;
+  links: number;
+};
+
+export type Graph = {
+  nodes: GraphNode[];
+  edges: { source: string; target: string }[];
+};
+
+export type Project = {
+  id: string;
+  name: string;
+  is_default: boolean;
+  created_at: string;
+  state: string;
+  visibility: string;
+};
+
+export type DashboardSummary = {
+  sync_pending: boolean;
+  previews: { path: string; preview: string; modified: number }[];
+  notes: number;
+  storage_bytes: number;
+  vectors: { total: number; ready: number; pending: number };
+  runtime: { running: boolean; reason?: string };
+  project: Project;
+  api_base: string;
+};
+
+export type EmbeddingSettings = {
+  configured: boolean;
+  provider: string;
+  model: string;
+  api_base?: string | null;
+  dimensions?: number | null;
+  key_saved: boolean;
+};
+
+export type WorkspaceSettings = Record<string, unknown> & {
+  schema: Record<
+    string,
+    {
+      default: string | number | boolean;
+      bounds: [number, number] | null;
+      choices: string[];
+    }
+  >;
+  overrides: string[];
+  reranker_api_base: string | null;
+  reranker_api_key_configured: boolean;
+  editable_settings: Record<string, string | number | boolean>;
+};

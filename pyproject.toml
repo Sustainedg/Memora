@@ -7,6 +7,7 @@ dependencies = [
     "fastapi[standard]>=0.115",
     "sqlalchemy[asyncio]>=2.0",
     "aiosqlite>=0.20",
+    "alembic>=1.13",
     "pydantic[email]>=2.9",
     "pwdlib[argon2]>=0.2.1",
     "pyjwt>=2.8",
@@ -14,6 +15,9 @@ dependencies = [
     "asyncpg>=0.30",
     "packaging>=24",
 ]
+
+[project.optional-dependencies]
+dev = ["ruff==0.17.7"]
 
 [project.scripts]
 basic-memory-platform = "basic_memory_platform.cli:main"
@@ -27,6 +31,10 @@ packages = ["backend/basic_memory_platform"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "frontend/dist" = "basic_memory_platform/frontend"
+"backend/basic_memory_platform/migrations/script.py.mako" = "basic_memory_platform/migrations/script.py.mako"
 
 [tool.ruff.lint]
-ignore = ["B008"]
+select = ["E4", "E7", "E9", "F", "I", "B", "UP", "SIM", "BLE", "ASYNC"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Query", "fastapi.Header"]

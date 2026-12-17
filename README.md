@@ -21,7 +21,7 @@
 .
 ├─ backend/            # 后端服务（Python / FastAPI）
 │  └─ basic_memory_platform/
-├─ frontend/           # 前端界面（TypeScript / Vite）
+├─ frontend/           # 前端界面（Vue 3 / TypeScript / Vite）
 ├─ tests/              # 自动化测试
 ├─ Dockerfile
 ├─ compose.yaml
@@ -30,23 +30,49 @@
 
 ---
 
+## 文档入口
+
+- [后端架构图](docs/backend-architecture.html) 可在本地浏览器打开，按打开笔记、同步项目和安装引擎三个场景查看请求路径。
+
+- [第一阶段核查](docs/phase-one-review.md)记录已验证的行为、故障复现和接入 Agent 前的验收条件。
+- [架构规划](docs/architecture.md)：现状、目标边界、Workspace、Project 与 Agent 项目级授权模型及分阶段实施顺序。
+- [编码规范](docs/coding-standards.md)：后端、前端、授权、存储、测试和提交约定。
+  - 在仓库根目录使用独立 Python 虚拟环境、Node.js 24 和 pnpm 11.25.0。首次执行 `python scripts/check.py --install` 安装依赖并检查，日常执行 `python scripts/check.py`。检查会重新构建前端。
+- [ADR-0001：Project 授权边界](docs/decisions/0001-project-authorization-boundary.md)：采用 Project 作为首要记忆访问控制边界的决定。
+
 ## ✦ 功能速览
 
-- **多工作区管理**：每个工作区拥有独立的配置目录、Markdown 笔记目录，以及（使用 PostgreSQL 时）由平台预置的数据库。
-- **独立后端实例**：平台为每个活跃工作区启动一个仅监听本机回环地址的 Basic Memory API 进程，并通过需要认证的 `/api/memory/` 路由代理访问。
+- **多工作区与多项目**：每个账号拥有独立 Workspace，可创建多个 Project；旧 `notes/` 目录会作为默认私有 Project 保留。
+- **项目级访问路由**：笔记、图谱、摘要和 Basic Memory API 请求都绑定平台 Project ID，并由服务端映射到对应的 Basic Memory Project。
+- **归档与恢复**：归档后立即停止平台访问，保留 Markdown 和笔记历史。项目注册通过工作区同步更新。归档项目保留名称，恢复需要原目录仍存在。
 - **账号与权限**：全新平台上的首个账号获取管理员角色，之后注册的账号仅拥有工作区访问权。
+  - 受保护接口缺少有效登录凭证时返回 401。普通账号访问管理员功能时返回 403，保留登录状态。
 - **管理员概览**：聚合展示注册用户数、工作区数、笔记数、存储占用、向量就绪度与 Basic Memory 版本；仅提供聚合计数，工作区笔记内容仅对其所有者可见。
-- **仪表盘**：内置嵌入模型设置面板（FastEmbed 或 OpenAI 兼容 API）、实时供应商连通测试、笔记/存储/向量摘要，以及最多 5 条 Markdown 预览。
+- **项目仪表盘**：可创建、切换、设为默认或安全删除项目；摘要、图谱和笔记读写均限定在当前项目。
+- **工作区设置**支持检索、嵌入、重排序、索引、笔记和环境参数。可搜索参数名、测试嵌入连接和批量保存。平台建议值只作参考，未写入的参数由实际安装的引擎决定。
+- **笔记版本**保留平台编辑器最近 30 次修改前的快照。旧版本先载入编辑器，确认保存才会覆盖当前正文。直接修改文件或调用上游 API 不产生平台快照。备份时包含工作区内的 `history/`。
+- **版本管理**提供版本检测、管理员安装与切换、当前工作区引擎重启和项目同步。所有用户共用安装环境。切换版本会停止已运行的进程，包降级无法回滚引擎数据库，操作前需另行备份。
+- 安装由后台执行。刷新或切换页面后可以继续查看阶段、依赖、耗时和结果。写入计数只统计本次计划安装且已写入 RECORD 的包。任务完成后仍需单独核对工作区进程和索引状态。平台服务重启会中断正在执行的安装，需要管理员检查后重新提交。
 - **密钥保护**：API 密钥仅以已配置/未配置状态返回；留空密钥输入框会保留已存密钥，`clear_api_key` 字段可将其清除。
 
 ---
 
 ## ⚀ 快速开始
 
+本次重构需要前后端一起更新。升级已有安装时先停止旧进程，备份平台数据库、用户目录和独立引擎数据库，保留原来的环境变量与签名密钥。执行前端构建和 `basic-memory-platform db upgrade` 后再启动。迁移 `0004_registry` 会检查项目状态、可见范围和默认项目数量，异常时停止，避免自动替用户选择默认项目。
+
+```powershell
+pnpm --dir frontend install --frozen-lockfile
+pnpm --dir frontend build
+```
+
+以下 Python 环境和随机密钥初始化适用于全新安装。
+
 ```powershell
 $env:BMP_SECRET_KEY = (python -c "import secrets; print(secrets.token_urlsafe(48))")
 python -m venv .venv
 .venv\Scripts\pip install -e .
+.venv\Scripts\basic-memory-platform db upgrade
 .venv\Scripts\basic-memory-platform
 ```
 
@@ -93,7 +119,10 @@ Basic Memory 仅在收到已认证的安装请求后，才会安装到平台管�
 ## ◧ 工作区架构
 
 - 每个工作区拥有私有配置与 Markdown 目录；若使用 PostgreSQL，则同时拥有平台预置的数据库。
-- 平台为每个活跃工作区启动一个仅绑定回环地址的 Basic Memory API 进程，并通过需认证的 `/api/memory/` 路由代理其 API。
+- 平台为每个活跃工作区启动一个仅绑定回环地址的 Basic Memory API 进程，并通过需认证的 `/api/workspace/projects/{project_id}/memory/` 路由代理到项目外部 UUID。
+- 每个 Project 的路径由平台在所属 Workspace 内生成；用户不能提交任意服务器路径。
+- 删除时文件不被清理，默认项目必须先切换为其他项目才可移除。
+- 项目管理操作先提交平台数据并登记待同步，再更新引擎配置。启动时重新发布待同步配置，不启动所有空闲引擎。进入「版本管理 → 立即同步」执行上游注册并核对项目映射。离线期间可读写本地文件。映射同步成功与向量生成完成是两个独立状态。
 - `workspace` 关系是所有权边界；未来可演变为工作区成员模型，而无需向 Basic Memory 自有表添加租户字段。
 
 ---
@@ -125,9 +154,11 @@ pnpm dev
 
 ## ⚐ Docker 部署
 
-仓库内附带 `Dockerfile` 与 `compose.yaml`，可直接使用 Docker Compose 构建并启动平台服务（默认映射 `127.0.0.1:8787`，数据位于命名卷 `platform-data`）。
+仓库内附带 `Dockerfile` 与 `compose.yaml`。首次部署或升级版本后，先显式应用数据库迁移，再启动平台服务（默认映射 `127.0.0.1:8787`，数据位于命名卷 `platform-data`）：
 
 ```powershell
+docker compose -f compose.yaml build
+docker compose -f compose.yaml run --rm platform basic-memory-platform db upgrade
 docker compose -f compose.yaml up --build
 ```
 
