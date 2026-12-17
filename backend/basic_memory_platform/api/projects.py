@@ -12,6 +12,7 @@ from basic_memory_platform.application.projects import (
     ProjectNotFound,
     ProjectPathViolation,
     ProjectRegistryUnavailable,
+    ProjectStorageMissing,
 )
 from basic_memory_platform.auth import authenticated_user, user_workspace
 from basic_memory_platform.infrastructure.db.models import Project, User
@@ -77,7 +78,9 @@ async def create_project(
 ) -> ProjectResponse:
     workspace = await user_workspace(user)
     try:
-        return _response(await project_service.create(workspace, data.name))
+        return _response(
+            await project_service.create(workspace, data.name, data.request_id)
+        )
     except ValueError as error:
         raise HTTPException(422, str(error)) from error
     except (
@@ -123,5 +126,16 @@ async def restore_project(
     workspace = await user_workspace(user)
     try:
         return _response(await project_service.restore(workspace, project_id))
+    except ProjectStorageMissing as error:
+        raise HTTPException(409, "Original project directory is missing") from error
     except (ProjectNotFound, ProjectPathViolation, ProjectRegistryUnavailable) as error:
+        _raise_project_error(error)
+
+
+@router.post("/sync")
+async def sync_registry(user: User = Depends(authenticated_user)) -> dict[str, bool]:
+    workspace = await user_workspace(user)
+    try:
+        return {"synced": await project_service.synchronize(workspace)}
+    except ProjectRegistryUnavailable as error:
         _raise_project_error(error)

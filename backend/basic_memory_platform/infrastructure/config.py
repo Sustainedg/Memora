@@ -40,9 +40,7 @@ class WorkspaceConfigStore:
         remove_keys: tuple[str, ...] = (),
     ) -> dict[str, object]:
         async with self._lock:
-            return await asyncio.to_thread(
-                self._update, home, values, remove_keys
-            )
+            return await asyncio.to_thread(self._update, home, values, remove_keys)
 
     async def sync_project_registry(
         self, home: Path, projects: Sequence[ProjectRegistryEntry]

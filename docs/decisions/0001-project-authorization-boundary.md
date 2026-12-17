@@ -1,11 +1,11 @@
 # ADR-0001：以 Project 作为记忆访问控制边界
 
-- 状态：接受；阶段一（用户级 Workspace 隔离与多 Project 管理）已实现，Agent 身份、私有项目与共享授权仍为后续阶段。
+- 已接受 Workspace 和 Project 的边界划分。阶段一已实现用户侧主要流程，验收缺口见[核查记录](../phase-one-review.md)。阶段二每个可用 Agent 独占一个私有 Project。第 6 条是阶段三待确认的共享范围提案，不适用于阶段二。
 - 日期：2026-12-17。
 
 ## 背景
 
-平台当前以 User 和 Workspace 隔离数据，但笔记接口、图谱和摘要按一个固定目录工作，没有 Project 注册表或 Agent 身份。现有架构草案曾考虑在单个笔记集合中通过 scope 区分用户私有、Agent 私有和共享笔记。
+引入 Project 注册表之前，平台以 User 和 Workspace 隔离数据，笔记接口、图谱和摘要按一个固定目录工作。早期草案曾考虑在单个笔记集合中通过 scope 区分用户私有、Agent 私有和共享笔记。
 
 上游 Basic Memory 已将 Project 定义为独立知识库，具有各自的笔记、图谱和搜索索引。Agent 需要一个私有知识库，并可选择与同一 Workspace 的其他 Agent 共享某个知识库。以 Note 为首要授权对象会重复实现上游 Project 边界，并要求平台在每一种检索和图谱操作中维护更细粒度的过滤。
 

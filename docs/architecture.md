@@ -1,8 +1,9 @@
 # 架构规划
 
-> 状态：第一阶段的用户级 Workspace 隔离和多 Project 管理已实现；Agent 私有项目与共享项目权限仍是后续阶段。本文同时记录当前实现和目标架构。
+> 第一阶段已实现用户侧主要流程，运行时同步与故障恢复仍需验收。见[第一阶段核查](phase-one-review.md)。第 1 节描述现状，后续为设计和验收目标。阶段二每个可用 Agent 独占一个私有 Project。所有共享规则仅属阶段三提案，尤其是全员默认可读的范围尚待决定。
 
 架构边界决策记录见 [ADR-0001](decisions/0001-project-authorization-boundary.md)。
+引擎安装和版本接口的生命周期见 [ADR-0002](decisions/0002-installation-jobs.md)。
 
 ## 1. 当前实现
 
@@ -12,7 +13,10 @@
 - BMP_DATABASE_URL 决定部署数据库类型。SQLite 下每个 Workspace 使用独立数据文件；PostgreSQL 下平台为每个 Workspace 预置独立数据库。
 - Basic Memory 作为独立安装包运行。平台为每个活跃 Workspace 启动一个只监听回环地址的 Basic Memory API 子进程。
 - 人类用户 JWT 保护项目路由。项目列表、摘要、图谱、笔记读写和 Basic Memory API 代理都校验认证用户所属的 Workspace 与平台 Project ID；兼容笔记路由只访问默认项目。
-- 用户可创建、切换、设置默认和恢复 Project。删除项目会解除 Basic Memory 注册，Markdown 文件保留。
+- 用户可创建、切换、设置默认、归档和恢复 Project。由 Workspace.sync_pending 记录待同步状态。项目变更按 Workspace 加锁，启动时重试发布配置。显式 POST /api/workspace/projects/sync 触发上游注册并逐项确认映射。普通项目读取不执行对账。
+- 创建请求可携带 request_id，在同一 Workspace 内重试返回已创建的活动项目。数据库约束限制活动默认项目至多一个。归档保留文件和名称，原目录丢失时恢复返回 409。
+- 内容请求通过 owner_access 解析人类所有者、操作、项目和根目录。读取返回 SHA-256，平台编辑器更新时提交预期版本。history/{project_id} 下按相对路径摘要保存最多 30 份旧正文，仅限平台编辑入口。
+- Vue 3 前端使用独立页面组件、统一请求客户端和工作区状态。工作区设置从 API 获取枚举和范围，PUT /api/setup/settings 统一验证并原子替换配置。平台版本切换由管理员执行，单工作区重启由所属用户执行。
 - 跨项目搜索界面、Agent 身份及 Agent 授权仍未实现。设置接口只允许白名单内的标量参数。
 - 注册锁、运行时安装锁和 API 子进程登记是进程内状态；部署文档要求单实例运行。平台元数据使用 Alembic 版本化迁移，并将旧 notes 路径回填为默认 Project。
 
@@ -68,7 +72,7 @@ Basic Memory 文档把 Project 定义为相互独立的知识库；各项目的�
 ### 每请求授权顺序
 
 1. 从已验证凭证构造 ActorContext，并确认 Agent 处于 active 状态。
-2. 按平台 project_id 和 ActorContext.workspace_id 查 Project；不匹配、非 ready 或不存在时，Agent 请求统一返回 404。
+2. 按平台 project_id 和 ActorContext.workspace_id 查 Project；不匹配、非 active 或不存在时，Agent 请求统一返回 404。授权通过后，依赖上游的操作还需检查运行时和项目映射。
 3. Workspace 用户是本 Workspace Project 的所有者，可以管理项目及笔记。
 4. Agent 对 user_private Project 一律拒绝；对 agent_private Project 只在 owner_agent_id 等于当前 agent_id 时允许笔记读写。
 5. Agent 对 workspace_shared Project 默认只读；can_write 授权创建、编辑和移动；删除还要求 can_delete。
@@ -79,7 +83,7 @@ Basic Memory 文档把 Project 定义为相互独立的知识库；各项目的�
 | 实体 | 关键字段与约束 | 作用 |
 | --- | --- | --- |
 | User | id、email、password_hash、is_admin | 人类账号；当前一对一拥有 Workspace。 |
-| Workspace | id、owner_user_id、data_dir | 租户根。owner_user_id 唯一，保持当前一用户一 Workspace 的行为。 |
+| Workspace | id、owner_id、data_dir | 租户根。owner_id 唯一，保持当前一用户一 Workspace 的行为。 |
 | Project | id、workspace_id、memory_project_id、name、root_path、state、visibility、owner_agent_id、permission_version | 平台 Project 注册表。memory_project_id 指向 Basic Memory 的稳定项目 ID；workspace_id 是授权归属；permission_version 用于共享权限变更后的缓存失效。 |
 | Agent | id、workspace_id、name、status、created_at、disabled_at | Workspace 内的服务身份；只有 active Agent 可认证和访问项目。 |
 | AgentCredential | id、agent_id、key_prefix、secret_hash、created_at、expires_at、revoked_at、last_used_at | Agent 凭证。密钥只在创建时显示一次，只存不可逆校验值，支持多凭证、过期、轮换和撤销。 |
@@ -93,7 +97,7 @@ Basic Memory 文档把 Project 定义为相互独立的知识库；各项目的�
 - visibility 第一批仅允许 user_private；第二批增加 agent_private 和 owner_agent_id；第三批增加 workspace_shared 和 ProjectAgentGrant。
 - Agent status 至少区分 active 和 disabled。AgentCredential 可多条并存以支持平滑轮换；撤销状态由数据库检查，不把项目权限固化进长期凭证。
 - ProjectAgentGrant 对 (project_id, agent_id) 建唯一约束；只对同 Workspace 的活动 Agent 生效。撤销保留历史记录，不物理删除授权审计。
-- Project 生命周期按状态执行：创建先写 provisioning，再注册 Basic Memory 项目并确认路径，成功后转为 active；删除先标为 deleting 并解除 Basic Memory 注册，之后转为 deleted。失败状态可由后续请求重试。非 active 项目不可读取。
+- 平台生命周期使用 provisioning、active、deleting、deleted。active 表示平台项目可用。运行时注册与索引进度独立记录，离线文件操作可用时也可能尚未同步。涉及上游的操作必须确认当前映射，失败由显式对账任务重试。非 active 项目不可读取。
 - 删除先将 Project 标为 deleting 并立即拒绝新的 Agent 请求，再清理 Basic Memory 注册和索引。默认保留 Markdown 文件；永久删除文件必须由用户明确选择并二次确认。
 - Project 注册表是平台所有权和访问权限的权威来源。Basic Memory 项目配置是运行时执行目录；平台操作需可重试，并能对未完成的创建、删除进行修复或对账。
 - 数据库 schema 使用 Alembic 等版本化迁移。生产启动不得依赖 create_all 或手写 ALTER 完成结构升级。
@@ -193,7 +197,7 @@ Agent API 不提供任意 URL 转发、项目路径、配置文件或工具名�
 #### Agent 身份与私有项目契约
 
 - Agent 在 Workspace 内由用户创建和禁用；第一版不允许 Agent 自行创建其他 Agent 或管理 Project。
-- 创建 Agent 时平台同时建立一个 agent_private Project，并将 owner_agent_id 绑定到该 Agent。一个 Agent 首批默认一个私有 Project；Project 表结构允许未来一个 Agent 拥有多个私有 Project。
+- 创建 Agent 时平台同时建立一个 agent_private Project。通过 (workspace_id, owner_agent_id) 复合外键关联 Agent，并对非空归属建立唯一约束。仅在恰好有一个可用私有 Project 时激活 Agent。重试、轮换凭证和切换用户默认项目都不能新增或替换该绑定。归档前先禁用对应 Agent。
 - 凭证由平台生成高熵随机 secret，响应只显示一次；数据库存 key_prefix 和 secret_hash。每个请求检查 Agent active、凭证未过期且未撤销。
 - 凭证只证明 Agent 身份，不携带项目授权列表。每个请求实时查询 Agent 和 Project 关系，确保禁用、撤销与后续授权变更及时生效。
 - Agent 私有 Project 的所属 Agent 可读写和删除自己的笔记，但不能删除 Project、修改 Project 可见范围、调整配置或访问同 Workspace 的 user_private Project。
@@ -212,7 +216,7 @@ Agent API 不提供任意 URL 转发、项目路径、配置文件或工具名�
 
 - 先验证 AgentCredential，再检查 Agent.status=active、凭证未过期且未撤销；任何一项失败均返回 401。
 - 从 Agent 记录读取 workspace_id。客户端传入的 workspace_id 和 agent_id 不参与身份解析。
-- 用平台 project_id 查 Project，并同时校验 Project.workspace_id 与 Agent.workspace_id 相同、Project.state=ready、visibility=agent_private、owner_agent_id=Agent.id。
+- 用平台 project_id 查 Project，并同时校验 Project.workspace_id 与 Agent.workspace_id 相同、Project.state=active、visibility=agent_private、owner_agent_id=Agent.id。
 - 只有以上检查全部通过，才允许向 Basic Memory 发送项目作用域明确的读写请求。Agent 不可读同 Workspace 的 user_private Project，也不能因为猜到 Basic Memory memory_project_id 而绕过平台 ID 检查。
 - 授权信息不放进长期 Agent 凭证。权限以每请求数据库状态为准；若以后加权限缓存，必须在 Agent 禁用、凭证撤销或项目改属时失效。
 - 无效凭证或禁用 Agent 返回 401；Agent 无权访问的 Project 对外统一返回 404。认证和授权失败都不包含其他 Project 的名称或路径。
@@ -239,7 +243,7 @@ Agent API 不提供任意 URL 转发、项目路径、配置文件或工具名�
 - 删除是独立的破坏性权限。Agent 必须同时具有 can_write 和 can_delete 才能删除共享笔记；用户始终可以管理其 Workspace 内容。
 - owner_agent_id 对应的 Agent 保留其私有项目的读写权。项目被分享后，该 Agent 仍可写；删除操作仍按 can_delete 规则检查。
 - 共享 Project 切回私有时，若 owner_agent_id 为空则恢复为 user_private；若 owner_agent_id 存在则恢复为 agent_private。共享 grant 同步撤销。
-- 更新 grant 或 visibility 时先提交平台授权变更，再增加 permission_version 并清理相关缓存；Basic Memory 配置同步失败不能延迟撤销访问权限。
+- 在同一事务内变更 grant 或 visibility 并递增 permission_version，提交后清理相关缓存。Basic Memory 配置同步失败不能延迟撤销访问权限。
 - 每次项目访问、搜索、写入、授权、撤销和删除在审计事件中记录主体、Project、动作和结果，不记录正文。并发写冲突返回 409，删除权限不足返回 404 或 403。
 
 #### 写入冲突与共享搜索
@@ -255,8 +259,10 @@ Agent API 不提供任意 URL 转发、项目路径、配置文件或工具名�
 | --- | --- | --- | --- | --- | --- |
 | Workspace 用户，对本 Workspace | 可见 | 允许 | 允许 | 允许 | 允许 |
 | Agent，对自己的 agent_private Project | 可见 | 允许 | 允许 | 允许 | 禁止 |
+| Agent，对其他 Agent 的 agent_private Project | 不可见 | 拒绝 | 拒绝 | 拒绝 | 禁止 |
 | Agent，对 user_private Project | 不可见 | 拒绝 | 拒绝 | 拒绝 | 禁止 |
-| Agent，对 workspace_shared Project，无 grant | 可见 | 允许 | 拒绝 | 拒绝 | 禁止 |
+| 原所属 Agent，对转为 workspace_shared 的项目，无 grant | 可见 | 允许 | 允许 | 拒绝 | 禁止 |
+| 同 Workspace 其他 Agent，对 workspace_shared Project，无 grant（全员可读提案） | 可见 | 允许 | 拒绝 | 拒绝 | 禁止 |
 | Agent，对 workspace_shared Project，有 can_write | 可见 | 允许 | 允许 | 拒绝 | 禁止 |
 | Agent，对 workspace_shared Project，有 can_write 和 can_delete | 可见 | 允许 | 允许 | 允许 | 禁止 |
 | 其他 Workspace 的 Agent | 不可见 | 拒绝 | 拒绝 | 拒绝 | 禁止 |

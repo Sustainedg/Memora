@@ -30,15 +30,25 @@ FRONTEND_DIST = (
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     """Validate the explicitly migrated database and release runtime resources."""
     await asyncio.to_thread(DATA_ROOT.mkdir, parents=True, exist_ok=True)
     await assert_database_current()
-    yield
+    from basic_memory_platform.api.dependencies import projects
+
+    await projects.recover()
+    from basic_memory_platform.application.installations import InstallationService
     from basic_memory_platform.manager import stop_workspace_apis
 
-    await stop_workspace_apis()
-    await engine.dispose()
+    installs = InstallationService(DATA_ROOT)
+    await installs.recover()
+    application.state.installations = installs
+    try:
+        yield
+    finally:
+        await installs.close()
+        await stop_workspace_apis()
+        await engine.dispose()
 
 
 app = FastAPI(title="Basic Memory Control Plane", lifespan=lifespan)

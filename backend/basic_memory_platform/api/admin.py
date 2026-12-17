@@ -2,19 +2,21 @@
 
 import asyncio
 from pathlib import Path
+from typing import Literal
 
-import httpx
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy import func, select
 
 from basic_memory_platform.api.dependencies import project_root
+from basic_memory_platform.application.installations import (
+    Installation,
+    InstallationBusy,
+    InstallationService,
+)
 from basic_memory_platform.auth import administrator, authenticated_user
 from basic_memory_platform.infrastructure.db.models import Project, User, Workspace
 from basic_memory_platform.infrastructure.db.session import DATA_ROOT, sessions
-from basic_memory_platform.manager import (
-    install_or_upgrade,
-    installation_status,
-)
+from basic_memory_platform.infrastructure.runtime.packages import installation_status
 from basic_memory_platform.workspace import workspace_summary
 
 router = APIRouter(prefix="/api", tags=["platform administration"])
@@ -22,12 +24,26 @@ router = APIRouter(prefix="/api", tags=["platform administration"])
 
 @router.get("/installation")
 async def installation(_: User = Depends(authenticated_user)) -> dict[str, object]:
-    try:
-        return await installation_status(DATA_ROOT)
-    except httpx.HTTPError as error:
-        raise HTTPException(
-            502, "Could not reach PyPI to check Basic Memory updates"
-        ) from error
+    return await installation_status(DATA_ROOT)
+
+
+def _service(request: Request) -> InstallationService:
+    return request.app.state.installations
+
+
+@router.get("/installation/job")
+async def job_status(
+    response: Response,
+    service: InstallationService = Depends(_service),
+    _: User = Depends(authenticated_user),
+) -> Installation | None:
+    response.headers["Cache-Control"] = "no-store"
+    return service.current
+
+
+@router.get("/installation/local")
+async def local_version(_: User = Depends(authenticated_user)) -> dict[str, object]:
+    return await installation_status(DATA_ROOT, local_only=True)
 
 
 @router.get("/admin/overview")
@@ -49,20 +65,21 @@ async def platform_overview(
             continue
         root = await project_root(workspace, project)
         scoped_projects.append((workspace, project, root))
-    summaries = await asyncio.gather(
-        *(
-            workspace_summary(
+    limit = asyncio.Semaphore(4)
+
+    async def counts(
+        workspace: Workspace, project: Project, root: Path
+    ) -> dict[str, object]:
+        async with limit:
+            return await workspace_summary(
                 Path(workspace.data_dir),
                 root,
                 project.memory_project_id,
+                include_previews=False,
             )
-            for workspace, project, root in scoped_projects
-        )
-    )
-    try:
-        installation = await installation_status(DATA_ROOT)
-    except httpx.HTTPError:
-        installation = {"installed": False, "error": "Could not reach PyPI"}
+
+    summaries = await asyncio.gather(*(counts(*item) for item in scoped_projects))
+    installation = await installation_status(DATA_ROOT, local_only=True)
 
     vector_counts = {"total": 0, "ready": 0, "pending": 0}
     for summary in summaries:
@@ -83,17 +100,18 @@ async def platform_overview(
     }
 
 
-@router.post("/installation/install")
-async def install(_: User = Depends(administrator)) -> dict[str, str]:
+@router.post("/installation/{action}", status_code=202)
+async def start_installation(
+    action: Literal["install", "upgrade"],
+    _: User = Depends(administrator),
+    service: InstallationService = Depends(_service),
+    version: str | None = Query(
+        None, pattern=r"^[0-9]+\.[0-9]+\.[0-9]+$", max_length=32
+    ),
+) -> Installation:
     try:
-        return await install_or_upgrade(DATA_ROOT, upgrade=False)
-    except RuntimeError as error:
-        raise HTTPException(502, str(error)) from error
-
-
-@router.post("/installation/upgrade")
-async def upgrade(_: User = Depends(administrator)) -> dict[str, str]:
-    try:
-        return await install_or_upgrade(DATA_ROOT, upgrade=True)
-    except RuntimeError as error:
-        raise HTTPException(502, str(error)) from error
+        return await service.start(action, version)
+    except InstallationBusy as error:
+        raise HTTPException(409, "Installation already in progress") from error
+    except OSError as error:
+        raise HTTPException(503, "Cannot save installation state") from error

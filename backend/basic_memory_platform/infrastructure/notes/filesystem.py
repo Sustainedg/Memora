@@ -2,6 +2,8 @@
 
 import asyncio
 import hashlib
+import re
+import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
@@ -48,15 +50,11 @@ class MarkdownFileStore:
     async def create(
         self, project_root: Path, note_path: str, content: str
     ) -> NoteWriteResult:
-        root, target = await asyncio.to_thread(
-            self._resolve, project_root, note_path
-        )
+        root, target = await asyncio.to_thread(self._resolve, project_root, note_path)
         lock_key = f"{root.as_posix().casefold()}:{target.relative_to(root).as_posix().casefold()}"
         lock = _write_locks.setdefault(lock_key, asyncio.Lock())
         async with lock:
-            return await asyncio.to_thread(
-                self._create_resolved, root, target, content
-            )
+            return await asyncio.to_thread(self._create_resolved, root, target, content)
 
     async def update(
         self,
@@ -64,15 +62,15 @@ class MarkdownFileStore:
         note_path: str,
         content: str,
         expected_sha256: str | None,
+        *,
+        history: Path | None = None,
     ) -> NoteWriteResult:
-        root, target = await asyncio.to_thread(
-            self._resolve, project_root, note_path
-        )
+        root, target = await asyncio.to_thread(self._resolve, project_root, note_path)
         lock_key = f"{root.as_posix().casefold()}:{target.relative_to(root).as_posix().casefold()}"
         lock = _write_locks.setdefault(lock_key, asyncio.Lock())
         async with lock:
             return await asyncio.to_thread(
-                self._update_resolved, root, target, content, expected_sha256
+                self._update_resolved, root, target, content, expected_sha256, history
             )
 
     def _read(self, project_root: Path, note_path: str) -> NoteSnapshot:
@@ -106,6 +104,7 @@ class MarkdownFileStore:
         target: Path,
         content: str,
         expected_sha256: str | None,
+        history: Path | None = None,
     ) -> NoteWriteResult:
         target = self._validate_candidate(root, target)
         if not target.is_file():
@@ -113,15 +112,79 @@ class MarkdownFileStore:
         current = target.read_text("utf-8", errors="replace")
         if expected_sha256 and self._digest(current) != expected_sha256:
             raise NoteConflict
-        temporary = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
+        if history and current != content:
+            folder = self._versions(history, root, target)
+            folder.mkdir(parents=True, exist_ok=True)
+            revision = folder / f"{time.time_ns()}-{uuid4().hex[:8]}"
+            staging = folder / uuid4().hex[:16]
+            try:
+                staging.write_text(current, encoding="utf-8", newline="")
+                staging.replace(revision)
+            finally:
+                staging.unlink(missing_ok=True)
+            for old in self._entries(folder)[30:]:
+                old.unlink(missing_ok=True)
+        temporary = target.with_name(f".{uuid4().hex}.tmp")
         try:
             temporary.write_text(content, encoding="utf-8", newline="")
-            temporary.replace(target)
+            for attempt in range(4):
+                try:
+                    temporary.replace(target)
+                    break
+                except PermissionError:
+                    # Windows may briefly hold a read handle during indexing.
+                    if attempt == 3:
+                        raise
+                    time.sleep(0.02 * (attempt + 1))
+                    if not target.is_file() or self._digest(
+                        target.read_text("utf-8", errors="replace")
+                    ) != self._digest(current):
+                        raise NoteConflict from None
         finally:
             temporary.unlink(missing_ok=True)
         return NoteWriteResult(
             path=target.relative_to(root).as_posix(), sha256=self._digest(content)
         )
+
+    def _versions(self, history: Path, root: Path, target: Path) -> Path:
+        folder = history / self._digest(target.relative_to(root).as_posix())[:32]
+        if folder.resolve() != folder.absolute():
+            raise NotePathInvalid
+        return folder
+
+    @staticmethod
+    def _entries(folder: Path) -> list[Path]:
+        if not folder.is_dir():
+            return []
+        return sorted(
+            (
+                p
+                for p in folder.iterdir()
+                if re.fullmatch(r"[0-9]+-[0-9a-f]{8}", p.name)
+                and not p.is_symlink()
+                and p.is_file()
+            ),
+            reverse=True,
+        )
+
+    def revisions(
+        self, root: Path, path: str, history: Path, revision: str | None
+    ) -> list[dict[str, object]] | dict[str, str]:
+        root, target = self._resolve(root, path)
+        entries = self._entries(self._versions(history, root, target))
+        if revision is None:
+            return [
+                {
+                    "id": p.name,
+                    "timestamp": int(p.name.split("-")[0]) // 1000000,
+                    "size": p.stat().st_size,
+                }
+                for p in entries
+            ]
+        for p in entries:
+            if p.name == revision:
+                return {"content": p.read_text("utf-8")}
+        raise NoteNotFound
 
     @staticmethod
     def _digest(content: str) -> str:

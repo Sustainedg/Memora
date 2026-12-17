@@ -7,7 +7,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -19,6 +19,10 @@ from basic_memory_platform.infrastructure.project_storage import project_directo
 
 class ProjectNotFound(Exception):
     """The requested project does not belong to the authenticated workspace."""
+
+
+class ProjectStorageMissing(Exception):
+    pass
 
 
 class ProjectNameConflict(Exception):
@@ -50,11 +54,27 @@ class ProjectService:
         self._sessions = session_factory
         self._data_root = data_root
         self._runtime_ensure = runtime_ensure
-        self._lifecycle_lock = asyncio.Lock()
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    def _lock(self, workspace: Workspace) -> asyncio.Lock:
+        return self._locks.setdefault(workspace.id, asyncio.Lock())
+
+    @staticmethod
+    def _visible(workspace: Workspace):
+        """Owner-only scope. Agent policy must be supplied separately."""
+        return select(Project).where(
+            Project.workspace_id == workspace.id,
+            Project.state == "active",
+            Project.visibility == "user_private",
+        )
 
     async def list_active(self, workspace: Workspace) -> list[Project]:
-        async with self._lifecycle_lock:
-            return await self._reconcile_unlocked(workspace)
+        async with self._sessions() as session:
+            return list(
+                await session.scalars(
+                    self._visible(workspace).order_by(Project.created_at, Project.id)
+                )
+            )
 
     async def list_archived(self, workspace: Workspace) -> list[Project]:
         async with self._sessions() as session:
@@ -72,30 +92,40 @@ class ProjectService:
             )
 
     async def get_active(self, workspace: Workspace, project_id: str | None) -> Project:
-        async with self._lifecycle_lock:
-            return await self._get_active_unlocked(workspace, project_id)
-
-    async def _get_active_unlocked(
-        self, workspace: Workspace, project_id: str | None
-    ) -> Project:
-        active = await self._reconcile_unlocked(workspace)
+        query = self._visible(workspace)
         if project_id is None:
-            project = next((item for item in active if item.is_default), None)
+            query = query.where(Project.is_default.is_(True))
         else:
             try:
-                normalized_id = str(UUID(project_id))
+                query = query.where(Project.id == str(UUID(project_id)))
             except (ValueError, TypeError) as error:
                 raise ProjectNotFound from error
-            project = next((item for item in active if item.id == normalized_id), None)
+        async with self._sessions() as session:
+            project = await session.scalar(query)
         if project is None:
             raise ProjectNotFound
-        await self.project_root(workspace, project)
         return project
 
-    async def create(self, workspace: Workspace, raw_name: str) -> Project:
-        async with self._lifecycle_lock:
+    async def _commit(self, session: AsyncSession, workspace: Workspace) -> None:
+        await session.execute(
+            update(Workspace)
+            .where(Workspace.id == workspace.id)
+            .values(sync_pending=True)
+        )
+        await session.commit()
+
+    async def create(
+        self, workspace: Workspace, raw_name: str, request_id: str | None = None
+    ) -> Project:
+        async with self._lock(workspace):
             name = validate_project_name(raw_name)
             existing = await self._all_for_workspace(workspace)
+            if request_id:
+                for item in existing:
+                    if item.request_id == request_id:
+                        if item.name != name or item.state != "active":
+                            raise ProjectNameConflict
+                        return item
             if any(item.name.casefold() == name.casefold() for item in existing):
                 raise ProjectNameConflict
 
@@ -119,24 +149,22 @@ class ProjectService:
                 root_path=str(root),
                 is_default=not any(item.state == "active" for item in existing),
                 visibility="user_private",
-                state="provisioning",
+                state="active",
+                request_id=request_id,
             )
             try:
                 async with self._sessions() as session:
                     session.add(project)
-                    await session.commit()
+                    await self._commit(session, workspace)
             except IntegrityError as error:
                 await asyncio.to_thread(root.rmdir)
                 raise ProjectNameConflict from error
-            active = await self._reconcile_unlocked(workspace)
-            created = next((item for item in active if item.id == project_id), None)
-            if created is None:
-                raise ProjectRegistryUnavailable
-            return created
+            await self._publish(workspace)
+            return await self.get_active(workspace, project_id)
 
     async def set_default(self, workspace: Workspace, project_id: str) -> Project:
-        async with self._lifecycle_lock:
-            project = await self._get_active_unlocked(workspace, project_id)
+        async with self._lock(workspace):
+            project = await self.get_active(workspace, project_id)
             async with self._sessions() as session:
                 await session.execute(
                     Project.__table__.update()
@@ -152,13 +180,13 @@ class ProjectService:
                     )
                     .values(is_default=True)
                 )
-                await session.commit()
-            active = await self._reconcile_unlocked(workspace)
-            return next(item for item in active if item.id == project.id)
+                await self._commit(session, workspace)
+            await self._publish(workspace)
+            return await self.get_active(workspace, project.id)
 
     async def delete(self, workspace: Workspace, project_id: str) -> None:
-        async with self._lifecycle_lock:
-            project = await self._get_active_unlocked(workspace, project_id)
+        async with self._lock(workspace):
+            project = await self.get_active(workspace, project_id)
             if project.is_default:
                 raise DefaultProjectConflict
             async with self._sessions() as session:
@@ -169,13 +197,13 @@ class ProjectService:
                         Project.workspace_id == workspace.id,
                         Project.state == "active",
                     )
-                    .values(state="deleting")
+                    .values(state="deleted", memory_project_id=None)
                 )
-                await session.commit()
-            await self._reconcile_unlocked(workspace)
+                await self._commit(session, workspace)
+            await self._publish(workspace)
 
     async def restore(self, workspace: Workspace, project_id: str) -> Project:
-        async with self._lifecycle_lock:
+        async with self._lock(workspace):
             try:
                 normalized_id = str(UUID(project_id))
             except (ValueError, TypeError) as error:
@@ -191,7 +219,8 @@ class ProjectService:
                 if project is None:
                     raise ProjectNotFound
                 root = await self.project_root(workspace, project)
-                await asyncio.to_thread(root.mkdir, parents=True, exist_ok=True)
+                if not await asyncio.to_thread(root.is_dir):
+                    raise ProjectStorageMissing
                 if os.name != "nt":
                     await asyncio.to_thread(root.chmod, 0o700)
                 await session.execute(
@@ -201,14 +230,11 @@ class ProjectService:
                         Project.workspace_id == workspace.id,
                         Project.state == "deleted",
                     )
-                    .values(state="provisioning", memory_project_id=None)
+                    .values(state="active", memory_project_id=None)
                 )
-                await session.commit()
-            active = await self._reconcile_unlocked(workspace)
-            restored = next((item for item in active if item.id == normalized_id), None)
-            if restored is None:
-                raise ProjectRegistryUnavailable
-            return restored
+                await self._commit(session, workspace)
+            await self._publish(workspace)
+            return await self.get_active(workspace, normalized_id)
 
     async def resolve_memory_id(
         self, workspace: Workspace, project: Project
@@ -216,25 +242,7 @@ class ProjectService:
         from basic_memory_platform.workspace import resolve_basic_memory_project_id
 
         root = await self.project_root(workspace, project)
-        return await resolve_basic_memory_project_id(
-            Path(workspace.data_dir), root
-        )
-
-    async def persist_memory_id(
-        self, workspace: Workspace, project: Project, memory_project_id: str
-    ) -> None:
-        async with self._lifecycle_lock:
-            async with self._sessions() as session:
-                await session.execute(
-                    Project.__table__.update()
-                    .where(
-                        Project.id == project.id,
-                        Project.workspace_id == workspace.id,
-                        Project.state == "active",
-                    )
-                    .values(memory_project_id=memory_project_id)
-                )
-                await session.commit()
+        return await resolve_basic_memory_project_id(Path(workspace.data_dir), root)
 
     async def project_root(self, workspace: Workspace, project: Project) -> Path:
         return await asyncio.to_thread(self._validate_project_root, workspace, project)
@@ -275,60 +283,95 @@ class ProjectService:
                 ).all()
             )
 
-    async def _reconcile_unlocked(self, workspace: Workspace) -> list[Project]:
-        home = await asyncio.to_thread((Path(workspace.data_dir)).resolve)
-        records = await self._all_for_workspace(workspace)
-        records = [project for project in records if project.state != "deleted"]
-        for project in records:
-            if project.state != "deleting":
-                await self.project_root(workspace, project)
+    async def _publish(self, workspace: Workspace) -> bool:
+        """Local changes are committed. A failed publication stays retryable."""
         try:
-            await workspace_configs.sync_project_registry(home, records)
-        except (OSError, ValueError) as error:
-            raise ProjectRegistryUnavailable from error
-
-        pending = [
-            item for item in records if item.state in {"provisioning", "deleting"}
-        ]
-        if pending and self._runtime_ensure:
-            runtime = await self._runtime_ensure(home, self._data_root)
-            if runtime.get("running"):
-                runtime_url = runtime.get("url")
-                if not isinstance(runtime_url, str):
-                    raise ProjectRegistryUnavailable
-                try:
-                    async with httpx.AsyncClient(timeout=30) as client:
-                        response = await client.post(
-                            f"{runtime_url}/v2/projects/config/sync"
-                        )
-                        response.raise_for_status()
-                except httpx.HTTPError as error:
-                    raise ProjectRegistryUnavailable from error
-
-        async with self._sessions() as session:
-            for project in pending:
-                target_state = (
-                    "active" if project.state == "provisioning" else "deleted"
-                )
-                await session.execute(
-                    Project.__table__.update()
-                    .where(
-                        Project.id == project.id,
-                        Project.workspace_id == workspace.id,
-                        Project.state == project.state,
-                    )
-                    .values(state=target_state)
-                )
-            await session.commit()
-            return list(
-                (
-                    await session.scalars(
-                        select(Project)
-                        .where(
-                            Project.workspace_id == workspace.id,
-                            Project.state == "active",
-                        )
-                        .order_by(Project.created_at, Project.id)
-                    )
-                ).all()
+            records = await self._all_for_workspace(workspace)
+            for item in records:
+                if item.state in {"active", "provisioning"}:
+                    await self.project_root(workspace, item)
+            await workspace_configs.sync_project_registry(
+                Path(workspace.data_dir), records
             )
+        except (OSError, ValueError, ProjectPathViolation):
+            return False
+        return True
+
+    async def synchronize(self, workspace: Workspace) -> bool:
+        async with self._lock(workspace):
+            if not await self._publish(workspace):
+                raise ProjectRegistryUnavailable
+            home = Path(workspace.data_dir)
+            if not self._runtime_ensure:
+                return False
+            runtime = await self._runtime_ensure(home, self._data_root)
+            if not runtime.get("running"):
+                return False
+            try:
+                async with httpx.AsyncClient(timeout=30, trust_env=False) as client:
+                    response = await client.post(
+                        f"{runtime['url']}/v2/projects/config/sync"
+                    )
+                    response.raise_for_status()
+                records = await self._all_for_workspace(workspace)
+                ids = {}
+                for item in records:
+                    if item.state in {"active", "provisioning"}:
+                        external = await self.resolve_memory_id(workspace, item)
+                        if not external or external in ids.values():
+                            raise ProjectRegistryUnavailable
+                        ids[item.id] = external
+            except (httpx.HTTPError, OSError, ValueError) as error:
+                raise ProjectRegistryUnavailable from error
+            async with self._sessions() as session:
+                await session.execute(
+                    update(Project)
+                    .where(Project.workspace_id == workspace.id)
+                    .values(memory_project_id=None)
+                )
+                for item in records:
+                    values = (
+                        {"state": "active", "memory_project_id": ids[item.id]}
+                        if item.id in ids
+                        else {"state": "deleted", "is_default": False}
+                    )
+                    await session.execute(
+                        update(Project)
+                        .where(
+                            Project.workspace_id == workspace.id, Project.id == item.id
+                        )
+                        .values(**values)
+                    )
+                await session.execute(
+                    update(Workspace)
+                    .where(Workspace.id == workspace.id)
+                    .values(sync_pending=False)
+                )
+                await session.commit()
+            return True
+
+    async def recover(self) -> None:
+        """Recover interrupted legacy transitions without starting idle runtimes."""
+        async with self._sessions() as session:
+            pending = list(
+                await session.scalars(
+                    select(Workspace).where(Workspace.sync_pending.is_(True))
+                )
+            )
+        for workspace in pending:
+            async with self._lock(workspace):
+                if await self._publish(workspace):
+                    async with self._sessions() as session:
+                        for before, after in [
+                            ("provisioning", "active"),
+                            ("deleting", "deleted"),
+                        ]:
+                            await session.execute(
+                                update(Project)
+                                .where(
+                                    Project.workspace_id == workspace.id,
+                                    Project.state == before,
+                                )
+                                .values(state=after)
+                            )
+                        await session.commit()

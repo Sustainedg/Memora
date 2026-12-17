@@ -45,13 +45,9 @@ class EmbeddingService:
             process.kill()
             await process.wait()
             raise
-        except asyncio.TimeoutError as error:
+        except TimeoutError as error:
             process.kill()
             await process.wait()
             raise EmbeddingCheckFailed from error
-        if (
-            process.returncode
-            or not stdout
-            or len(stdout) > _MAX_WORKER_OUTPUT
-        ):
+        if process.returncode or not stdout or len(stdout) > _MAX_WORKER_OUTPUT:
             raise EmbeddingCheckFailed

@@ -7,17 +7,16 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
 
 from basic_memory_platform.api.dependencies import (
-    active_project,
+    Action,
+    owner_access,
     project_payload,
-    project_root,
     projects,
 )
 from basic_memory_platform.auth import authenticated_user, user_workspace
 from basic_memory_platform.infrastructure.db.models import Project, User, Workspace
 from basic_memory_platform.infrastructure.db.session import DATA_ROOT
-from basic_memory_platform.manager import ensure_api_server
+from basic_memory_platform.manager import ensure_api_server, restart_workspace
 from basic_memory_platform.workspace import (
-    resolve_basic_memory_project_id,
     workspace_graph,
     workspace_summary,
 )
@@ -30,44 +29,35 @@ async def dashboard_status(
     project_id: str | None = Query(default=None),
     user: User = Depends(authenticated_user),
 ) -> dict[str, object]:
-    workspace = await user_workspace(user)
-    project = await active_project(workspace, project_id)
+    access = await owner_access(user, project_id, Action.SUMMARY)
+    workspace, project = access.workspace, access.project
     home = Path(workspace.data_dir)
     runtime = await ensure_api_server(home, DATA_ROOT)
-    memory_project_id = project.memory_project_id
-    root = await project_root(workspace, project)
-    if runtime.get("running") and not memory_project_id:
-        memory_project_id = await resolve_basic_memory_project_id(home, root)
-        if memory_project_id:
-            await projects.persist_memory_id(workspace, project, memory_project_id)
+    root = access.root
+    memory_project_id = (
+        await projects.resolve_memory_id(workspace, project)
+        if runtime.get("running")
+        else None
+    )
+    if project.memory_project_id and project.memory_project_id != memory_project_id:
+        memory_project_id = None
     summary = await workspace_summary(home, root, memory_project_id)
     return {
         **summary,
         "project": project_payload(project),
-        "runtime": runtime,
+        "runtime": {k: v for k, v in runtime.items() if k != "url"},
+        "sync_pending": workspace.sync_pending or not memory_project_id,
         "api_base": f"/api/workspace/projects/{project.id}/memory",
     }
 
 
 @router.get("/workspace/graph")
-async def graph_data(
-    project_id: str | None = Query(default=None),
-    user: User = Depends(authenticated_user),
-) -> dict[str, object]:
-    workspace = await user_workspace(user)
-    project = await active_project(workspace, project_id)
-    root = await project_root(workspace, project)
-    return await workspace_graph(Path(workspace.data_dir), root)
-
-
 @router.get("/workspace/projects/{project_id}/graph")
-async def project_graph_data(
-    project_id: str, user: User = Depends(authenticated_user)
+async def graph_data(
+    project_id: str | None = None, user: User = Depends(authenticated_user)
 ) -> dict[str, object]:
-    workspace = await user_workspace(user)
-    project = await active_project(workspace, project_id)
-    root = await project_root(workspace, project)
-    return await workspace_graph(Path(workspace.data_dir), root)
+    access = await owner_access(user, project_id, Action.GRAPH)
+    return await workspace_graph(Path(access.workspace.data_dir), access.root)
 
 
 async def _proxy_project_memory(
@@ -86,24 +76,24 @@ async def _proxy_project_memory(
             503, str(runtime.get("reason", "Basic Memory is unavailable"))
         )
 
-    memory_project_id = project.memory_project_id
-    if not memory_project_id:
-        root = await project_root(workspace, project)
-        memory_project_id = await resolve_basic_memory_project_id(home, root)
-    if not memory_project_id:
-        raise HTTPException(409, "Basic Memory project is still initializing")
-    if not project.memory_project_id:
-        await projects.persist_memory_id(workspace, project, memory_project_id)
-
+    memory_project_id = await projects.resolve_memory_id(workspace, project)
+    if not memory_project_id or (
+        project.memory_project_id and project.memory_project_id != memory_project_id
+    ):
+        raise HTTPException(409, "Project mapping needs synchronization")
     runtime_url = runtime.get("url")
     if not isinstance(runtime_url, str):
         raise HTTPException(503, "Basic Memory API has no active endpoint")
     try:
-        async with httpx.AsyncClient(timeout=60) as client:
+        async with httpx.AsyncClient(timeout=60, trust_env=False) as client:
             upstream = await client.request(
                 request.method,
                 f"{runtime_url}/v2/projects/{memory_project_id}/{path}",
-                params=request.query_params,
+                params=[
+                    (k, v)
+                    for k, v in request.query_params.multi_items()
+                    if k != "project_id"
+                ],
                 content=await request.body(),
                 headers={
                     key: value
@@ -137,9 +127,8 @@ async def project_memory_api_proxy(
     request: Request,
     user: User = Depends(authenticated_user),
 ) -> Response:
-    workspace = await user_workspace(user)
-    project = await active_project(workspace, project_id)
-    return await _proxy_project_memory(workspace, project, path, request)
+    access = await owner_access(user, project_id, Action.PROXY)
+    return await _proxy_project_memory(access.workspace, access.project, path, request)
 
 
 @router.api_route(
@@ -153,6 +142,11 @@ async def memory_api_proxy(
     project_id: str = Query(..., description="Platform Project ID"),
     user: User = Depends(authenticated_user),
 ) -> Response:
+    access = await owner_access(user, project_id, Action.PROXY)
+    return await _proxy_project_memory(access.workspace, access.project, path, request)
+
+
+@router.post("/workspace/runtime/restart")
+async def restart(user: User = Depends(authenticated_user)) -> dict[str, bool]:
     workspace = await user_workspace(user)
-    project = await active_project(workspace, project_id)
-    return await _proxy_project_memory(workspace, project, path, request)
+    return {"running": await restart_workspace(Path(workspace.data_dir), DATA_ROOT)}

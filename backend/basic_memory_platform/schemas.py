@@ -5,7 +5,7 @@ from pydantic import BaseModel, EmailStr, Field
 
 class Credentials(BaseModel):
     email: EmailStr
-    password: str = Field(min_length=12, max_length=256)
+    password: str = Field(min_length=9, max_length=256)
 
 
 class LoginCredentials(BaseModel):
@@ -28,6 +28,7 @@ class EmbeddingSettings(BaseModel):
 
 
 class ProjectCreate(BaseModel):
+    request_id: str | None = Field(default=None, pattern="^[a-f0-9-]{36}$")
     name: str = Field(min_length=1, max_length=64)
 
 
@@ -38,3 +39,11 @@ class ProjectResponse(BaseModel):
     visibility: str
     state: str
     created_at: str | None
+
+
+class SettingsUpdate(BaseModel):
+    values: dict[str, object]
+    embedding: EmbeddingSettings | None = None
+    reranker_api_base: str | None = Field(None, max_length=1000)
+    reranker_api_key: str | None = Field(None, max_length=2000)
+    clear_reranker_key: bool = False

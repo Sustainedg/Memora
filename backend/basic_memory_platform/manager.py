@@ -1,18 +1,23 @@
 """Install and upgrade upstream Basic Memory outside the platform environment."""
 
 import asyncio
-import json
 import os
-import socket
 import subprocess
-import sys
 from pathlib import Path
 
 import httpx
-from packaging.version import Version
 from sqlalchemy.engine import make_url
 
+from basic_memory_platform.infrastructure.runtime.packages import (
+    InstallError,
+    Progress,
+    install_package,
+    releases,
+    runtime_python,
+)
+
 _api_processes: dict[Path, asyncio.subprocess.Process] = {}
+_ports: dict[Path, int] = {}
 _api_locks: dict[Path, asyncio.Lock] = {}
 _install_lock = asyncio.Lock()
 SYSTEM_DATABASE_URL = os.getenv(
@@ -67,12 +72,6 @@ async def provision_workspace_database(workspace_id: str) -> dict[str, str]:
     return settings
 
 
-def runtime_python(data_root: Path) -> Path:
-    """Return the dedicated package environment's interpreter path."""
-    environment = data_root / "basic-memory-runtime"
-    return environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-
-
 def workspace_environment(home: Path) -> dict[str, str]:
     """Build an isolated Basic Memory environment without host per-user overrides."""
     environment = os.environ.copy()
@@ -88,152 +87,86 @@ def workspace_environment(home: Path) -> dict[str, str]:
     return environment
 
 
-async def installed_version(data_root: Path) -> str | None:
-    """Read the version from the separately managed package environment."""
-    python = runtime_python(data_root)
-    if not python.exists():
-        return None
-    process = await asyncio.create_subprocess_exec(
-        str(python),
-        "-m",
-        "pip",
-        "show",
-        "basic-memory",
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    stdout, _ = await process.communicate()
-    if process.returncode:
-        return None
-    return next(
-        (
-            line.partition(":")[2].strip()
-            for line in stdout.decode().splitlines()
-            if line.startswith("Version:")
-        ),
-        None,
-    )
-
-
-async def installation_status(data_root: Path) -> dict[str, object]:
-    """Compare the installed package against the current PyPI release."""
-    python = runtime_python(data_root)
-    current = await installed_version(data_root)
-    async with httpx.AsyncClient(timeout=10) as client:
-        response = await client.get("https://pypi.org/pypi/basic-memory/json")
-        response.raise_for_status()
-        latest_version = response.json()["info"]["version"]
-    return {
-        "installed": current is not None,
-        "version": current,
-        "latest_version": latest_version,
-        "update_available": current is not None
-        and Version(latest_version) > Version(current),
-        "runtime": str(python),
-    }
-
-
-async def install_or_upgrade(data_root: Path, *, upgrade: bool) -> dict[str, str]:
-    """Create an isolated environment and install the upstream PyPI release."""
+async def install_or_upgrade(
+    data_root: Path, *, version: str | None, progress: Progress
+) -> str:
+    progress("checking", "")
+    options = await releases()
+    if not options:
+        raise InstallError("index_offline")
+    if version and version not in options:
+        raise InstallError("invalid_version")
+    target = version or options[0]
     async with _install_lock:
-        if upgrade:
-            await stop_workspace_apis()
-        environment = data_root / "basic-memory-runtime"
-        if not runtime_python(data_root).exists():
-            create = await asyncio.create_subprocess_exec(
-                sys.executable,
-                "-m",
-                "venv",
-                str(environment),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            _, error = await create.communicate()
-            if create.returncode:
-                raise RuntimeError(error.decode("utf-8", errors="replace"))
-        command = [str(runtime_python(data_root)), "-m", "pip", "install"]
-        if upgrade:
-            command.append("--upgrade")
-        command.append("basic-memory")
-        process = await asyncio.create_subprocess_exec(
-            *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-        )
-        output, error = await process.communicate()
-        if process.returncode:
-            raise RuntimeError(error.decode("utf-8", errors="replace"))
-        version = await installed_version(data_root)
-        return {
-            "status": "installed" if not upgrade else "upgraded",
-            "version": version or "unknown",
-            "detail": output.decode("utf-8", errors="replace")[-1200:],
-        }
+        progress("stopping", "")
+        await stop_workspace_apis()
+        return await install_package(data_root, target, progress)
+
+
+def _installing() -> dict[str, object]:
+    return {"running": False, "installing": True, "reason": "Installation in progress"}
 
 
 async def ensure_api_server(home: Path, data_root: Path) -> dict[str, object]:
     """Start this workspace's private Basic Memory HTTP API on loopback."""
-    async with _install_lock:
-        lock = _api_locks.setdefault(home, asyncio.Lock())
-        async with lock:
-            return await _ensure_api_server(home, data_root)
+    if _install_lock.locked():
+        return _installing()
+    async with _api_locks.setdefault(home, asyncio.Lock()):
+        return await _ensure_api_server(home, data_root)
 
 
 async def _ensure_api_server(home: Path, data_root: Path) -> dict[str, object]:
     """Perform the start-or-check work while the workspace lock is held."""
+    if _install_lock.locked():
+        return _installing()
     python = runtime_python(data_root)
     if not python.exists():
         return {"running": False, "reason": "Basic Memory is not installed"}
-    state = home / "api-runtime.json"
-    if state.exists():
-        port = int(json.loads(state.read_text("utf-8"))["port"])
-    else:
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = int(sock.getsockname()[1])
-        state.write_text(json.dumps({"port": port}), encoding="utf-8")
-    url = f"http://127.0.0.1:{port}"
-    try:
-        async with httpx.AsyncClient(timeout=1) as client:
-            response = await client.get(f"{url}/openapi.json")
-            if (
-                response.status_code == 200
-                and response.json().get("info", {}).get("title") == "Basic Memory API"
-            ):
-                return {"running": True, "url": url}
-    except httpx.HTTPError:
-        pass
-    environment = workspace_environment(home)
-    log_path = home / "basic-memory-api.log"
-    running = _api_processes.get(home)
-    if running is None or running.returncode is not None:
-        with log_path.open("ab") as log_file:
-            _api_processes[home] = await asyncio.create_subprocess_exec(
-                str(python),
-                "-m",
-                "uvicorn",
-                "basic_memory.api.app:app",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(port),
-                stdout=log_file,
-                stderr=log_file,
-                env=environment,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-                start_new_session=os.name != "nt",
+    process = _api_processes.get(home)
+    if process is None or process.returncode is not None or home not in _ports:
+        async with _install_lock:
+            with (home / "basic-memory-api.log").open("ab") as log:
+                process = await asyncio.create_subprocess_exec(
+                    str(python),
+                    str(Path(__file__).with_name("runtime_server.py")),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=log,
+                    env=workspace_environment(home),
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                    start_new_session=os.name != "nt",
+                )
+            _api_processes[home] = process
+        assert process.stdout
+        try:
+            _ports[home] = int(
+                await asyncio.wait_for(process.stdout.readline(), timeout=15)
             )
-    async with httpx.AsyncClient(timeout=1) as client:
-        for _ in range(60):
-            await asyncio.sleep(0.5)
+        except (ValueError, TimeoutError, asyncio.CancelledError) as error:
+            if process.returncode is None:
+                process.kill()
+            await process.wait()
+            if isinstance(error, asyncio.CancelledError):
+                raise
+            return {"running": False, "reason": "Runtime failed to bind"}
+    url = f"http://127.0.0.1:{_ports[home]}"
+    async with httpx.AsyncClient(timeout=1, trust_env=False) as client:
+        for attempt in range(60):
+            if process.returncode is not None:
+                break
+            if attempt:
+                await asyncio.sleep(0.5)
             try:
                 response = await client.get(f"{url}/openapi.json")
             except httpx.HTTPError:
                 continue
             if (
-                response.status_code == 200
+                process.returncode is None
+                and response.status_code == 200
                 and response.json().get("info", {}).get("title") == "Basic Memory API"
             ):
                 return {"running": True, "url": url}
     process = _api_processes.pop(home, None)
+    _ports.pop(home, None)
     if process is not None and process.returncode is None:
         process.terminate()
         await process.wait()
@@ -243,10 +176,25 @@ async def _ensure_api_server(home: Path, data_root: Path) -> dict[str, object]:
     }
 
 
+async def restart_workspace(home: Path, data_root: Path) -> bool:
+    """Reload this workspace's configuration without stopping other tenants."""
+    if _install_lock.locked():
+        return False
+    async with _api_locks.setdefault(home, asyncio.Lock()):
+        process = _api_processes.pop(home, None)
+        _ports.pop(home, None)
+        if process and process.returncode is None:
+            process.terminate()
+            await process.wait()
+        runtime = await _ensure_api_server(home, data_root)
+        return bool(runtime.get("running"))
+
+
 async def stop_workspace_apis() -> None:
     """Stop runtime processes started by this platform process."""
     processes = tuple(_api_processes.values())
     _api_processes.clear()
+    _ports.clear()
     for process in processes:
         if process.returncode is None:
             process.terminate()

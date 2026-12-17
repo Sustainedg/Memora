@@ -23,19 +23,24 @@ def _safe_markdown_files(notes_dir: Path) -> list[Path]:
 
 
 def _summary(
-    home: Path, project_root: Path, memory_project_id: str | None
+    home: Path,
+    project_root: Path,
+    memory_project_id: str | None,
+    include_previews: bool = True,
 ) -> dict[str, object]:
     config_dir = home / "config"
     database = config_dir / "memory.db"
     note_files = _safe_markdown_files(project_root)
     vectors_total = 0
     vectors_ready = 0
+    note_files.sort(key=lambda file: file.stat().st_mtime_ns, reverse=True)
     previews = [
         {
             "path": file.relative_to(project_root).as_posix(),
+            "modified": int(file.stat().st_mtime * 1000),
             "preview": file.read_text("utf-8", errors="replace")[:800],
         }
-        for file in note_files[:5]
+        for file in (note_files[:5] if include_previews else [])
     ]
 
     if database.is_file() and memory_project_id:
@@ -97,9 +102,13 @@ async def workspace_summary(
     home: Path,
     project_root: Path | None = None,
     memory_project_id: str | None = None,
+    *,
+    include_previews: bool = True,
 ) -> dict[str, object]:
     root = await asyncio.to_thread((project_root or home / "notes").resolve)
-    summary = await asyncio.to_thread(_summary, home, root, memory_project_id)
+    summary = await asyncio.to_thread(
+        _summary, home, root, memory_project_id, include_previews
+    )
     config = await workspace_configs.read(home)
     if config:
         summary["database_backend"] = config.get("database_backend", "sqlite")
@@ -157,7 +166,7 @@ async def resolve_basic_memory_project_id(home: Path, project_root: Path) -> str
     try:
         config = await workspace_configs.read(home)
     except (OSError, ValueError):
-        config = {}
+        return None
     database_path = home / "config" / "memory.db"
     if (
         config.get("database_backend") == "postgres"
@@ -177,12 +186,13 @@ async def resolve_basic_memory_project_id(home: Path, project_root: Path) -> str
                 return None
             records = await connection.fetch("SELECT external_id, path FROM project")
             resolved_root = await asyncio.to_thread(project_root.resolve)
+            matches = []
             for record in records:
                 if await asyncio.to_thread(
                     _same_resolved_path, record["path"], resolved_root
                 ):
-                    return str(record["external_id"])
-            return None
+                    matches.append(str(record["external_id"]))
+            return matches[0] if len(matches) == 1 else None
         finally:
             await connection.close()
     return await asyncio.to_thread(
@@ -212,14 +222,16 @@ def _resolve_sqlite_project_id(database_path: Path, project_root: Path) -> str |
             }
             if "project" not in tables:
                 return None
+            matches = []
             for external_id, path in connection.execute(
                 "SELECT external_id, path FROM project"
             ):
                 try:
                     if Path(path).resolve() == project_root.resolve():
-                        return str(external_id)
+                        matches.append(str(external_id))
                 except (OSError, RuntimeError):
                     continue
+            return matches[0] if len(matches) == 1 else None
     except sqlite3.Error:
         return None
     return None

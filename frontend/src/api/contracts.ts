@@ -1,4 +1,4 @@
-import type * as d3 from 'd3';
+import type * as d3 from "d3";
 
 export type GraphNode = d3.SimulationNodeDatum & {
   id: string;
@@ -16,11 +16,14 @@ export type Project = {
   id: string;
   name: string;
   is_default: boolean;
+  created_at: string;
   state: string;
   visibility: string;
 };
 
 export type DashboardSummary = {
+  sync_pending: boolean;
+  previews: { path: string; preview: string; modified: number }[];
   notes: number;
   storage_bytes: number;
   vectors: { total: number; ready: number; pending: number };
@@ -39,5 +42,16 @@ export type EmbeddingSettings = {
 };
 
 export type WorkspaceSettings = Record<string, unknown> & {
-  editable_settings: Record<string, unknown>;
+  schema: Record<
+    string,
+    {
+      default: string | number | boolean;
+      bounds: [number, number] | null;
+      choices: string[];
+    }
+  >;
+  overrides: string[];
+  reranker_api_base: string | null;
+  reranker_api_key_configured: boolean;
+  editable_settings: Record<string, string | number | boolean>;
 };

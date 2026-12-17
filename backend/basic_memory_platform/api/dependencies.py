@@ -1,6 +1,8 @@
 """Shared application services injected by HTTP routers."""
 
+from dataclasses import dataclass
 from datetime import UTC
+from enum import Enum
 from pathlib import Path
 
 from fastapi import HTTPException
@@ -11,11 +13,39 @@ from basic_memory_platform.application.projects import (
     ProjectRegistryUnavailable,
     ProjectService,
 )
-from basic_memory_platform.infrastructure.db.models import Project, Workspace
+from basic_memory_platform.auth import user_workspace
+from basic_memory_platform.infrastructure.db.models import Project, User, Workspace
 from basic_memory_platform.infrastructure.db.session import DATA_ROOT, sessions
 from basic_memory_platform.manager import ensure_api_server
 
 projects = ProjectService(sessions, DATA_ROOT, ensure_api_server)
+
+
+class Action(str, Enum):
+    READ = "read"
+    WRITE = "write"
+    HISTORY = "history"
+    GRAPH = "graph"
+    SUMMARY = "summary"
+    PROXY = "proxy"
+
+
+@dataclass(frozen=True)
+class ProjectAccess:
+    workspace: Workspace
+    project: Project
+    root: Path
+
+
+async def owner_access(
+    user: User, project_id: str | None, action: Action
+) -> ProjectAccess:
+    """Resolve owner scope once. Only authenticated humans may use this dependency."""
+    workspace = await user_workspace(user)
+    if workspace.owner_id != user.id or not isinstance(action, Action):
+        raise HTTPException(404, "Project not found")
+    project = await active_project(workspace, project_id)
+    return ProjectAccess(workspace, project, await project_root(workspace, project))
 
 
 async def active_project(workspace: Workspace, project_id: str | None) -> Project:

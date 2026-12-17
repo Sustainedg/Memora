@@ -59,9 +59,7 @@ class MarkdownConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                 except NoteConflict:
                     return "conflict"
 
-            results = await asyncio.gather(
-                *[attempt("first"), attempt("second")]
-            )
+            results = await asyncio.gather(*[attempt("first"), attempt("second")])
             self.assertEqual(sorted(results), ["conflict", "ideas/first.md"])
             final = await store.read(root, "ideas/first.md")
             self.assertIn(final.content, {"first", "second"})
@@ -100,11 +98,7 @@ class ConfigConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                     store.update(home, {"kept": "yes"}),
                     store.sync_project_registry(
                         home,
-                        [
-                            _ConfigProject(
-                                str(project_root), "p_one", is_default=False
-                            )
-                        ],
+                        [_ConfigProject(str(project_root), "p_one", is_default=False)],
                     ),
                 ]
             )

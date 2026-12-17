@@ -8,19 +8,26 @@ WORKSPACE_SETTING_DEFAULTS: dict[str, object] = {
     "semantic_embedding_request_concurrency": 4,
     "semantic_embedding_timeout": 30.0,
     "semantic_embedding_sync_batch_size": 100,
-    "semantic_vector_k": 10,
-    "semantic_min_similarity": 0.5,
+    "semantic_vector_k": 100,
+    "semantic_min_similarity": 0.55,
     "default_search_type": "hybrid",
     "reranker_enabled": False,
     "reranker_provider": "fastembed",
     "reranker_model": "jinaai/jina-reranker-v1-tiny-en",
     "reranker_candidates": 20,
     "index_changes": True,
-    "index_batch_size": 50,
-    "index_parse_max_concurrent": 4,
+    "index_batch_size": 32,
+    "index_parse_max_concurrent": 8,
     "index_entity_max_concurrent": 4,
-    "index_delay": 1,
-    "watch_project_reload_interval": 5,
+    "index_delay": 1000,
+    "index_metadata_update_max_concurrent": 4,
+    "index_batch_max_bytes": 8388608,
+    "reranker_max_document_chars": 2000,
+    "reranker_timeout": 30.0,
+    "update_permalinks_on_move": False,
+    "skip_initialization_sync": False,
+    "semantic_postgres_prepare_concurrency": 4,
+    "watch_project_reload_interval": 300,
     "date_order": "YMD",
     "kebab_filenames": False,
     "write_note_overwrite_default": False,
@@ -44,7 +51,12 @@ WORKSPACE_SETTING_BOUNDS: dict[str, tuple[float, float]] = {
     "index_batch_size": (1, 10000),
     "index_parse_max_concurrent": (1, 128),
     "index_entity_max_concurrent": (1, 128),
-    "index_delay": (0, 3600),
+    "index_delay": (1, 3600000),
+    "index_metadata_update_max_concurrent": (1, 128),
+    "index_batch_max_bytes": (1, 134217728),
+    "reranker_max_document_chars": (0, 1000000),
+    "reranker_timeout": (1, 600),
+    "semantic_postgres_prepare_concurrency": (1, 16),
     "watch_project_reload_interval": (1, 3600),
     "update_check_interval": (60, 31536000),
 }
@@ -90,6 +102,10 @@ def validate_workspace_settings(values: dict[str, object]) -> dict[str, object]:
             if (
                 isinstance(value, bool)
                 or not isinstance(value, (float, int))
+                or (
+                    type(WORKSPACE_SETTING_DEFAULTS[key]) is int
+                    and not isinstance(value, int)
+                )
                 or not low <= value <= high
             ):
                 raise ValueError(f"{key} must be between {low} and {high}")
