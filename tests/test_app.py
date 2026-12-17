@@ -1,5 +1,6 @@
 """HTTP-level checks for platform registration and administrator boundaries."""
 
+import asyncio
 import os
 import tempfile
 import unittest
@@ -21,6 +22,9 @@ app = None
 
 def setUpModule() -> None:
     global app
+    from basic_memory_platform.infrastructure.db.session import upgrade_database
+
+    asyncio.run(upgrade_database())
     from basic_memory_platform.app import app as platform_app
 
     app = platform_app
@@ -99,9 +103,50 @@ class PlatformAuthTests(unittest.TestCase):
         self.assertEqual(settings["default_search_type"], "hybrid")
         self.assertTrue(settings["read_only"])
         rejected = self.client.put(
-            "/api/setup/config", headers=headers, json={"database_url": "sqlite:///other.db"}
+            "/api/setup/config",
+            headers=headers,
+            json={"database_url": "sqlite:///other.db"},
         )
         self.assertEqual(rejected.status_code, 422)
+
+    def test_project_and_note_access_stays_inside_the_authenticated_workspace(
+        self,
+    ) -> None:
+        member_headers = {"Authorization": f"Bearer {self.member_token}"}
+        admin_headers = {"Authorization": f"Bearer {self.admin_token}"}
+        projects = self.client.get("/api/workspace/projects", headers=member_headers)
+        self.assertEqual(projects.status_code, 200)
+        private_project = projects.json()[0]
+
+        created = self.client.post(
+            "/api/workspace/projects",
+            headers=member_headers,
+            json={"name": "Member research"},
+        )
+        self.assertEqual(created.status_code, 201)
+        project_id = created.json()["id"]
+        note = self.client.post(
+            f"/api/workspace/projects/{project_id}/notes?path=private.md",
+            headers=member_headers,
+            json={"content": "member-only content"},
+        )
+        self.assertEqual(note.status_code, 200)
+        own_read = self.client.get(
+            f"/api/workspace/projects/{project_id}/notes/private.md",
+            headers=member_headers,
+        )
+        self.assertEqual(own_read.json()["content"], "member-only content")
+
+        cross_workspace_read = self.client.get(
+            f"/api/workspace/projects/{project_id}/notes/private.md",
+            headers=admin_headers,
+        )
+        cross_workspace_default_read = self.client.get(
+            f"/api/workspace/projects/{private_project['id']}/notes/private.md",
+            headers=admin_headers,
+        )
+        self.assertEqual(cross_workspace_read.status_code, 404)
+        self.assertEqual(cross_workspace_default_read.status_code, 404)
 
     def test_workspace_summary_reports_uninstalled_runtime(self) -> None:
         response = self.client.get(
@@ -109,14 +154,16 @@ class PlatformAuthTests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 200)
         self.assertFalse(response.json()["runtime"]["running"])
-        self.assertEqual(response.json()["notes"], 0)
+        self.assertIsInstance(response.json()["notes"], int)
 
     def test_graph_and_note_routes_are_workspace_scoped(self) -> None:
         headers = {"Authorization": f"Bearer {self.member_token}"}
         response = self.client.get("/api/workspace/graph", headers=headers)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"nodes": [], "edges": []})
-        note = self.client.get("/api/workspace/notes/../config/config.json", headers=headers)
+        note = self.client.get(
+            "/api/workspace/notes/../config/config.json", headers=headers
+        )
         self.assertEqual(note.status_code, 404)
         unauthenticated = self.client.get("/api/workspace/graph")
         self.assertEqual(unauthenticated.status_code, 401)
@@ -144,7 +191,10 @@ class PlatformAuthTests(unittest.TestCase):
         updated = self.client.put(
             "/api/workspace/notes/ideas/first.md",
             headers=headers,
-            json={"content": "# Updated\n", "expected_sha256": created.json()["sha256"]},
+            json={
+                "content": "# Updated\n",
+                "expected_sha256": created.json()["sha256"],
+            },
         )
         self.assertEqual(updated.status_code, 200)
         stale = self.client.put(
@@ -161,11 +211,26 @@ class PlatformAuthTests(unittest.TestCase):
         )
         self.assertEqual(escape.status_code, 422)
 
+    def test_login_rejects_short_wrong_password_as_unauthorized(self) -> None:
+        response = self.client.post(
+            "/api/login",
+            json={"email": "member@example.com", "password": "short"},
+        )
+        self.assertEqual(response.status_code, 401)
+
+    def test_project_name_limit_matches_domain_validation(self) -> None:
+        response = self.client.post(
+            "/api/workspace/projects",
+            headers={"Authorization": f"Bearer {self.member_token}"},
+            json={"name": "a" * 65},
+        )
+        self.assertEqual(response.status_code, 422)
+
     def test_admin_overview_aggregates_workspaces_and_is_forbidden_to_members(
         self,
     ) -> None:
         with patch(
-            "basic_memory_platform.manager.installation_status",
+            "basic_memory_platform.api.admin.installation_status",
             new=AsyncMock(return_value={"installed": False, "version": None}),
         ):
             response = self.client.get(

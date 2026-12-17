@@ -1,0 +1,296 @@
+# 架构规划
+
+> 状态：第一阶段的用户级 Workspace 隔离和多 Project 管理已实现；Agent 私有项目与共享项目权限仍是后续阶段。本文同时记录当前实现和目标架构。
+
+架构边界决策记录见 [ADR-0001](decisions/0001-project-authorization-boundary.md)。
+
+## 1. 当前实现
+
+- 后端是 Python、FastAPI 和异步 SQLAlchemy，代码分层为 api（路由与依赖注入）、application（用例服务）、domain（领域规则与模型）、infrastructure（数据库、配置、笔记存储与适配器）；app.py 只负责应用组装和进程生命周期。
+- 平台元数据包含 User、Workspace 和 Project。一个 User 通过唯一的 owner_id 拥有一个 Workspace；Agent、WorkspaceMember 和共享项目授权尚未实现。
+- 用户数据位于 BMP_DATA_DIR/users/{user_id}/，包括 config、旧 notes 默认项目和 projects/{project_id} 新项目目录。Basic Memory 配置目录按 Workspace 传入运行时。
+- BMP_DATABASE_URL 决定部署数据库类型。SQLite 下每个 Workspace 使用独立数据文件；PostgreSQL 下平台为每个 Workspace 预置独立数据库。
+- Basic Memory 作为独立安装包运行。平台为每个活跃 Workspace 启动一个只监听回环地址的 Basic Memory API 子进程。
+- 人类用户 JWT 保护项目路由。项目列表、摘要、图谱、笔记读写和 Basic Memory API 代理都校验认证用户所属的 Workspace 与平台 Project ID；兼容笔记路由只访问默认项目。
+- 用户可创建、切换、设置默认和恢复 Project。删除项目会解除 Basic Memory 注册，Markdown 文件保留。
+- 跨项目搜索界面、Agent 身份及 Agent 授权仍未实现。设置接口只允许白名单内的标量参数。
+- 注册锁、运行时安装锁和 API 子进程登记是进程内状态；部署文档要求单实例运行。平台元数据使用 Alembic 版本化迁移，并将旧 notes 路径回填为默认 Project。
+
+当前平台已经有基本的用户级 Workspace 隔离，但不能将它视为完整的多 Project、Agent 授权模型。用户 JWT 可访问其 Workspace；如果把这个 JWT 或通用上游代理交给 Agent，Agent 就会获得用户级能力。
+
+## 2. 目标与术语
+
+平台中的 Workspace 和 Basic Memory 的 Project 是两个不同层级：
+
+| 概念 | 含义 |
+| --- | --- |
+| User | 平台的人类账号。当前一个 User 拥有一个 Workspace。 |
+| Workspace | 平台的租户和数据隔离边界。用户拥有其中所有 Project。 |
+| Project | Basic Memory 中的独立知识库，有自己的笔记、图谱和搜索索引；平台用它作为首要授权边界。 |
+| Agent | 归属一个 Workspace 的服务主体，用独立凭证访问被授权的 Project。 |
+| ProjectAgentGrant | 对某个 Agent 在某个 Project 上的额外权限授予，第一版用于共享 Project 的写权限。 |
+| ActorContext | 每个请求由已验证凭证和数据库关系构造的主体上下文。 |
+
+Basic Memory 文档把 Project 定义为相互独立的知识库；各项目的笔记、图谱和搜索索引相互隔离。文件夹仍是 Project 内部的组织方式，不等同于 Project，也不承担访问控制。[Projects and folders](https://docs.basicmemory.com/concepts/projects-and-folders)
+
+“共享”在本文中指 Workspace 内共享，不指公开到互联网。后续 UI 和 API 使用 workspace_shared 这一明确术语；任何匿名公开分享都属于单独功能。
+
+## 3. 设计原则
+
+1. **Workspace 隔离始终优先。** 所有 Project、Agent、凭证、路径、索引和任务都属于一个 Workspace；跨 Workspace 的对象 ID 或路径不能改变访问范围。
+2. **Project 是默认授权边界。** Project 内的笔记继承其 Project 权限。初始版本不实现逐笔记 ACL；只有出现同一 Project 内需要不同可见范围的需求时再增加。
+3. **用户拥有 Workspace 内的全部 Project。** 用户可以创建、切换、分享和管理自己的 Project。平台管理员权限不自动意味着可以读取笔记内容。
+4. **Agent 是独立主体。** Agent 不使用人类 JWT。Agent 的 Workspace 和 Agent ID 从服务端凭证及数据库关系推导，客户端不能自报。
+5. **Project 权限在每次请求中检查。** 不以隐藏前端按钮、目录名、默认 Project、MCP 工具说明或长期 token 中的旧权限代替后端检查。
+6. **稳定 ID 用于授权，名称只用于展示。** 平台 Project ID 与 Basic Memory 外部 Project ID 建立映射；项目名称和路径可修改，不能作为唯一授权依据。
+7. **所有访问面复用同一授权策略。** 列表、读写、搜索、图谱、向量检索、预览、导出、附件、缓存和上游适配都必须按 Project 授权。
+8. **Basic Memory 是存储与检索适配器，不是平台授权层。** Agent 只能通过平台的受限 API 或 MCP 门面访问。不能把用户 JWT、未过滤的 /api/memory 代理、上游服务地址或 Workspace 文件挂载给 Agent。
+9. **检索阶段执行授权。** 搜索只能查询当前主体有权访问的 Project；禁止先跨 Workspace 或跨私有 Project 搜索，再从响应中删掉无权结果。
+10. **路径是存储定位，不是 ACL。** 平台创建或挂载的项目路径必须经过规范化、根目录包含检查和符号链接检查；Agent 不能提交任意服务器路径。
+
+## 4. 项目可见范围与授权规则
+
+| Project 可见范围 | Workspace 用户 | 所属 Agent | 同 Workspace 其他 Agent | 其他 Workspace Agent |
+| --- | --- | --- | --- | --- |
+| user_private | 可读写和管理 | 不可见 | 不可见 | 不可见 |
+| agent_private | 可读写和管理 | 可读写 | 不可见 | 不可见 |
+| workspace_shared | 可读写和管理 | owner_agent_id 对应 Agent 可读写；删除仍需 can_delete | 默认可读；写入需授权 | 不可见 |
+
+规则补充：
+
+- 新建的 Agent 私有 Project 默认是 agent_private，并绑定 owner_agent_id。
+- 既有用户笔记迁移为 user_private，不自动开放给新 Agent。
+- workspace_shared 对同一 Workspace 中的活动 Agent 提供读取权限。共享 Project 的写权限由用户按 Agent 授予；没有 can_write 时拒绝新增、编辑和移动。删除是独立的破坏性动作，只有用户或同时持有 can_write 与 can_delete 的 Agent 才能执行。
+- 用户可以管理其 Workspace 中所有 Project。平台管理员只能访问聚合健康信息，不能绕过用户授权读取正文。
+- Agent 不可创建任意服务器路径下的 Project，也不可删除 Project、变更可见范围或授予其他 Agent 权限。
+- 对 Agent，资源不存在与无权访问可统一返回 404，避免通过 ID 枚举 Project。
+
+### 每请求授权顺序
+
+1. 从已验证凭证构造 ActorContext，并确认 Agent 处于 active 状态。
+2. 按平台 project_id 和 ActorContext.workspace_id 查 Project；不匹配、非 ready 或不存在时，Agent 请求统一返回 404。
+3. Workspace 用户是本 Workspace Project 的所有者，可以管理项目及笔记。
+4. Agent 对 user_private Project 一律拒绝；对 agent_private Project 只在 owner_agent_id 等于当前 agent_id 时允许笔记读写。
+5. Agent 对 workspace_shared Project 默认只读；can_write 授权创建、编辑和移动；删除还要求 can_delete。
+6. Agent 不能管理 Project 生命周期、可见范围、配置或授权。任何未列出的操作默认拒绝。
+
+## 5. 领域数据模型
+
+| 实体 | 关键字段与约束 | 作用 |
+| --- | --- | --- |
+| User | id、email、password_hash、is_admin | 人类账号；当前一对一拥有 Workspace。 |
+| Workspace | id、owner_user_id、data_dir | 租户根。owner_user_id 唯一，保持当前一用户一 Workspace 的行为。 |
+| Project | id、workspace_id、memory_project_id、name、root_path、state、visibility、owner_agent_id、permission_version | 平台 Project 注册表。memory_project_id 指向 Basic Memory 的稳定项目 ID；workspace_id 是授权归属；permission_version 用于共享权限变更后的缓存失效。 |
+| Agent | id、workspace_id、name、status、created_at、disabled_at | Workspace 内的服务身份；只有 active Agent 可认证和访问项目。 |
+| AgentCredential | id、agent_id、key_prefix、secret_hash、created_at、expires_at、revoked_at、last_used_at | Agent 凭证。密钥只在创建时显示一次，只存不可逆校验值，支持多凭证、过期、轮换和撤销。 |
+| ProjectAgentGrant | workspace_id、project_id、agent_id、can_write、can_delete、granted_by_user_id、created_at、revoked_at | 对 workspace_shared Project 的逐 Agent 权限。can_delete 只能与 can_write 同时授予。 |
+| AuditEvent | workspace_id、actor_type、actor_id、project_id、action、result、request_id、created_at | 记录敏感授权及写入操作，不记录正文或密钥。 |
+
+约束要求：
+
+- Project 使用平台 UUID；每个 Basic Memory 项目映射到一个平台 Project，且属于同一个 Workspace。Project 的 (workspace_id, name)、(workspace_id, memory_project_id) 唯一；Project 和 Agent 均提供 (workspace_id, id) 唯一键供复合外键引用。
+- ProjectAgentGrant 同时引用 Project 和 Agent 的 (workspace_id, id)，由复合外键保证二者属于同一 Workspace；服务层仍需按 ActorContext.workspace_id 过滤。
+- visibility 第一批仅允许 user_private；第二批增加 agent_private 和 owner_agent_id；第三批增加 workspace_shared 和 ProjectAgentGrant。
+- Agent status 至少区分 active 和 disabled。AgentCredential 可多条并存以支持平滑轮换；撤销状态由数据库检查，不把项目权限固化进长期凭证。
+- ProjectAgentGrant 对 (project_id, agent_id) 建唯一约束；只对同 Workspace 的活动 Agent 生效。撤销保留历史记录，不物理删除授权审计。
+- Project 生命周期按状态执行：创建先写 provisioning，再注册 Basic Memory 项目并确认路径，成功后转为 active；删除先标为 deleting 并解除 Basic Memory 注册，之后转为 deleted。失败状态可由后续请求重试。非 active 项目不可读取。
+- 删除先将 Project 标为 deleting 并立即拒绝新的 Agent 请求，再清理 Basic Memory 注册和索引。默认保留 Markdown 文件；永久删除文件必须由用户明确选择并二次确认。
+- Project 注册表是平台所有权和访问权限的权威来源。Basic Memory 项目配置是运行时执行目录；平台操作需可重试，并能对未完成的创建、删除进行修复或对账。
+- 数据库 schema 使用 Alembic 等版本化迁移。生产启动不得依赖 create_all 或手写 ALTER 完成结构升级。
+
+## 6. 请求链路和 API 边界
+
+请求链路：
+
+浏览器或 Agent 客户端 → 身份认证 → ActorContext → Workspace 归属检查 → Project 授权 → 应用服务 → BasicMemoryAdapter → 对应 Project 的 Basic Memory API。
+
+执行步骤：
+
+1. 人类请求通过现有用户登录认证；Agent 请求通过单独的 Agent 凭证认证。
+2. 服务端从主体记录推导 Workspace；请求体和查询参数中的 workspace_id、agent_id 不作为身份依据。
+3. 客户端传入平台 project_id。服务端确认该 Project 属于 ActorContext.workspace_id，并检查当前动作权限。
+4. BasicMemoryAdapter 使用平台 Project 到 Basic Memory 项目 ID 的映射调用上游。Agent 请求必须显式绑定 Project，不能回退到 workspace default_project。
+5. 请求完成后记录必要的审计元数据；日志不含正文、token、API key 或完整数据库连接串。
+
+边界约定：
+
+- 项目作用域 Basic Memory 代理只面向已认证的人类用户，并先将平台 Project ID 映射为 Basic Memory external UUID。兼容 `/api/memory/{path}` 也必须带平台 project_id。Agent 不得复用此代理。
+- Agent 使用独立的受限 API/MCP 门面。所有 Agent 工具最终调用共享的 Project 授权服务和 BasicMemoryAdapter。
+- Project 列表只返回主体可见的项目。搜索多个 Project 时，服务端将请求限定到授权 Project 集合；不能接受不受限的 all_projects 参数。
+- Project 创建、路径指定、可见范围变更、共享授权和删除属于用户控制面操作。
+- Agent 默认调用项目作用域明确的受限 API/MCP 工具，不获得 Project 创建、删除、分享、平台设置或原始文件系统工具。
+- Agent 不能传入 default_project 回退、不受限 all_projects 或 Basic Memory 外部 project_id 来绕过平台 project_id 授权。跨项目搜索请求必须是授权集合的子集。
+- 若采用 Basic Memory MCP，单 Project 的 MCP 进程锁可以作为额外防护；它不能替代平台认证和 REST/API 授权。Basic Memory 的本地 MCP 文档描述了 BASIC_MEMORY_MCP_PROJECT 单项目约束；不把未认证的本地 MCP HTTP 端口暴露给 Agent。[Local MCP tools](https://docs.basicmemory.com/local/mcp-tools-local) [Configuration](https://docs.basicmemory.com/reference/configuration)
+
+### 人类与 Agent API 契约
+
+- 人类控制面提供 Workspace 下的 Project 列表、创建、选择、默认项目和管理操作。所有读取或写入笔记的端点都显式带平台 project_id。
+- Agent 使用独立的 Bearer 凭证，可提供受限 REST API 和 Streamable HTTP MCP 门面；两者必须调用同一授权服务。
+- Agent 的项目发现端点只返回当前可见 Project。阶段二只有 Agent 私有项目；阶段三增加共享项目。
+- Agent 的笔记、搜索和图谱操作必须带 project_id。服务端先解析平台 Project，再校验动作权限，最后通过 memory_project_id 调用 BasicMemoryAdapter。
+- Search 可请求一个或多个平台 Project ID；传入集合必须是当前授权集合的子集，包含任一未授权 ID 时整次请求拒绝。未指定 project_ids 时由服务端决定当前可见集合；绝不使用上游默认项目或 all_projects 绕过授权。
+- 未授权 Project 对 Agent 返回统一 404。用户侧对自己 Workspace 内不存在和无权访问的对象可按现有 API 契约返回 404 或 403。
+
+建议的资源形状如下，最终路径可随现有路由兼容性调整：
+
+| 主体 | 示例资源 | 规则 |
+| --- | --- | --- |
+| 人类用户 | /api/workspace/projects、/api/workspace/projects/{project_id} | 只管理认证用户 Workspace 下的 Project。 |
+| 人类用户 | /api/workspace/projects/{project_id}/notes、/graph、/search | 每个请求显式绑定平台 project_id。 |
+| Agent | /api/agent/v1/projects | 只返回当前 Agent 可见项目。 |
+| Agent | /api/agent/v1/projects/{project_id}/notes、/graph、/search | 认证 Agent 凭证，逐请求校验项目与动作权限。 |
+| Agent MCP | /mcp/agent | HTTP Authorization Bearer 认证后进入同一套授权服务；不暴露上游 Basic Memory MCP。 |
+
+Agent API 不提供任意 URL 转发、项目路径、配置文件或工具名透传。API schema 为每项操作声明 read、write 或 delete 动作，授权服务据此判定。
+
+
+## 7. 存储、索引与运行时
+
+- 平台元数据数据库负责 User、Workspace、Project、Agent、凭证及授权关系。
+- 每个 Workspace 继续有独立 Basic Memory 配置目录、API 子进程和数据库。一个 Workspace 内的多个 Project 共享该 Workspace 的上游运行时与数据库；Basic Memory 按 Project ID 隔离知识图谱和搜索数据，不需要为每个 Agent 复制一套数据。
+- 新项目根目录位于 Workspace 管理的目录下，例如 BMP_DATA_DIR/users/{user_id}/projects/{project_id}/。不能让 Agent 传任意服务器路径。如支持挂载已有目录，只允许管理员配置的受控映射目录；普通用户和 Agent 不能提交任意服务器路径。
+- 现有 notes 目录迁移为默认 Project 的根路径，避免迁移时改写笔记内容。
+- 文件读写优先通过项目作用域明确的 BasicMemoryAdapter，以保持 Markdown、索引和向量状态一致。文件系统适配器仍负责安全路径处理、受控导入和兼容迁移。
+- 搜索、图谱和向量查询在 Project ID 上执行。缓存键至少包含 workspace_id、project_id、actor_id、查询和授权版本。
+- 继续单实例部署，直到 API 子进程登记、安装升级互斥和任务状态能够跨进程协调。
+
+## 8. 分阶段实施计划
+
+### 阶段一：完成 Workspace 用户级隔离，并支持多个 Project
+
+**目标：**用户只能访问自己 Workspace 的数据；每个用户可在自己的 Workspace 内管理多个 Basic Memory Project。
+
+工作项：
+
+- 为现有 User 和 Workspace 建立版本化迁移基线。
+- 增加 Project 注册表和项目生命周期服务。
+- 将每个用户现有 notes 目录登记为默认 Project；存量项目可见范围设为 user_private。
+- 增加用户侧 Project 列表、创建、选择、设置默认项目及安全删除流程。
+- 笔记、图谱、搜索和摘要 API 显式接收平台 project_id，并由服务端映射到 Basic Memory project_id。
+- 将所有用户请求按认证用户的 Workspace 过滤；平台管理员概览仍只返回聚合信息。
+- 收敛配置和代理行为，避免用户请求被转发到其他 Workspace 的运行时或路径。
+
+完成门槛：
+
+- 用户 A 只能列出和操作 Workspace A 的 Project；用户 B 同理。
+- 对其他 Workspace 的 Project ID、Basic Memory ID 和路径进行猜测不能跨租户读取或写入。
+- 创建、设置默认项目、索引和删除失败后状态可恢复或可重试。
+- 旧用户的 notes 内容和路径保持可读，且没有意外向 Agent 开放。
+
+### 阶段二：Agent 私有 Project
+
+**目标：**每个 Agent 使用自己的身份，默认只能访问自己的私有 Project。
+
+工作项：
+
+- 增加 Agent、AgentCredential、ActorContext 和撤销/轮换流程。
+- 创建 Agent 时为其创建 agent_private Project，设置 owner_agent_id。
+- 增加 Agent API/MCP 门面，并复用 Project 授权服务和 BasicMemoryAdapter。
+- Agent 默认只能列出、读取、搜索、写入自己的私有 Project；不提供共享 Project 能力。
+- 禁止 Agent 使用人类 JWT、通用 /api/memory 代理和原始上游监听地址。
+- 私有 Project 的搜索、图谱、预览、导出和附件操作都按同一 Project 约束。
+
+#### Agent 身份与私有项目契约
+
+- Agent 在 Workspace 内由用户创建和禁用；第一版不允许 Agent 自行创建其他 Agent 或管理 Project。
+- 创建 Agent 时平台同时建立一个 agent_private Project，并将 owner_agent_id 绑定到该 Agent。一个 Agent 首批默认一个私有 Project；Project 表结构允许未来一个 Agent 拥有多个私有 Project。
+- 凭证由平台生成高熵随机 secret，响应只显示一次；数据库存 key_prefix 和 secret_hash。每个请求检查 Agent active、凭证未过期且未撤销。
+- 凭证只证明 Agent 身份，不携带项目授权列表。每个请求实时查询 Agent 和 Project 关系，确保禁用、撤销与后续授权变更及时生效。
+- Agent 私有 Project 的所属 Agent 可读写和删除自己的笔记，但不能删除 Project、修改 Project 可见范围、调整配置或访问同 Workspace 的 user_private Project。
+- Agent API 不接受 body 中的 agent_id 或 workspace_id；权限上下文由凭证查库得到。Agent 路由不调用人类用户 JWT 依赖。
+- 如使用 MCP，Agent 通过带 Agent Bearer 凭证的平台代理 MCP 门面连接。可在平台内部再用 Basic Memory 的单 Project MCP 锁约束上游工具；不能把无认证的上游 MCP HTTP 端口直接交给 Agent。
+- 禁用 Agent 立即拒绝新请求、撤销其全部凭证。其 Project 文件保留并由 Workspace 用户管理；删除 Agent 前需先将项目转成 user_private、转交给其他 Agent 或显式删除。
+
+完成门槛：
+
+- Agent A 不能通过项目枚举、项目 ID、note ID、路径、memory:// 标识符、搜索、图谱或代理路由访问 Agent B 的私有数据。
+- 其他 Workspace 的 Agent 即使猜中 ID 也不能访问。
+- 凭证撤销或 Agent 禁用后，请求立即被拒绝。
+- Agent 无法自授予权限、切换 Project 可见范围或删除 Project。
+
+#### 阶段二的逐请求权限判定
+
+- 先验证 AgentCredential，再检查 Agent.status=active、凭证未过期且未撤销；任何一项失败均返回 401。
+- 从 Agent 记录读取 workspace_id。客户端传入的 workspace_id 和 agent_id 不参与身份解析。
+- 用平台 project_id 查 Project，并同时校验 Project.workspace_id 与 Agent.workspace_id 相同、Project.state=ready、visibility=agent_private、owner_agent_id=Agent.id。
+- 只有以上检查全部通过，才允许向 Basic Memory 发送项目作用域明确的读写请求。Agent 不可读同 Workspace 的 user_private Project，也不能因为猜到 Basic Memory memory_project_id 而绕过平台 ID 检查。
+- 授权信息不放进长期 Agent 凭证。权限以每请求数据库状态为准；若以后加权限缓存，必须在 Agent 禁用、凭证撤销或项目改属时失效。
+- 无效凭证或禁用 Agent 返回 401；Agent 无权访问的 Project 对外统一返回 404。认证和授权失败都不包含其他 Project 的名称或路径。
+
+
+### 阶段三：Workspace 共享 Project 与读写权限
+
+**目标：**用户可以把某个 Project 分享给同一 Workspace 的多个 Agent，并分别控制共享项目的读取和写入。
+
+工作项：
+
+- 增加 workspace_shared 可见范围。
+- 同 Workspace 活动 Agent 默认可读共享 Project；不同 Workspace 完全隔离。
+- 共享写入采用逐 Project、逐 Agent 授权。授权记录包含授予者、授权范围、时间和撤销时间。
+- 未获得 can_write 的 Agent 不能创建、编辑或移动共享内容；删除还必须持有 can_delete。
+- Project 列表、跨项目搜索、图谱、向量、缓存和导出复用相同可见集合。
+- 用户可撤销单个 Agent 的写权限或关闭 Project 共享；撤销后下一个请求立即生效。
+- 对共享 Project 写入记录 Agent 归属。保留 expected revision/SHA-256 并发检查，避免多个 Agent 静默覆盖同一笔记。
+
+#### 共享权限判定
+
+- workspace_shared 使同 Workspace 所有 active Agent 获得 read；项目列表、目录列表、笔记读取、搜索和图谱均使用这个可见集合。
+- can_write 授予某 Agent 在该 Project 中创建、编辑和移动笔记的权限。共享 Project 默认没有 Agent 写权限；用户逐个授权，避免新建 Agent 自动获得共享写权限。
+- 删除是独立的破坏性权限。Agent 必须同时具有 can_write 和 can_delete 才能删除共享笔记；用户始终可以管理其 Workspace 内容。
+- owner_agent_id 对应的 Agent 保留其私有项目的读写权。项目被分享后，该 Agent 仍可写；删除操作仍按 can_delete 规则检查。
+- 共享 Project 切回私有时，若 owner_agent_id 为空则恢复为 user_private；若 owner_agent_id 存在则恢复为 agent_private。共享 grant 同步撤销。
+- 更新 grant 或 visibility 时先提交平台授权变更，再增加 permission_version 并清理相关缓存；Basic Memory 配置同步失败不能延迟撤销访问权限。
+- 每次项目访问、搜索、写入、授权、撤销和删除在审计事件中记录主体、Project、动作和结果，不记录正文。并发写冲突返回 409，删除权限不足返回 404 或 403。
+
+#### 写入冲突与共享搜索
+
+- 所有共享写接口执行写权限检查后再调用 BasicMemoryAdapter；路径、笔记 ID 和 memory:// 标识符解析到的最终 Project 必须与已授权 project_id 一致。
+- 搜索单个项目时只向上游传对应 memory_project_id。跨 Project 搜索先验证请求的每个 Project ID，再把已授权 ID 集合传给适配器；不能先搜全 Workspace 再过滤结果。
+- 撤销权限后新请求必须拒绝。已开始执行的写请求可完成或按提交时的权限版本再次校验；具体事务边界由阶段三实现选定并记录。
+- 缓存键包含 actor_id、project_id 集合、permission_version 和查询条件；共享或 grant 更新后相关缓存失效。
+
+#### 阶段三权限矩阵
+
+| 主体与 Project | 发现 | 读取 / 搜索 / 图谱 | 创建 / 编辑 / 移动 | 删除笔记 | 管理 Project 或授权 |
+| --- | --- | --- | --- | --- | --- |
+| Workspace 用户，对本 Workspace | 可见 | 允许 | 允许 | 允许 | 允许 |
+| Agent，对自己的 agent_private Project | 可见 | 允许 | 允许 | 允许 | 禁止 |
+| Agent，对 user_private Project | 不可见 | 拒绝 | 拒绝 | 拒绝 | 禁止 |
+| Agent，对 workspace_shared Project，无 grant | 可见 | 允许 | 拒绝 | 拒绝 | 禁止 |
+| Agent，对 workspace_shared Project，有 can_write | 可见 | 允许 | 允许 | 拒绝 | 禁止 |
+| Agent，对 workspace_shared Project，有 can_write 和 can_delete | 可见 | 允许 | 允许 | 允许 | 禁止 |
+| 其他 Workspace 的 Agent | 不可见 | 拒绝 | 拒绝 | 拒绝 | 禁止 |
+
+#### 授权更新和并发语义
+
+- share 操作由 Workspace 用户发起；只能把同一 Workspace 的 Project 设为 workspace_shared。
+- 授权写权限时，ProjectAgentGrant 必须关联同 Workspace 的活动 Agent。can_delete 必须同时具有 can_write。
+- unshare 或撤销 grant 时先在平台数据库中撤销权限并递增 permission_version，再清理缓存。上游配置或文件同步失败不能恢复已撤销权限。
+- 授权变更对变更提交后的新请求立即生效。已通过授权检查的在途写操作要么在提交时复查权限版本，要么在有界时间内完成；阶段三实现前须选择一个一致的事务策略。
+- 写入使用 expected_sha256 或 revision 做乐观并发控制；版本冲突返回 409，不静默覆盖。
+- can_delete 是破坏性权限，UI 单独展示；撤销共享写权限同时撤销 can_delete。共享关闭后清除所有 ProjectAgentGrant。
+- AuditEvent 记录 grant、revoke、share、unshare、write、delete 的操作者和结果；不记录笔记正文。
+
+完成门槛：
+
+- 同一 Workspace 的多个 Agent 可访问共享 Project；任何其他 Workspace 的 Agent 都不能访问。
+- 共享只读 Agent 的所有写操作都被拒绝；获得写权限的 Agent 只能写授权 Project。
+- 搜索和图谱不会返回未授权 Project 的标题、路径、结果或关系。
+- 共享撤销、写权限撤销和 Agent 禁用能立即生效并留下审计记录。
+
+## 9. 后续范围
+
+首三阶段不实现 Workspace 多人成员模型、跨 Workspace 项目分享、匿名公开笔记链接和同一 Project 内的逐笔记 ACL。它们需要单独的授权模型和安全验收，不通过复用 Agent 凭证或放宽 Project 边界解决。
+
+首三阶段完成前，不允许 Agent 直连 Basic Memory API/MCP，不向 Agent 暴露 Workspace 文件系统，也不把人类用户 JWT 转交给 Agent。
+
+## 10. 上线验收总表
+
+- 用户之间的 Workspace、Project、笔记、搜索、图谱、向量、预览、缓存和导出均隔离。
+- Agent 只能访问自己的私有 Project 和明确授权的共享 Project。
+- 授权在写入前及检索前执行，而不是在响应后过滤。
+- 用户可以管理本 Workspace 的 Project；平台管理员不能因管理员身份读取正文。
+- Project 路径不能穿越 Workspace 根目录，也不能通过符号链接逃逸。
+- Agent token、用户 JWT、第三方 API key 和数据库连接串不进入模型工具参数、普通日志或错误消息。
+- 创建、授权、撤销、禁用和敏感写入都有可审计事件。
+- 所有 schema 变化有迁移；旧库升级后现有用户笔记保持 user_private。

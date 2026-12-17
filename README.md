@@ -30,13 +30,21 @@
 
 ---
 
+## 文档入口
+
+- [架构规划](docs/architecture.md)：现状、目标边界、Workspace、Project 与 Agent 项目级授权模型及分阶段实施顺序。
+- [编码规范](docs/coding-standards.md)：后端、前端、授权、存储、测试和提交约定。
+- [ADR-0001：Project 授权边界](docs/decisions/0001-project-authorization-boundary.md)：采用 Project 作为首要记忆访问控制边界的决定。
+
 ## ✦ 功能速览
 
-- **多工作区管理**：每个工作区拥有独立的配置目录、Markdown 笔记目录，以及（使用 PostgreSQL 时）由平台预置的数据库。
-- **独立后端实例**：平台为每个活跃工作区启动一个仅监听本机回环地址的 Basic Memory API 进程，并通过需要认证的 `/api/memory/` 路由代理访问。
+- **多工作区与多项目**：每个账号拥有独立 Workspace，可创建多个 Project；旧 `notes/` 目录会作为默认私有 Project 保留。
+- **项目级访问路由**：笔记、图谱、摘要和 Basic Memory API 请求都绑定平台 Project ID，并由服务端映射到对应的 Basic Memory Project。
+- **安全移除**：删除 Project 会解除索引和注册，保留 Markdown 文件以便恢复。
 - **账号与权限**：全新平台上的首个账号获取管理员角色，之后注册的账号仅拥有工作区访问权。
 - **管理员概览**：聚合展示注册用户数、工作区数、笔记数、存储占用、向量就绪度与 Basic Memory 版本；仅提供聚合计数，工作区笔记内容仅对其所有者可见。
-- **仪表盘**：内置嵌入模型设置面板（FastEmbed 或 OpenAI 兼容 API）、实时供应商连通测试、笔记/存储/向量摘要，以及最多 5 条 Markdown 预览。
+- **项目仪表盘**：可创建、切换、设为默认或安全删除项目；摘要、图谱和笔记读写均限定在当前项目。
+- **工作区设置**：内置嵌入模型设置面板（FastEmbed 或 OpenAI 兼容 API）、实时供应商连通测试。
 - **密钥保护**：API 密钥仅以已配置/未配置状态返回；留空密钥输入框会保留已存密钥，`clear_api_key` 字段可将其清除。
 
 ---
@@ -47,6 +55,7 @@
 $env:BMP_SECRET_KEY = (python -c "import secrets; print(secrets.token_urlsafe(48))")
 python -m venv .venv
 .venv\Scripts\pip install -e .
+.venv\Scripts\basic-memory-platform db upgrade
 .venv\Scripts\basic-memory-platform
 ```
 
@@ -93,7 +102,9 @@ Basic Memory 仅在收到已认证的安装请求后，才会安装到平台管�
 ## ◧ 工作区架构
 
 - 每个工作区拥有私有配置与 Markdown 目录；若使用 PostgreSQL，则同时拥有平台预置的数据库。
-- 平台为每个活跃工作区启动一个仅绑定回环地址的 Basic Memory API 进程，并通过需认证的 `/api/memory/` 路由代理其 API。
+- 平台为每个活跃工作区启动一个仅绑定回环地址的 Basic Memory API 进程，并通过需认证的 `/api/workspace/projects/{project_id}/memory/` 路由代理到项目外部 UUID。
+- 每个 Project 的路径由平台在所属 Workspace 内生成；用户不能提交任意服务器路径。
+- 删除时文件不被清理，默认项目必须先切换为其他项目才可移除。
 - `workspace` 关系是所有权边界；未来可演变为工作区成员模型，而无需向 Basic Memory 自有表添加租户字段。
 
 ---
@@ -125,9 +136,11 @@ pnpm dev
 
 ## ⚐ Docker 部署
 
-仓库内附带 `Dockerfile` 与 `compose.yaml`，可直接使用 Docker Compose 构建并启动平台服务（默认映射 `127.0.0.1:8787`，数据位于命名卷 `platform-data`）。
+仓库内附带 `Dockerfile` 与 `compose.yaml`。首次部署或升级版本后，先显式应用数据库迁移，再启动平台服务（默认映射 `127.0.0.1:8787`，数据位于命名卷 `platform-data`）：
 
 ```powershell
+docker compose -f compose.yaml build
+docker compose -f compose.yaml run --rm platform basic-memory-platform db upgrade
 docker compose -f compose.yaml up --build
 ```
 
