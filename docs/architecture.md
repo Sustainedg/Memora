@@ -8,7 +8,7 @@
 ## 1. 当前实现
 
 - 后端是 Python、FastAPI 和异步 SQLAlchemy，代码分层为 api（路由与依赖注入）、application（用例服务）、domain（领域规则与模型）、infrastructure（数据库、配置、笔记存储与适配器）；app.py 只负责应用组装和进程生命周期。
-- 平台元数据包含 User、Workspace 和 Project。一个 User 通过唯一的 owner_id 拥有一个 Workspace；Agent、WorkspaceMember 和共享项目授权尚未实现。
+- 平台元数据包含 User、Workspace、Project、Agent、AgentCredential 和 AuditEvent。一个 User 通过唯一的 owner_id 拥有一个 Workspace。WorkspaceMember 和共享项目授权尚未实现。
 - 用户数据位于 BMP_DATA_DIR/users/{user_id}/，包括 config、旧 notes 默认项目和 projects/{project_id} 新项目目录。Basic Memory 配置目录按 Workspace 传入运行时。
 - BMP_DATABASE_URL 决定部署数据库类型。SQLite 下每个 Workspace 使用独立数据文件；PostgreSQL 下平台为每个 Workspace 预置独立数据库。
 - Basic Memory 作为独立安装包运行。平台为每个活跃 Workspace 启动一个只监听回环地址的 Basic Memory API 子进程。
@@ -16,12 +16,14 @@
 - 平台认证依赖统一处理缺失和失效的用户凭证，返回 401 和 `WWW-Authenticate: Bearer`。管理员权限不足返回 403。前端只在 401 对应当前令牌时通知登录失效。
 - 用户可创建、切换、设置默认、归档和恢复 Project。由 Workspace.sync_pending 记录待同步状态。项目变更按 Workspace 加锁，启动时重试发布配置。显式 POST /api/workspace/projects/sync 触发上游注册并逐项确认映射。普通项目读取不执行对账。
 - 创建请求可携带 request_id，在同一 Workspace 内重试返回已创建的活动项目。数据库约束限制活动默认项目至多一个。归档保留文件和名称，原目录丢失时恢复返回 409。
-- 内容请求通过 owner_access 解析人类所有者、操作、项目和根目录。读取返回 SHA-256，平台编辑器更新时提交预期版本。history/{project_id} 下按相对路径摘要保存最多 30 份旧正文，仅限平台编辑入口。
+- 内容请求通过 owner_access 解析人类所有者、操作、项目和根目录。读取返回 SHA-256，平台编辑器更新时提交预期版本。history/{project_id} 下按相对路径摘要保存最多 30 份旧正文，适用于平台编辑器及 Agent 更新接口。
 - Vue 3 前端使用独立页面组件、统一请求客户端和工作区状态。工作区设置从 API 获取枚举和范围，PUT /api/setup/settings 统一验证并原子替换配置。平台版本切换由管理员执行，单工作区重启由所属用户执行。
-- 跨项目搜索界面、Agent 身份及 Agent 授权仍未实现。设置接口只允许白名单内的标量参数。
+- 项目管理页支持 Agent 生命周期和凭证管理。跨项目搜索界面尚未实现。设置接口只允许白名单内的标量参数。
 - 注册锁、运行时安装锁和 API 子进程登记是进程内状态；部署文档要求单实例运行。平台元数据使用 Alembic 版本化迁移，并将旧 notes 路径回填为默认 Project。
 
-当前平台已经有基本的用户级 Workspace 隔离，但不能将它视为完整的多 Project、Agent 授权模型。用户 JWT 可访问其 Workspace；如果把这个 JWT 或通用上游代理交给 Agent，Agent 就会获得用户级能力。
+[Agent MCP 接入指南](agent-mcp.md) 介绍客户端配置。平台在 /mcp/agent 提供无状态 Streamable HTTP。MCP 和 REST 共用 AgentMemory 应用服务，MCP 仅开放项目发现、笔记列表、读取、创建、更新、删除、搜索和图谱。
+
+阶段二通过独立的 Agent Bearer 依赖构造 ActorContext。AgentService 在每个请求中校验活动私有项目绑定，ProjectService 校验项目根目录，BasicMemoryAdapter 提供本地预览、图谱和单项目索引查询。详见 [ADR-0003](decisions/0003-agent-private-projects.md)。用户 JWT 可访问其 Workspace；如果把这个 JWT 或通用上游代理交给 Agent，Agent 就会获得用户级能力。
 
 ## 2. 目标与术语
 

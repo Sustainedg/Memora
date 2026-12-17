@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from basic_memory_platform.api.dependencies import project_payload
 from basic_memory_platform.api.dependencies import projects as project_service
 from basic_memory_platform.application.projects import (
+    AgentActive,
     DefaultProjectConflict,
     ProjectNameConflict,
     ProjectNotFound,
@@ -109,6 +110,8 @@ async def delete_project(
     workspace = await user_workspace(user)
     try:
         await project_service.delete(workspace, project_id)
+    except AgentActive as error:
+        raise HTTPException(409, "请先禁用所属 Agent 再归档项目") from error
     except (
         ProjectNotFound,
         DefaultProjectConflict,

@@ -8,7 +8,10 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, Response
 
+from basic_memory_platform.api import agent_mcp
 from basic_memory_platform.api.admin import router as admin_router
+from basic_memory_platform.api.agent_memory import router as memory_router
+from basic_memory_platform.api.agents import router as agents_router
 from basic_memory_platform.api.auth import router as auth_router
 from basic_memory_platform.api.notes import router as notes_router
 from basic_memory_platform.api.projects import router as projects_router
@@ -44,7 +47,9 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     await installs.recover()
     application.state.installations = installs
     try:
-        yield
+        application.state.agent_mcp = agent_mcp.manager()
+        async with application.state.agent_mcp.run():
+            yield
     finally:
         await installs.close()
         await stop_workspace_apis()
@@ -55,6 +60,9 @@ app = FastAPI(title="Basic Memory Control Plane", lifespan=lifespan)
 for router in (
     auth_router,
     admin_router,
+    agents_router,
+    memory_router,
+    agent_mcp.router,
     settings_router,
     projects_router,
     notes_router,

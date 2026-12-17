@@ -8,12 +8,17 @@ from uuid import UUID, uuid4
 
 import httpx
 from sqlalchemy import select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from basic_memory_platform.domain.projects import validate_project_name
 from basic_memory_platform.infrastructure.config import workspace_configs
-from basic_memory_platform.infrastructure.db.models import Project, Workspace
+from basic_memory_platform.infrastructure.db.models import (
+    Agent,
+    AuditEvent,
+    Project,
+    Workspace,
+)
 from basic_memory_platform.infrastructure.project_storage import project_directory
 
 
@@ -27,6 +32,10 @@ class ProjectStorageMissing(Exception):
 
 class ProjectNameConflict(Exception):
     """The workspace already has a Project with this name."""
+
+
+class AgentActive(Exception):
+    pass
 
 
 class DefaultProjectConflict(Exception):
@@ -56,7 +65,7 @@ class ProjectService:
         self._runtime_ensure = runtime_ensure
         self._locks: dict[str, asyncio.Lock] = {}
 
-    def _lock(self, workspace: Workspace) -> asyncio.Lock:
+    def lock(self, workspace: Workspace) -> asyncio.Lock:
         return self._locks.setdefault(workspace.id, asyncio.Lock())
 
     @staticmethod
@@ -65,7 +74,7 @@ class ProjectService:
         return select(Project).where(
             Project.workspace_id == workspace.id,
             Project.state == "active",
-            Project.visibility == "user_private",
+            Project.visibility.in_(("user_private", "agent_private")),
         )
 
     async def list_active(self, workspace: Workspace) -> list[Project]:
@@ -115,12 +124,39 @@ class ProjectService:
         await session.commit()
 
     async def create(
-        self, workspace: Workspace, raw_name: str, request_id: str | None = None
+        self,
+        workspace: Workspace,
+        raw_name: str,
+        request_id: str | None = None,
+        *,
+        agent_request: str | None = None,
     ) -> Project:
-        async with self._lock(workspace):
+        async with self.lock(workspace):
             name = validate_project_name(raw_name)
             existing = await self._all_for_workspace(workspace)
-            if request_id:
+            agent = None
+            if agent_request:
+                async with self._sessions() as session:
+                    previous = await session.scalar(
+                        select(Agent).where(
+                            Agent.workspace_id == workspace.id,
+                            Agent.request_id == agent_request,
+                        )
+                    )
+                if previous:
+                    for item in existing:
+                        if item.owner_agent_id == previous.id and previous.name == name:
+                            return item
+                    raise ProjectNameConflict
+                agent = Agent(
+                    id=str(uuid4()),
+                    workspace_id=workspace.id,
+                    name=name,
+                    status="active",
+                    request_id=agent_request,
+                )
+                name = f"Agent · {name}"
+            elif request_id:
                 for item in existing:
                     if item.request_id == request_id:
                         if item.name != name or item.state != "active":
@@ -147,23 +183,48 @@ class ProjectService:
                 name=name,
                 memory_project_name=f"p_{project_id}",
                 root_path=str(root),
-                is_default=not any(item.state == "active" for item in existing),
-                visibility="user_private",
+                owner_agent_id=agent.id if agent else None,
+                is_default=agent is None
+                and not any(item.state == "active" for item in existing),
+                visibility="agent_private" if agent else "user_private",
                 state="active",
                 request_id=request_id,
             )
             try:
                 async with self._sessions() as session:
+                    if agent:
+                        session.add(agent)
+                        await session.flush()
+                        session.add(
+                            AuditEvent(
+                                workspace_id=workspace.id,
+                                actor_id=workspace.owner_id,
+                                actor_type="user",
+                                project_id=project.id,
+                                action="agent.create",
+                                result="success",
+                            )
+                        )
                     session.add(project)
                     await self._commit(session, workspace)
-            except IntegrityError as error:
-                await asyncio.to_thread(root.rmdir)
-                raise ProjectNameConflict from error
+            except (SQLAlchemyError, asyncio.CancelledError) as error:
+                # Only discard an empty directory after a confirmed rollback.
+                async with self._sessions() as check:
+                    if not await check.scalar(
+                        select(Project.id).where(
+                            Project.workspace_id == workspace.id,
+                            Project.id == project.id,
+                        )
+                    ):
+                        await asyncio.to_thread(root.rmdir)
+                if isinstance(error, IntegrityError):
+                    raise ProjectNameConflict from error
+                raise
             await self._publish(workspace)
             return await self.get_active(workspace, project_id)
 
     async def set_default(self, workspace: Workspace, project_id: str) -> Project:
-        async with self._lock(workspace):
+        async with self.lock(workspace):
             project = await self.get_active(workspace, project_id)
             async with self._sessions() as session:
                 await session.execute(
@@ -185,8 +246,18 @@ class ProjectService:
             return await self.get_active(workspace, project.id)
 
     async def delete(self, workspace: Workspace, project_id: str) -> None:
-        async with self._lock(workspace):
+        async with self.lock(workspace):
             project = await self.get_active(workspace, project_id)
+            if project.owner_agent_id:
+                async with self._sessions() as session:
+                    status = await session.scalar(
+                        select(Agent.status).where(
+                            Agent.workspace_id == workspace.id,
+                            Agent.id == project.owner_agent_id,
+                        )
+                    )
+                if status != "disabled":
+                    raise AgentActive
             if project.is_default:
                 raise DefaultProjectConflict
             async with self._sessions() as session:
@@ -203,7 +274,7 @@ class ProjectService:
             await self._publish(workspace)
 
     async def restore(self, workspace: Workspace, project_id: str) -> Project:
-        async with self._lock(workspace):
+        async with self.lock(workspace):
             try:
                 normalized_id = str(UUID(project_id))
             except (ValueError, TypeError) as error:
@@ -235,6 +306,15 @@ class ProjectService:
                 await self._commit(session, workspace)
             await self._publish(workspace)
             return await self.get_active(workspace, normalized_id)
+
+    async def runtime_url(self, workspace: Workspace) -> str:
+        if not self._runtime_ensure:
+            raise ProjectRegistryUnavailable
+        runtime = await self._runtime_ensure(Path(workspace.data_dir), self._data_root)
+        url = runtime.get("url")
+        if not runtime.get("running") or not isinstance(url, str):
+            raise ProjectRegistryUnavailable
+        return url
 
     async def resolve_memory_id(
         self, workspace: Workspace, project: Project
@@ -298,7 +378,7 @@ class ProjectService:
         return True
 
     async def synchronize(self, workspace: Workspace) -> bool:
-        async with self._lock(workspace):
+        async with self.lock(workspace):
             if not await self._publish(workspace):
                 raise ProjectRegistryUnavailable
             home = Path(workspace.data_dir)
@@ -359,7 +439,7 @@ class ProjectService:
                 )
             )
         for workspace in pending:
-            async with self._lock(workspace):
+            async with self.lock(workspace):
                 if await self._publish(workspace):
                     async with self._sessions() as session:
                         for before, after in [

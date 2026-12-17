@@ -8,6 +8,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     String,
     UniqueConstraint,
@@ -56,6 +57,7 @@ class Workspace(Base):
 
 class Project(Base):
     __tablename__ = "project"
+    owner_agent_id: Mapped[str | None] = mapped_column(Uuid(as_uuid=False))
     request_id: Mapped[str | None] = mapped_column(String(36))
     __table_args__ = (
         UniqueConstraint("workspace_id", "request_id", name="uq_project_request"),
@@ -63,7 +65,18 @@ class Project(Base):
             "state IN ('active','provisioning','deleting','deleted')",
             name="ck_project_state",
         ),
-        CheckConstraint("visibility='user_private'", name="ck_project_visibility"),
+        UniqueConstraint("owner_agent_id", name="uq_project_owner_agent"),
+        UniqueConstraint("workspace_id", "id", name="uq_project_workspace_id"),
+        ForeignKeyConstraint(
+            ["workspace_id", "owner_agent_id"],
+            ["agent.workspace_id", "agent.id"],
+            name="fk_project_agent",
+        ),
+        CheckConstraint(
+            "(visibility='user_private' AND owner_agent_id IS NULL) OR "
+            "(visibility='agent_private' AND owner_agent_id IS NOT NULL)",
+            name="ck_project_visibility",
+        ),
         Index(
             "uq_workspace_default",
             "workspace_id",
@@ -107,3 +120,46 @@ class Project(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+
+
+class Record:
+    id: Mapped[str] = mapped_column(
+        Uuid(as_uuid=False), primary_key=True, default=lambda: str(uuid4())
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class Agent(Record, Base):
+    __tablename__ = "agent"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "id", name="uq_agent_workspace_id"),
+        UniqueConstraint("workspace_id", "request_id", name="uq_agent_request"),
+        CheckConstraint("status IN ('active','disabled')", name="ck_agent_status"),
+    )
+    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspace.id"))
+    name: Mapped[str] = mapped_column(String(64))
+    request_id: Mapped[str] = mapped_column(Uuid(as_uuid=False))
+    status: Mapped[str] = mapped_column(String(16))
+    disabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class AgentCredential(Record, Base):
+    __tablename__ = "agent_credential"
+    agent_id: Mapped[str] = mapped_column(ForeignKey("agent.id"), index=True)
+    key_prefix: Mapped[str] = mapped_column(String(32), unique=True)
+    secret_hash: Mapped[str] = mapped_column(String(64))
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class AuditEvent(Record, Base):
+    __tablename__ = "audit_event"
+    workspace_id: Mapped[str] = mapped_column(Uuid(as_uuid=False))
+    actor_id: Mapped[str] = mapped_column(Uuid(as_uuid=False))
+    actor_type: Mapped[str] = mapped_column(String(16))
+    project_id: Mapped[str] = mapped_column(Uuid(as_uuid=False))
+    action: Mapped[str] = mapped_column(String(32))
+    result: Mapped[str] = mapped_column(String(16))

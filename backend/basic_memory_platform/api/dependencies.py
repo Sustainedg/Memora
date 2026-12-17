@@ -7,6 +7,7 @@ from pathlib import Path
 
 from fastapi import HTTPException
 
+from basic_memory_platform.application.agents import AgentService
 from basic_memory_platform.application.projects import (
     ProjectNotFound,
     ProjectPathViolation,
@@ -19,6 +20,7 @@ from basic_memory_platform.infrastructure.db.session import DATA_ROOT, sessions
 from basic_memory_platform.manager import ensure_api_server
 
 projects = ProjectService(sessions, DATA_ROOT, ensure_api_server)
+agents = AgentService(sessions, projects)
 
 
 class Action(StrEnum):

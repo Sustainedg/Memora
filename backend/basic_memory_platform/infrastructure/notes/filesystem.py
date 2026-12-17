@@ -6,6 +6,7 @@ import re
 import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
 
@@ -45,14 +46,13 @@ class MarkdownFileStore:
     """Perform note file I/O only under a single authorized Project root."""
 
     async def read(self, project_root: Path, note_path: str) -> NoteSnapshot:
-        return await asyncio.to_thread(self._read, project_root, note_path)
+        return await asyncio.to_thread(self.read_snapshot, project_root, note_path)
 
     async def create(
         self, project_root: Path, note_path: str, content: str
     ) -> NoteWriteResult:
         root, target = await asyncio.to_thread(self._resolve, project_root, note_path)
-        lock_key = f"{root.as_posix().casefold()}:{target.relative_to(root).as_posix().casefold()}"
-        lock = _write_locks.setdefault(lock_key, asyncio.Lock())
+        lock = self._lock(root, target)
         async with lock:
             return await asyncio.to_thread(self._create_resolved, root, target, content)
 
@@ -66,14 +66,31 @@ class MarkdownFileStore:
         history: Path | None = None,
     ) -> NoteWriteResult:
         root, target = await asyncio.to_thread(self._resolve, project_root, note_path)
-        lock_key = f"{root.as_posix().casefold()}:{target.relative_to(root).as_posix().casefold()}"
-        lock = _write_locks.setdefault(lock_key, asyncio.Lock())
+        lock = self._lock(root, target)
         async with lock:
             return await asyncio.to_thread(
                 self._update_resolved, root, target, content, expected_sha256, history
             )
 
-    def _read(self, project_root: Path, note_path: str) -> NoteSnapshot:
+    @staticmethod
+    def _lock(root: Path, target: Path) -> asyncio.Lock:
+        lock_key = f"{root.as_posix().casefold()}:{target.relative_to(root).as_posix().casefold()}"
+        return _write_locks.setdefault(lock_key, asyncio.Lock())
+
+    async def delete(
+        self, project_root: Path, note_path: str, expected_sha256: str
+    ) -> None:
+        root, target = await asyncio.to_thread(self._resolve, project_root, note_path)
+        async with self._lock(root, target):
+            await asyncio.to_thread(self._delete, root, note_path, expected_sha256)
+
+    def _delete(self, root: Path, path: str, expected: str) -> None:
+        note = self.read_snapshot(root, path)
+        if note.sha256 != expected:
+            raise NoteConflict
+        (root / note.path).unlink()
+
+    def read_snapshot(self, project_root: Path, note_path: str) -> NoteSnapshot:
         root, target = self._resolve(project_root, note_path)
         if target.is_symlink() or not target.is_file():
             raise NoteNotFound
@@ -89,11 +106,21 @@ class MarkdownFileStore:
     ) -> NoteWriteResult:
         target.parent.mkdir(parents=True, exist_ok=True)
         target = self._validate_candidate(root, target)
-        try:
-            with target.open("x", encoding="utf-8", newline="") as note_file:
-                note_file.write(content)
-        except FileExistsError as error:
-            raise NoteAlreadyExists from error
+        # Publish the complete file in one step, without overwriting a competing writer.
+        with NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            dir=target.parent,
+            suffix=".tmp",
+            delete_on_close=False,
+        ) as staging:
+            staging.write(content)
+            staging.close()
+            try:
+                target.hardlink_to(staging.name)
+            except FileExistsError as error:
+                raise NoteAlreadyExists from error
         return NoteWriteResult(
             path=target.relative_to(root).as_posix(), sha256=self._digest(content)
         )
@@ -191,7 +218,9 @@ class MarkdownFileStore:
         return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
     @staticmethod
-    def _resolve(project_root: Path, note_path: str) -> tuple[Path, Path]:
+    def _resolve(
+        project_root: Path, note_path: str, *, attachment: bool = False
+    ) -> tuple[Path, Path]:
         root = project_root.resolve()
         if not note_path or "\\" in note_path or "\x00" in note_path:
             raise NotePathInvalid
@@ -202,11 +231,26 @@ class MarkdownFileStore:
             or any(":" in part for part in relative.parts)
         ):
             raise NotePathInvalid
-        if relative.suffix.lower() != ".md" or not relative.name.strip():
+        allowed = (
+            {".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf"}
+            if attachment
+            else {".md"}
+        )
+        if relative.suffix.lower() not in allowed or not relative.name.strip():
             raise NotePathInvalid
         candidate = root.joinpath(*relative.parts)
         resolved = MarkdownFileStore._validate_candidate(root, candidate)
         return root, resolved
+
+    def attachment(self, root: Path, path: str) -> bytes:
+        _, target = self._resolve(root, path, attachment=True)
+        if not target.is_file():
+            raise NoteNotFound
+        with target.open("rb") as stream:
+            data = stream.read(16 * 1024 * 1024 + 1)
+        if len(data) > 16 * 1024 * 1024:
+            raise NotePathInvalid
+        return data
 
     @staticmethod
     def _validate_candidate(root: Path, candidate: Path) -> Path:

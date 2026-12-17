@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import Agents from "./Agents.vue";
 import { ref, onMounted, onBeforeUnmount } from "vue";
 import {
   FolderOpen,
@@ -113,7 +114,9 @@ async function act(
     >
       <span class="avatar"><FolderOpen /></span>
       <div class="truncate">
-        <b>{{ p.name }}</b> <small v-if="p.is_default">默认</small>
+        <b>{{ p.name }}</b>
+        <small v-if="p.visibility === 'agent_private'">Agent 私有</small>
+        <small v-if="p.is_default">默认</small>
         <p>
           {{ new Date(p.created_at).toLocaleDateString() }} 创建
           {{ current?.id === p.id ? " · 当前项目" : "" }}
@@ -144,4 +147,5 @@ async function act(
       <Archive />暂无归档项目
     </div>
   </section>
+  <Agents />
 </template>

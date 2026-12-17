@@ -11,14 +11,16 @@ from basic_memory_platform.infrastructure.config import workspace_configs
 WIKILINK = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]")
 
 
-def _safe_markdown_files(notes_dir: Path) -> list[Path]:
+def safe_markdown_files(notes_dir: Path) -> list[Path]:
     if not notes_dir.is_dir():
         return []
     safe_root = notes_dir.resolve()
     return sorted(
         file
         for file in notes_dir.rglob("*.md")
-        if not file.is_symlink() and file.resolve().is_relative_to(safe_root)
+        if not file.is_symlink()
+        and file.is_file()
+        and file.resolve().is_relative_to(safe_root)
     )
 
 
@@ -30,7 +32,7 @@ def _summary(
 ) -> dict[str, object]:
     config_dir = home / "config"
     database = config_dir / "memory.db"
-    note_files = _safe_markdown_files(project_root)
+    note_files = safe_markdown_files(project_root)
     vectors_total = 0
     vectors_ready = 0
     note_files.sort(key=lambda file: file.stat().st_mtime_ns, reverse=True)
@@ -239,7 +241,7 @@ def _resolve_sqlite_project_id(database_path: Path, project_root: Path) -> str |
 
 def _graph(notes_dir: Path) -> dict[str, list[dict[str, object]]]:
     """Build one Project's Markdown wikilink graph."""
-    files = _safe_markdown_files(notes_dir)
+    files = safe_markdown_files(notes_dir)
     if not files:
         return {"nodes": [], "edges": []}
     by_title = {path.stem.casefold(): path for path in files}

@@ -55,3 +55,17 @@ export type WorkspaceSettings = Record<string, unknown> & {
   reranker_api_key_configured: boolean;
   editable_settings: Record<string, string | number | boolean>;
 };
+
+export type Agent = {
+  id: string;
+  name: string;
+  project_id: string;
+  project_state: string;
+  status: "active" | "disabled";
+  credentials: {
+    id: string;
+    key_prefix: string;
+    expires_at: string | null;
+    last_used_at: string | null;
+  }[];
+};

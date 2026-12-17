@@ -57,6 +57,30 @@
 
 ---
 
+## Agent 私有记忆
+
+**[MCP 接入指南 · 为每个智能体配置独立知识库](docs/agent-mcp.md)** 包含 Codex、VS Code 示例和双 Agent 验证。每个智能体分别创建 Agent 并签发凭证，共用 Streamable HTTP 地址 `/mcp/agent`。同一 Agent 的不同凭证访问同一知识库。
+
+升级前备份，按下节执行数据库升级。迁移 `0005_agents` 保留旧项目的 `user_private` 归属，增加 Agent、凭证、审计表和私有项目约束。在「项目管理 → Agent 私有记忆」创建 Agent，再点「签发凭证」。密钥只显示一次。用户管理所有项目，禁用 Agent 会撤销全部凭证并保留文件。归档其项目之前先禁用，恢复后需手动启用和重新签发。
+
+使用 HTTPS 将 Agent 凭证放入 `Authorization: Bearer <token>`。只向 Agent 提供平台地址和该凭证。不要提供人类账号 JWT、宿主机目录或内网运行时端口。Agent 应运行在无法访问平台本机回环服务的独立环境。
+
+1. 调用 `GET /api/agent/v1/projects` 获取唯一可见的平台项目 ID。下表路径均相对于 `/api/agent/v1/projects/{project_id}`。
+2. 创建笔记后保存返回的 `sha256`。版本冲突返回 409，重新读取并合并后再提交。凭证无效返回 401，无权访问的项目返回 404。
+
+| 操作 | 接口 | 参数或结果 |
+| --- | --- | --- |
+| 列表与预览 | GET /notes | 路径、前 240 字和版本 |
+| 读取 | GET /notes/{path} | Markdown 正文和版本 |
+| 创建 | POST /notes?path=demo.md | JSON `{"content":"# Demo"}` |
+| 更新 | PUT /notes/{path} | JSON 提交 content 和 expected_sha256 |
+| 删除 | DELETE /notes/{path}?expected_sha256=… | 仅删除指定版本的笔记 |
+| 查询 | GET /search?q=Demo | 默认本地匹配。加 `mode=indexed` 使用已同步的 Basic Memory 单项目索引，索引可能滞后，仅返回上游首批结果 |
+| 图谱 | GET /graph | 项目内 Markdown 链接 |
+| 下载 | GET /export?path=demo.md 或 GET /attachments/{path} | 单篇笔记或不超过 16 MiB 的 PNG、JPEG、GIF、WebP、PDF |
+
+用户管理接口位于 `/api/workspace/agents`，创建时提交 name 和 UUID request_id。签发和轮换可提交含时区的 expires_at。网页签发默认长期有效。操作详情见 `/docs` 与 [ADR-0003](docs/decisions/0003-agent-private-projects.md)。本阶段提供 REST 和 MCP，未开放共享。新建笔记通过同目录硬链接原子发布，笔记卷需支持硬链接。
+
 ## ⚀ 快速开始
 
 本次重构需要前后端一起更新。升级已有安装时先停止旧进程，备份平台数据库、用户目录和独立引擎数据库，保留原来的环境变量与签名密钥。执行前端构建和 `basic-memory-platform db upgrade` 后再启动。迁移 `0004_registry` 会检查项目状态、可见范围和默认项目数量，异常时停止，避免自动替用户选择默认项目。

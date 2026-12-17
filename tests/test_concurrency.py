@@ -12,6 +12,7 @@ from basic_memory_platform.application.projects import (
 from basic_memory_platform.infrastructure.config import WorkspaceConfigStore
 from basic_memory_platform.infrastructure.notes.filesystem import (
     MarkdownFileStore,
+    NoteAlreadyExists,
     NoteConflict,
 )
 
@@ -39,6 +40,22 @@ class _ValidationProject:
 
 
 class MarkdownConcurrencyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_create_publishes_only_complete_notes(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = MarkdownFileStore()
+            with self.assertRaises(UnicodeEncodeError):
+                await store.create(root, "failed.md", "invalid\ud800")
+            self.assertEqual(await asyncio.to_thread(lambda: list(root.iterdir())), [])
+            await store.create(root, "ok.md", "first")
+            with self.assertRaises(NoteAlreadyExists):
+                await store.create(root, "ok.md", "second")
+            self.assertEqual(
+                await asyncio.to_thread(lambda: [p.name for p in root.iterdir()]),
+                ["ok.md"],
+            )
+            self.assertEqual((await store.read(root, "ok.md")).content, "first")
+
     async def test_parallel_updates_accept_one_writer_and_conflict_the_other(
         self,
     ) -> None:

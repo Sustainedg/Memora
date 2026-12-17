@@ -14,6 +14,7 @@ dependencies = [
     "httpx>=0.28",
     "asyncpg>=0.30",
     "packaging>=24",
+    "mcp==1.30.0",
 ]
 
 [project.optional-dependencies]

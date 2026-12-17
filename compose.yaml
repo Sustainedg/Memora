@@ -5,6 +5,7 @@ services:
     ports:
       - "127.0.0.1:8787:8787"
     environment:
+      BMP_MCP_ORIGIN: ${BMP_MCP_ORIGIN:-}
       BMP_HOST: 0.0.0.0
       BMP_DATA_DIR: /var/lib/basic-memory-platform
       BMP_SECRET_KEY: ${BMP_SECRET_KEY:?Set BMP_SECRET_KEY in .env}

@@ -4,12 +4,22 @@ import asyncio
 import os
 from pathlib import Path
 
+from sqlalchemy import event
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from basic_memory_platform.settings import DATA_ROOT, DATABASE_URL
 
 engine = create_async_engine(DATABASE_URL)
+if engine.dialect.name == "sqlite":
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _enable_foreign_keys(connection, _record) -> None:
+        cursor = connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+
 sessions = async_sessionmaker(engine, expire_on_commit=False)
 
 

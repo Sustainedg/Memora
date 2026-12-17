@@ -2,10 +2,13 @@
 
 import asyncio
 import os
+import sqlite3
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
+from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
@@ -49,7 +52,6 @@ class PlatformAuthTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls) -> None:
         cls.client_context.__exit__(None, None, None)
-        _data_directory.cleanup()
 
     def test_first_account_is_admin_and_later_accounts_are_not(self) -> None:
         admin = self.client.get(
@@ -498,6 +500,679 @@ class PlatformAuthTests(unittest.TestCase):
             headers={"Authorization": f"Bearer {self.member_token}"},
         )
         self.assertEqual(forbidden.status_code, 403)
+
+
+def tearDownModule() -> None:
+    _data_directory.cleanup()
+
+
+class PrivateAgentTests(unittest.TestCase):
+    management = "/api/workspace/agents"
+    discovery = "/api/agent/v1/projects"
+    projects = "/api/workspace/projects"
+
+    def setUp(self):
+        self.client = self.enterContext(TestClient(app))
+        self.owner = self.register()
+        self.other = self.register()
+
+    def register(self):
+        token = self.client.post(
+            "/api/register",
+            json={"email": f"{uuid4()}@example.com", "password": "temporary-example"},
+        ).json()["access_token"]
+        return {"Authorization": "Bearer " + token}
+
+    def agent(self, name, owner=None):
+        owner = owner or self.owner
+        data = {"name": name, "request_id": str(uuid4())}
+        result = self.client.post(self.management, headers=owner, json=data)
+        self.assertEqual(result.status_code, 201, result.text)
+        self.assertEqual(
+            self.client.post(self.management, headers=owner, json=data).json(),
+            result.json(),
+        )
+        control = self.management + "/" + result.json()["id"]
+        key = self.client.post(control + "/credentials", headers=owner)
+        self.assertEqual(key.headers["cache-control"], "no-store")
+        return (
+            control,
+            result.json()["project_id"],
+            {"Authorization": "Bearer " + key.json()["token"]},
+            key.json()["credential_id"],
+        )
+
+    def write(self, pid, auth, content):
+        response = self.client.post(
+            f"{self.discovery}/{pid}/notes?path=same.md",
+            headers=auth,
+            json={"content": content},
+        )
+        self.assertEqual(response.status_code, 201, response.text)
+        return response.json()["sha256"]
+
+    def test_private_contents_and_denials_before_io(self):
+        control, a, auth, _ = self.agent("Alpha")
+        _, b, other, _ = self.agent("Beta")
+        _, c, foreign, _ = self.agent("Alpha", self.other)
+        personal = next(
+            p["id"]
+            for p in self.client.get(self.projects, headers=self.owner).json()
+            if p["visibility"] == "user_private"
+        )
+        for pid, headers, text in [
+            (a, auth, "AlphaOnly"),
+            (b, other, "BetaOnly"),
+            (c, foreign, "ForeignOnly"),
+        ]:
+            self.write(pid, headers, text)
+            base = f"{self.discovery}/{pid}"
+            self.assertEqual(
+                [
+                    p["id"]
+                    for p in self.client.get(self.discovery, headers=headers).json()
+                ],
+                [pid],
+            )
+            self.assertEqual(
+                self.client.get(base + "/notes/same.md", headers=headers).json()[
+                    "content"
+                ],
+                text,
+            )
+            self.assertEqual(
+                self.client.get(base + "/notes", headers=headers).json()[0]["preview"],
+                text,
+            )
+            self.assertEqual(
+                self.client.get(base + "/export?path=same.md", headers=headers).text,
+                text,
+            )
+            self.assertEqual(
+                self.client.get(base + "/search?q=Only", headers=headers).json()[0][
+                    "preview"
+                ],
+                text,
+            )
+            self.assertEqual(
+                self.client.get(base + "/graph", headers=headers).json()["nodes"][0][
+                    "id"
+                ],
+                "same.md",
+            )
+        self.assertEqual(
+            self.client.get(f"{self.discovery}/{a}/search?q=Beta", headers=auth).json(),
+            [],
+        )
+        self.assertEqual(
+            self.client.post(control + "/disable", headers=self.other).status_code, 404
+        )
+        with (
+            patch(
+                "basic_memory_platform.application.projects.ProjectService.project_root"
+            ) as root,
+            patch(
+                "basic_memory_platform.application.projects.ProjectService.runtime_url"
+            ) as upstream,
+        ):
+            for pid in (b, c, personal, "not-a-uuid", str(uuid4())):
+                base = f"{self.discovery}/{pid}"
+                for path in (
+                    "/notes",
+                    "/notes/same.md",
+                    "/graph",
+                    "/search?q=test",
+                    "/search?q=test&mode=indexed",
+                    "/export?path=same.md",
+                    "/attachments/file.pdf",
+                ):
+                    r = self.client.get(base + path, headers=auth)
+                    self.assertEqual(
+                        (r.status_code, r.json()),
+                        (404, {"detail": "Project not found"}),
+                    )
+                self.assertEqual(
+                    self.client.post(
+                        base + "/notes?path=note.md",
+                        headers=auth,
+                        json={"content": "denied"},
+                    ).status_code,
+                    404,
+                )
+                self.assertEqual(
+                    self.client.delete(
+                        base + "/notes/same.md?expected_sha256=" + "0" * 64,
+                        headers=auth,
+                    ).status_code,
+                    404,
+                )
+            root.assert_not_called()
+            upstream.assert_not_called()
+        for path in (
+            self.management,
+            self.projects,
+            "/api/memory/search",
+            "/api/me",
+            f"{self.projects}/{b}/memory/search",
+        ):
+            self.assertEqual(self.client.get(path, headers=auth).status_code, 401, path)
+        self.assertEqual(
+            self.client.get(self.discovery, headers=self.owner).status_code, 401
+        )
+        self.assertEqual(
+            self.client.get(
+                self.discovery + "?all_projects=true", headers=auth
+            ).status_code,
+            422,
+        )
+        base = f"{self.discovery}/{a}"
+        for path in ("../same.md", f"memory://{b}/same.md", "/tmp/a.md", "..\\same.md"):
+            self.assertEqual(
+                self.client.post(
+                    base + "/notes",
+                    headers=auth,
+                    params={"path": path},
+                    json={"content": "bad"},
+                ).status_code,
+                422,
+            )
+        self.assertEqual(
+            self.client.post(
+                base + "/notes?path=test.md",
+                headers=auth,
+                json={"content": "test", "agent_id": b},
+            ).status_code,
+            422,
+        )
+        root = next((_root / "users").glob(f"*/projects/{a}"))
+        (root / "example.pdf").write_bytes(b"private")
+        self.assertEqual(
+            self.client.get(base + "/attachments/example.pdf", headers=auth).content,
+            b"private",
+        )
+        (root / "escape.md").symlink_to(root.parent / b / "same.md")
+        self.assertEqual(
+            self.client.get(base + "/notes/escape.md", headers=auth).status_code, 422
+        )
+        self.assertNotIn(
+            "BetaOnly", self.client.get(base + "/notes", headers=auth).text
+        )
+
+    def test_creation_rollback_and_retry(self):
+        data = {"name": "Transactional", "request_id": str(uuid4())}
+        before = set((_root / "users").glob("*/projects/*"))
+        with sqlite3.connect(_root / "platform.db") as db:
+            db.execute("""CREATE TRIGGER abort_private BEFORE INSERT ON project
+            WHEN NEW.visibility='agent_private' BEGIN SELECT RAISE(ABORT,'test rollback'); END""")
+            try:
+                self.assertEqual(
+                    self.client.post(
+                        self.management, headers=self.owner, json=data
+                    ).status_code,
+                    409,
+                )
+                self.assertEqual(
+                    self.client.get(self.management, headers=self.owner).json(), []
+                )
+                self.assertEqual(
+                    db.execute(
+                        "SELECT count(*) FROM agent WHERE name='Transactional'"
+                    ).fetchone()[0],
+                    0,
+                )
+                self.assertEqual(set((_root / "users").glob("*/projects/*")), before)
+            finally:
+                db.execute("DROP TRIGGER abort_private")
+        with patch(
+            "basic_memory_platform.application.projects.workspace_configs.sync_project_registry",
+            side_effect=OSError,
+        ):
+            created = self.client.post(self.management, headers=self.owner, json=data)
+        self.assertEqual(created.status_code, 201)
+        self.assertEqual(
+            self.client.post(self.management, headers=self.owner, json=data).json(),
+            created.json(),
+        )
+        self.assertEqual(
+            self.client.post(
+                self.management, headers=self.owner, json={**data, "name": "Other"}
+            ).status_code,
+            409,
+        )
+        self.assertEqual(
+            len(self.client.get(self.management, headers=self.owner).json()), 1
+        )
+
+    def test_revocation_expiry_and_management_boundaries(self):
+        control, pid, auth, key = self.agent("Alpha")
+        second, _, _, _ = self.agent("Beta")
+        url = control + "/credentials"
+        self.assertEqual(
+            self.client.delete(
+                second + "/credentials/" + key, headers=self.owner
+            ).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.post(
+                url + "/" + key + "/rotate",
+                headers=self.owner,
+                json={"expires_at": "2020-01-01T00:00:00Z"},
+            ).status_code,
+            409,
+        )
+        self.assertEqual(self.client.get(self.discovery, headers=auth).status_code, 200)
+        for method, path in (
+            ("POST", control + "/disable"),
+            ("POST", url),
+            ("DELETE", self.projects + "/" + pid),
+            ("PUT", self.projects + "/" + pid + "/default"),
+            ("POST", self.management),
+        ):
+            self.assertEqual(
+                self.client.request(method, path, headers=auth).status_code, 401
+            )
+        self.assertEqual(
+            self.client.get(
+                f"{self.discovery}/{pid}/search?q=test&mode=indexed", headers=auth
+            ).status_code,
+            409,
+        )
+        self.assertEqual(
+            self.client.post(control + "/disable", headers=self.owner).status_code, 200
+        )
+        with patch(
+            "basic_memory_platform.application.projects.ProjectService.project_root"
+        ) as root:
+            self.assertEqual(
+                self.client.get(
+                    f"{self.discovery}/{pid}/notes", headers=auth
+                ).status_code,
+                401,
+            )
+            root.assert_not_called()
+        folder = next((_root / "users").glob(f"*/projects/{pid}"))
+        folder.rmdir()
+        self.assertEqual(
+            self.client.post(control + "/enable", headers=self.owner).status_code, 409
+        )
+
+    def test_lifecycle_rotation_and_conflicts(self):
+        control, pid, auth, key = self.agent("Alpha")
+        _, b, _, _ = self.agent("Beta")
+        url = control + "/credentials"
+        note = f"{self.discovery}/{pid}/notes/same.md"
+        project = f"{self.projects}/{pid}"
+        sha = self.write(pid, auth, "preserve")
+        self.assertEqual(
+            self.client.put(
+                f"{self.projects}/{b}/default", headers=self.owner
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.get(self.discovery, headers=auth).json()[0]["id"], pid
+        )
+        self.assertEqual(
+            self.client.delete(project, headers=self.owner).status_code, 409
+        )
+        result = self.client.post(
+            url + "/" + key + "/rotate", headers=self.owner
+        ).json()
+        self.assertEqual(self.client.get(note, headers=auth).status_code, 401)
+        fresh = {"Authorization": "Bearer " + result["token"]}
+        self.assertEqual(
+            self.client.get(note, headers=fresh).json()["content"], "preserve"
+        )
+        self.assertNotIn(
+            result["token"], self.client.get(self.management, headers=self.owner).text
+        )
+        self.assertEqual(
+            self.client.delete(
+                url + "/" + result["credential_id"], headers=self.owner
+            ).status_code,
+            200,
+        )
+        self.assertEqual(self.client.get(note, headers=fresh).status_code, 401)
+        tokens = [
+            self.client.post(url, headers=self.owner).json()["token"] for _ in range(2)
+        ]
+        self.assertEqual(
+            self.client.post(control + "/disable", headers=self.owner).status_code, 200
+        )
+        self.assertEqual(
+            self.client.delete(project, headers=self.owner).status_code, 200
+        )
+        self.assertEqual(
+            self.client.post(control + "/enable", headers=self.owner).status_code, 409
+        )
+        self.assertEqual(
+            self.client.post(project + "/restore", headers=self.owner).json()["id"], pid
+        )
+        self.assertEqual(
+            self.client.get(project + "/notes/same.md", headers=self.owner).json()[
+                "content"
+            ],
+            "preserve",
+        )
+        self.assertEqual(
+            self.client.post(control + "/enable", headers=self.owner).status_code, 200
+        )
+        for token in tokens:
+            self.assertEqual(
+                self.client.get(
+                    note, headers={"Authorization": "Bearer " + token}
+                ).status_code,
+                401,
+            )
+        new = self.client.post(url, headers=self.owner).json()
+        auth = {"Authorization": "Bearer " + new["token"]}
+        updated = self.client.put(
+            note, headers=auth, json={"content": "edited", "expected_sha256": sha}
+        ).json()
+        self.assertEqual(
+            self.client.delete(
+                note + "?expected_sha256=" + sha, headers=auth
+            ).status_code,
+            409,
+        )
+        self.assertEqual(
+            self.client.delete(
+                note + "?expected_sha256=" + updated["sha256"], headers=auth
+            ).status_code,
+            204,
+        )
+        self.assertEqual(self.client.get(note, headers=auth).status_code, 404)
+        with sqlite3.connect(_root / "platform.db") as db:
+            self.assertNotIn(new["token"], " ".join(db.iterdump()))
+            db.execute(
+                "UPDATE agent_credential SET expires_at='2020-01-01 00:00:00' WHERE id=?",
+                (new["credential_id"].replace("-", ""),),
+            )
+            self.assertGreater(
+                db.execute(
+                    "SELECT COUNT(*) FROM audit_event WHERE action='delete' AND result='success'"
+                ).fetchone()[0],
+                0,
+            )
+        self.assertEqual(self.client.get(self.discovery, headers=auth).status_code, 401)
+
+    @unittest.skipUnless(
+        os.getenv("BMP_TEST_RUNTIME_ROOT"),
+        "Requires a temporary Basic Memory installation",
+    )
+    def test_live_indexed_search(self):
+        _, a, auth, _ = self.agent("Alpha")
+        _, b, second, _ = self.agent("Beta")
+        self.write(a, auth, "# Alpha\n\norchidonly")
+        self.write(b, second, "# Beta\n\nvioletonly")
+        runtime = _root / "basic-memory-runtime"
+        runtime.symlink_to(
+            Path(os.environ["BMP_TEST_RUNTIME_ROOT"]).resolve()
+            / "basic-memory-runtime",
+            target_is_directory=True,
+        )
+        self.addCleanup(runtime.unlink)
+        sync = self.client.post(self.projects + "/sync", headers=self.owner)
+        self.assertEqual(sync.json(), {"synced": True})
+        with sqlite3.connect(_root / "platform.db") as db:
+            external = db.execute(
+                "SELECT memory_project_id FROM project WHERE id=?",
+                (a.replace("-", ""),),
+            ).fetchone()[0]
+        self.assertTrue(external)
+        self.assertEqual(
+            self.client.get(
+                f"{self.discovery}/{external}/notes", headers=auth
+            ).status_code,
+            404,
+        )
+        for pid, headers, own, other in (
+            (a, auth, "orchidonly", "violetonly"),
+            (b, second, "violetonly", "orchidonly"),
+        ):
+            url = f"{self.discovery}/{pid}/search?mode=indexed&q="
+            for _ in range(30):
+                result = self.client.get(url + own, headers=headers)
+                self.assertEqual(result.status_code, 200, result.text)
+                if result.json():
+                    break
+                time.sleep(0.5)
+            self.assertIn(own, result.text)
+            self.assertEqual(self.client.get(url + other, headers=headers).json(), [])
+
+
+class StreamableMCPTests(unittest.IsolatedAsyncioTestCase):
+    """Use the actual SDK over TCP with the module's migrated temporary database."""
+
+    async def test_private_tools(self):
+        import socket
+        from contextlib import AsyncExitStack
+
+        import httpx
+        import uvicorn
+        from mcp import ClientSession
+        from mcp.client.streamable_http import streamable_http_client
+
+        async with AsyncExitStack() as stack:
+            stack.enter_context(
+                patch.dict(os.environ, {"BMP_MCP_ORIGIN": "https://memory.example.com"})
+            )
+            listener = stack.enter_context(socket.socket())
+            listener.bind(("127.0.0.1", 0))
+            base = f"http://127.0.0.1:{listener.getsockname()[1]}"
+            server = uvicorn.Server(
+                uvicorn.Config(app, log_config=None, access_log=False, ws="none")
+            )
+            task = asyncio.create_task(server.serve(sockets=[listener]))
+
+            async def shutdown():
+                server.should_exit = True
+                await asyncio.wait_for(task, timeout=15)
+
+            stack.push_async_callback(shutdown)
+            async with asyncio.timeout(15):
+                while not server.started:
+                    if task.done():
+                        await task
+                        self.fail("HTTP server failed to start")
+                    await asyncio.sleep(0.01)
+            http = await stack.enter_async_context(
+                httpx.AsyncClient(base_url=base, trust_env=False)
+            )
+
+            async def register():
+                result = await http.post(
+                    "/api/register",
+                    json={
+                        "email": f"{uuid4()}@example.com",
+                        "password": "mcp-integration",
+                    },
+                )
+                return {"Authorization": "Bearer " + result.json()["access_token"]}
+
+            owner = await register()
+
+            async def connect(name, headers):
+                created = await http.post(
+                    "/api/workspace/agents",
+                    headers=headers,
+                    json={"name": name, "request_id": str(uuid4())},
+                )
+                control = "/api/workspace/agents/" + created.json()["id"]
+                issued = await http.post(control + "/credentials", headers=headers)
+                bearer = {"Authorization": "Bearer " + issued.json()["token"]}
+                client = await stack.enter_async_context(
+                    httpx.AsyncClient(headers=bearer, trust_env=False)
+                )
+                read, write, _ = await stack.enter_async_context(
+                    streamable_http_client(base + "/mcp/agent", http_client=client)
+                )
+                session = await stack.enter_async_context(ClientSession(read, write))
+                initialized = await session.initialize()
+                self.assertEqual(initialized.serverInfo.name, "memora")
+                projects = await session.call_tool("list_projects", {})
+                self.assertFalse(projects.isError)
+                self.assertEqual(
+                    [p["id"] for p in projects.structuredContent["result"]],
+                    [created.json()["project_id"]],
+                )
+                return (
+                    session,
+                    created.json()["project_id"],
+                    control,
+                    bearer,
+                    issued.json()["credential_id"],
+                )
+
+            a, pid, control, bearer, key = await connect("A", owner)
+            b, bid, _, _, _ = await connect("B", owner)
+            _, foreign, _, _, _ = await connect("A", await register())
+            tools = (await a.list_tools()).tools
+            self.assertEqual(
+                {t.name for t in tools},
+                {
+                    "list_projects",
+                    "list_notes",
+                    "read_note",
+                    "search_notes",
+                    "create_note",
+                    "update_note",
+                    "delete_note",
+                    "get_graph",
+                },
+            )
+            self.assertTrue(
+                all(t.inputSchema["additionalProperties"] is False for t in tools)
+            )
+            args = {"project_id": pid, "path": "same.md"}
+            other = {**args, "project_id": bid}
+            writes = await asyncio.gather(
+                a.call_tool("create_note", {**args, "content": "orchid"}),
+                b.call_tool("create_note", {**other, "content": "violet"}),
+            )
+            self.assertFalse(any(w.isError for w in writes))
+            for session, options, expected in [
+                (a, args, "orchid"),
+                (b, other, "violet"),
+            ]:
+                read = await session.call_tool("read_note", options)
+                self.assertEqual(read.structuredContent["result"]["content"], expected)
+                listed = await session.call_tool(
+                    "list_notes", {"project_id": options["project_id"]}
+                )
+                self.assertEqual(
+                    listed.structuredContent["result"][0]["preview"], expected
+                )
+            found = await a.call_tool(
+                "search_notes", {"project_id": pid, "q": "violet"}
+            )
+            self.assertEqual(found.structuredContent["result"], [])
+            graph = await b.call_tool("get_graph", {"project_id": bid})
+            self.assertEqual(
+                graph.structuredContent["result"]["nodes"][0]["path"], "same.md"
+            )
+            personal = next(
+                p["id"]
+                for p in (
+                    await http.get("/api/workspace/projects", headers=owner)
+                ).json()
+                if p["visibility"] == "user_private"
+            )
+            with (
+                patch(
+                    "basic_memory_platform.application.projects.ProjectService.project_root"
+                ) as root,
+                patch(
+                    "basic_memory_platform.application.projects.ProjectService.runtime_url"
+                ) as runtime,
+            ):
+                for denied in [bid, foreign, personal, "invalid"]:
+                    for tool, params in [
+                        ("read_note", {"path": "same.md"}),
+                        ("search_notes", {"q": "x", "mode": "indexed"}),
+                        ("create_note", {"path": "x.md", "content": "no"}),
+                    ]:
+                        denied_result = await a.call_tool(
+                            tool, {"project_id": denied, **params}
+                        )
+                        self.assertTrue(denied_result.isError)
+                        self.assertEqual(
+                            denied_result.content[0].text, "404 Project not found"
+                        )
+                root.assert_not_called()
+                runtime.assert_not_called()
+            for name, params in [
+                ("list_projects", {"workspace_id": pid}),
+                ("read_note", {"path": "same.md"}),
+                ("read_note", {**args, "path": "../same.md"}),
+                ("search_notes", {"q": "xx", "project_id": pid, "all_projects": True}),
+                ("delete_project", {"project_id": pid}),
+                ("update_note", {**args, "content": "no"}),
+            ]:
+                self.assertTrue((await a.call_tool(name, params)).isError)
+            sha = writes[0].structuredContent["result"]["sha256"]
+            result = await a.call_tool(
+                "update_note", {**args, "content": "new", "expected_sha256": sha}
+            )
+            self.assertFalse(result.isError)
+            self.assertTrue(
+                (
+                    await a.call_tool("delete_note", {**args, "expected_sha256": sha})
+                ).isError
+            )
+            self.assertFalse(
+                (
+                    await a.call_tool(
+                        "delete_note",
+                        {
+                            **args,
+                            "expected_sha256": result.structuredContent["result"][
+                                "sha256"
+                            ],
+                        },
+                    )
+                ).isError
+            )
+
+            async def rpc(headers):
+                return await http.post(
+                    "/mcp/agent",
+                    headers={
+                        **headers,
+                        "Accept": "application/json, text/event-stream",
+                    },
+                    json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                )
+
+            for headers in [{}, owner]:
+                self.assertEqual((await rpc(headers)).status_code, 401)
+            self.assertEqual(
+                (
+                    await rpc({**bearer, "Origin": "https://invalid.example"})
+                ).status_code,
+                403,
+            )
+            self.assertEqual(
+                (await rpc({**bearer, "Host": "invalid.example"})).status_code, 421
+            )
+            self.assertEqual((await rpc(bearer)).headers["cache-control"], "no-store")
+            public = await rpc(
+                {
+                    **bearer,
+                    "Host": "memory.example.com",
+                    "Origin": "https://memory.example.com",
+                }
+            )
+            self.assertEqual(public.status_code, 200)
+            rotated = await http.post(
+                f"{control}/credentials/{key}/rotate", headers=owner
+            )
+            self.assertEqual((await rpc(bearer)).status_code, 401)
+            fresh = {"Authorization": "Bearer " + rotated.json()["token"]}
+            self.assertEqual((await rpc(fresh)).status_code, 200)
+            await http.post(control + "/disable", headers=owner)
+            self.assertEqual((await rpc(fresh)).status_code, 401)
 
 
 if __name__ == "__main__":
