@@ -1,6 +1,6 @@
 # 编码规范
 
-> 适用范围：当前 Python/FastAPI 后端、TypeScript/Vite 前端和后续多用户、多 Agent 功能。本文建立约定；不表示所有检查工具已接入 CI。
+> 适用于 Python/FastAPI 后端、Vue/TypeScript 前端和后续多用户、多 Agent 功能。第 8 节列出自动检查范围，其余要求按下表提交评审证据。
 
 ## 按阶段执行的合并检查
 
@@ -112,8 +112,11 @@
 ## 8. 当前工具与提交流程
 
 - Python 版本和依赖以 pyproject.toml 为准；前端依赖由 pnpm-lock.yaml 锁定。
-- 目前 Ruff 配置只忽略 FastAPI 常见的 B008。建议先在 CI 配置 Ruff lint/format，再将它们作为强制门槛。
-- 前端已有 pnpm check、pnpm build；尚无 lint/test 脚本。
+- 在仓库根目录激活独立虚拟环境。CI 使用 Python 3.13、Node.js 24 和 pnpm 11.25.0。首次或依赖变化后运行 `python scripts/check.py --install`，日常运行 `python scripts/check.py`。脚本遇错即停。前端产物参与 Python 打包，因此先构建前端。
+- 前端执行 ESLint、Prettier、Vitest、vue-tsc 和 Vite 构建。检查显式 any、直接调用 fetch、v-html、innerHTML 及部分 Vue 模板错误。组件内外的数据流和渲染安全仍需评审。
+- 后端执行 Ruff lint、格式检查和 unittest。B008 仅对指定 FastAPI 工厂调用豁免。tests/test_architecture.py 检查领域层直接导入平台其他层、常见框架和文件系统模块，以及应用层直接导入 FastAPI、api 或 app。动态导入、间接依赖及既有跨层耦合仍需评审。
+- GitHub Actions 工作流在 push 和 pull_request 上运行同一入口。要阻止未通过检查的合并，目标分支规则需要求通过 PR 合并及 `quality-gate` 成功，并限制绕过权限。仅添加工作流不会更改远端分支规则。
+- 评审者按阶段验收表核实隔离、迁移、真实引擎和浏览器验证。跳过的测试单列。变更检查配置或增加豁免时，说明范围和理由，并用违规样例确认其余约束仍然生效。
 - 沿用仓库已有 Conventional Commits 风格，例如 feat(scope):、fix(scope):、docs(scope):、refactor(scope):。
 - API、配置、权限、部署或存储结构改变时同步更新 README、架构文档和 ADR。
 - PR 描述包含背景、行为变化、授权影响、数据迁移、验证命令和未验证项。不要提交 .env、平台数据、虚拟环境、构建产物或用户笔记。

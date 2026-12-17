@@ -11,7 +11,11 @@ from basic_memory_platform.infrastructure.db.models import User, Workspace
 from basic_memory_platform.infrastructure.db.session import sessions
 from basic_memory_platform.settings import SECRET
 
-bearer = HTTPBearer()
+bearer = HTTPBearer(auto_error=False)
+
+
+def _unauthorized(detail: str) -> HTTPException:
+    return HTTPException(401, detail, headers={"WWW-Authenticate": "Bearer"})
 
 
 def token_for(user: User) -> str:
@@ -20,17 +24,19 @@ def token_for(user: User) -> str:
 
 
 async def authenticated_user(
-    credentials: HTTPAuthorizationCredentials = Depends(bearer),
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
 ) -> User:
+    if credentials is None:
+        raise _unauthorized("Not authenticated")
     try:
         claims = jwt.decode(credentials.credentials, SECRET, algorithms=["HS256"])
         user_id = str(claims["sub"])
     except (jwt.PyJWTError, KeyError, TypeError) as error:
-        raise HTTPException(401, "Invalid access token") from error
+        raise _unauthorized("Invalid access token") from error
     async with sessions() as session:
         user = await session.get(User, user_id)
     if user is None:
-        raise HTTPException(401, "Account no longer exists")
+        raise _unauthorized("Account no longer exists")
     return user
 
 

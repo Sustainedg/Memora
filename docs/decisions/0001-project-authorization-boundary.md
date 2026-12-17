@@ -52,6 +52,10 @@
 
 不单独采用。该锁可限定一个 MCP 进程的项目范围，但不能为平台 Agent 凭证提供身份认证，也不能保护平台未过滤的 REST 代理。
 
+## 人类用户认证的兼容性
+
+不同 FastAPI 版本对缺少 Bearer 凭证的默认响应有差异。平台自行决定认证失败的 401 响应，避免前端将登录失效误判为权限不足。管理员检查在身份确认后执行，保留 403。项目不可见时仍遵循项目边界的错误约定。
+
 ## 参考
 
 - [Basic Memory：Projects and folders](https://docs.basicmemory.com/concepts/projects-and-folders)

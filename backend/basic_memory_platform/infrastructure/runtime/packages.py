@@ -164,7 +164,7 @@ async def _observe_writes(
             last = count
 
 
-async def _run(command: list[str], progress: Progress, timeout: int) -> None:
+async def _run(command: list[str], progress: Progress, timeout_seconds: int) -> None:
     started = time.time_ns()
     observer: asyncio.Task[None] | None = None
     process = await asyncio.create_subprocess_exec(
@@ -176,7 +176,7 @@ async def _run(command: list[str], progress: Progress, timeout: int) -> None:
     assert process.stdout is not None
     code = "process_failed"
     try:
-        async with asyncio.timeout(timeout):
+        async with asyncio.timeout(timeout_seconds):
             buffer = b""
             while chunk := await process.stdout.read(8192):
                 lines = (buffer + chunk).split(b"\n")

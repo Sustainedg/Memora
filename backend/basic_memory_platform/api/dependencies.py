@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import UTC
-from enum import Enum
+from enum import StrEnum
 from pathlib import Path
 
 from fastapi import HTTPException
@@ -21,7 +21,7 @@ from basic_memory_platform.manager import ensure_api_server
 projects = ProjectService(sessions, DATA_ROOT, ensure_api_server)
 
 
-class Action(str, Enum):
+class Action(StrEnum):
     READ = "read"
     WRITE = "write"
     HISTORY = "history"

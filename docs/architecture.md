@@ -13,6 +13,7 @@
 - BMP_DATABASE_URL 决定部署数据库类型。SQLite 下每个 Workspace 使用独立数据文件；PostgreSQL 下平台为每个 Workspace 预置独立数据库。
 - Basic Memory 作为独立安装包运行。平台为每个活跃 Workspace 启动一个只监听回环地址的 Basic Memory API 子进程。
 - 人类用户 JWT 保护项目路由。项目列表、摘要、图谱、笔记读写和 Basic Memory API 代理都校验认证用户所属的 Workspace 与平台 Project ID；兼容笔记路由只访问默认项目。
+- 平台认证依赖统一处理缺失和失效的用户凭证，返回 401 和 `WWW-Authenticate: Bearer`。管理员权限不足返回 403。前端只在 401 对应当前令牌时通知登录失效。
 - 用户可创建、切换、设置默认、归档和恢复 Project。由 Workspace.sync_pending 记录待同步状态。项目变更按 Workspace 加锁，启动时重试发布配置。显式 POST /api/workspace/projects/sync 触发上游注册并逐项确认映射。普通项目读取不执行对账。
 - 创建请求可携带 request_id，在同一 Workspace 内重试返回已创建的活动项目。数据库约束限制活动默认项目至多一个。归档保留文件和名称，原目录丢失时恢复返回 409。
 - 内容请求通过 owner_access 解析人类所有者、操作、项目和根目录。读取返回 SHA-256，平台编辑器更新时提交预期版本。history/{project_id} 下按相对路径摘要保存最多 30 份旧正文，仅限平台编辑入口。

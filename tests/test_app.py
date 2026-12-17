@@ -7,6 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+from fastapi.testclient import TestClient
+
 _data_directory = tempfile.TemporaryDirectory()
 _root = Path(_data_directory.name)
 os.environ["BMP_DATA_DIR"] = str(_root)
@@ -14,8 +16,6 @@ os.environ["BMP_DATABASE_URL"] = (
     f"sqlite+aiosqlite:///{(_root / 'platform.db').as_posix()}"
 )
 os.environ["BMP_SECRET_KEY"] = "test-only-platform-signing-secret"
-
-from fastapi.testclient import TestClient
 
 app = None
 
@@ -411,8 +411,14 @@ class PlatformAuthTests(unittest.TestCase):
             "/api/workspace/notes/../config/config.json", headers=headers
         )
         self.assertEqual(note.status_code, 404)
-        unauthenticated = self.client.get("/api/workspace/graph")
-        self.assertEqual(unauthenticated.status_code, 401)
+
+    def test_missing_or_invalid_credentials_require_bearer_authentication(self) -> None:
+        for value in (None, "Basic invalid", "Bearer", "Bearer invalid"):
+            with self.subTest(authorization=value):
+                headers = {"Authorization": value} if value else {}
+                response = self.client.get("/api/workspace/graph", headers=headers)
+                self.assertEqual(response.status_code, 401)
+                self.assertEqual(response.headers.get("WWW-Authenticate"), "Bearer")
 
     def test_notes_can_be_created_read_and_updated_without_path_escape(self) -> None:
         headers = {"Authorization": f"Bearer {self.member_token}"}

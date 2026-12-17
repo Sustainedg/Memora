@@ -16,6 +16,9 @@ dependencies = [
     "packaging>=24",
 ]
 
+[project.optional-dependencies]
+dev = ["ruff==0.17.7"]
+
 [project.scripts]
 basic-memory-platform = "basic_memory_platform.cli:main"
 
@@ -31,4 +34,7 @@ packages = ["backend/basic_memory_platform"]
 "backend/basic_memory_platform/migrations/script.py.mako" = "basic_memory_platform/migrations/script.py.mako"
 
 [tool.ruff.lint]
-ignore = ["B008"]
+select = ["E4", "E7", "E9", "F", "I", "B", "UP", "SIM", "BLE", "ASYNC"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Query", "fastapi.Header"]
