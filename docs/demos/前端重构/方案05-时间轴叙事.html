@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>方案 05 · 时间轴叙事 · Memora 前端重构</title>
+<style>
+  :root{
+    --ink:#332c24; --mut:#8d8272; --line:#e9e0cf; --paper:#fffdf8; --base:#faf6ee;
+    --orange:#c86f3d; --orange-d:#a55529; --soft:#f7ecdf; --green:#4d7a50; --gold:#c2a055;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;font-family:"Inter","PingFang SC","Microsoft YaHei",sans-serif;color:var(--ink);
+    background:var(--base);line-height:1.65}
+  button,input,select,textareaa{font:inherit;color:inherit}
+  button{cursor:pointer;border:1px solid transparent;background:transparent;border-radius:9px;padding:8px 12px;transition:background .16s}
+  a{color:inherit;text-decoration:none}
+  [hidden]{display:none!important}
+  ::-webkit-scrollbar{width:7px}
+  ::-webkit-scrollbar-thumb{background:#e2d7c3;border-radius:4px}
+
+  .demorib{position:fixed;left:18px;bottom:18px;z-index:50;font-size:11px;font-weight:600;color:#817563;
+    background:#fffdf8ee;border:1px solid var(--line);padding:7px 12px;border-radius:999px}
+  .demorib b{color:var(--orange);font-weight:600}
+
+  /* 左栏 */
+  .side{position:fixed;inset:0 auto 0 0;width:224px;background:#f6efe2;border-right:1px solid var(--line);
+    padding:26px 20px;display:flex;flex-direction:column;z-index:6}
+  .brand{display:flex;align-items:center;gap:9px;font-size:18px;font-weight:730;letter-spacing:-.3px;color:#3f3a2e}
+  .brand i{width:30px;height:30px;border-radius:50%;background:var(--orange);color:#fff;display:grid;place-items:center;
+    font-style:normal;font-size:14px}
+  .today{margin-top:30px;padding:16px;background:#fffdf8;border:1px solid var(--line);border-radius:14px}
+  .today small{display:block;font-size:10px;letter-spacing:1.4px;color:#9a8f7c;font-weight:700}
+  .today b{display:block;font-size:32px;letter-spacing:-.8px;line-height:1.1;margin:6px 0 2px}
+  .today span{font-size:11.5px;color:var(--mut)}
+  nav{margin-top:22px;display:grid;gap:4px}
+  nav button{text-align:left;font-size:13px;padding:10px 12px;color:#746b5b;display:flex;gap:9px;align-items:center}
+  nav button:hover{background:#f1e8d8}
+  nav button.on{background:#fffdf8;color:var(--orange);font-weight:680;box-shadow:0 2px 8px #7a5a2a0f}
+  .sidefoot{margin-top:auto;padding-top:16px;border-top:1px solid var(--line);font-size:11px;color:var(--mut)}
+  .sidefoot b{display:block;color:#5e5749;font-size:12px;margin-bottom:2px}
+  .sidefoot button{margin-top:12px;width:100%;border:1px solid var(--line);background:#fffdf8;font-size:12px}
+
+  main{margin-left:224px;padding:34px clamp(20px,4vw,64px) 70px}
+  .head{max-width:1020px;margin:0 auto 22px}
+  .eye{font-size:10px;font-weight:700;letter-spacing:1.9px;color:#a2957f;display:flex;align-items:center;gap:9px}
+  .eye:before{content:"";width:22px;height:1px;background:var(--orange)}
+  h1{font-family:"Noto Serif SC","Songti SC",SimSun,serif;font-size:clamp(30px,3.5vw,40px);letter-spacing:-.6px;
+    margin:10px 0 6px;font-weight:650}
+  .head p{margin:0;font-size:13px;color:var(--mut)}
+
+  .compose{max-width:1020px;margin:0 auto 26px;background:var(--paper);border:1px solid var(--line);border-radius:16px;
+    padding:14px 16px;display:flex;align-items:flex-end;gap:12px;box-shadow:0 6px 20px #6f54240c}
+  .compose .pen{width:34px;height:34px;border-radius:50%;background:var(--soft);color:var(--orange);
+    display:grid;place-items:center;font-size:15px;flex:none}
+  .compose textareaa{flex:1;border:0;outline:0;background:transparent;font-size:13.5px;line-height:1.6;
+    min-height:42px;resize:none;color:var(--ink)}
+  .compose button{background:var(--orange);color:#fff;font-weight:650;font-size:12px;padding:9px 15px;white-space:nowrap}
+
+  .cols{max-width:1020px;margin:0 auto;display:grid;grid-template-columns:minmax(0,1fr) 280px;gap:30px;align-items:start}
+
+  /* 时间轴 */
+  .timeline{position:relative;padding-left:30px}
+  .timeline:before{content:"";position:absolute;left:9px;top:8px;bottom:20px;width:1.5px;background:linear-gradient(180deg,#e3cdb0,#e9e0cf)}
+  .daylabel{font-size:11px;font-weight:700;letter-spacing:1px;color:#9c8f79;margin:0 0 10px -30px;
+    display:flex;align-items:center;gap:10px}
+  .daylabel:before{content:"";width:19px;height:19px;border-radius:50%;background:#fffdf8;border:1.5px solid var(--orange);display:block}
+  .entry{position:relative;margin-bottom:14px;background:var(--paper);border:1px solid var(--line);border-radius:14px;
+    padding:14px 17px;box-shadow:0 3px 12px #6f54240a;transition:border-color .16s,transform .16s}
+  .entry:hover{border-color:#dcc5a4;transform:translateX(2px)}
+  .entry.click{cursor:pointer}
+  .entry:before{content:"";position:absolute;left:-25px;top:20px;width:9px;height:9px;border-radius:50%;
+    background:#e0c39a;box-shadow:0 0 0 4px var(--base)}
+  .entry.hot:before{background:var(--orange)}
+  .etime{font-size:10.5px;color:#a39681;display:flex;align-items:center;gap:8px;margin-bottom:4px}
+  .etime .kind{font-size:9.5px;letter-spacing:.6px;padding:1px 7px;border-radius:999px;background:#f4ebdb;color:#8d6b45}
+  .entry h3{font-size:14.5px;margin:0 0 4px;font-weight:650}
+  .entry p{margin:0;font-size:12px;color:#756c5c;line-height:1.7}
+  .entry .quote{margin-top:9px;padding:8px 12px;border-left:2.5px solid #dfc49d;background:#faf5e9;
+    border-radius:0 8px 8px 0;font-size:12px;color:#6a6152}
+  .prog{display:flex;align-items:center;gap:10px;margin-top:9px;font-size:10.5px;color:#8d8272}
+  .prog .bar{flex:1;height:6px;border-radius:99px;background:#f1e9da;overflow:hidden}
+  .prog .bar i{display:block;height:100%;width:75%;border-radius:99px;background:linear-gradient(90deg,#d9935a,#c86f3d)}
+  .chips{margin-top:9px;display:flex;gap:6px;flex-wrap:wrap}
+  .chips span{font-size:10px;background:#f4ecde;color:#7c6d57;padding:2px 8px;border-radius:999px}
+
+  /* 右侧 */
+  .rightcol{display:grid;gap:16px;position:sticky;top:26px}
+  .rcard{background:var(--paper);border:1px solid var(--line);border-radius:15px;padding:17px 18px}
+  .rcard small{display:block;font-size:9.5px;letter-spacing:1.5px;font-weight:700;color:#a2957f;margin-bottom:10px}
+  .week{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .week div{background:#faf5e9;border-radius:10px;padding:11px 12px}
+  .week b{display:block;font-size:22px;letter-spacing:-.4px}
+  .week span{font-size:10.5px;color:var(--mut)}
+  .taglist{display:flex;flex-wrap:wrap;gap:6px}
+  .taglist button{font-size:11px;padding:4px 10px;border-radius:999px;background:#f6eee0;color:#756753}
+  .taglist button:hover{background:var(--soft);color:var(--orange)}
+  .recentlist{display:grid;gap:2px}
+  .recentlist button{text-align:left;font-size:12px;padding:7px 8px;border-radius:8px;display:flex;justify-content:space-between;gap:8px}
+  .recentlist button:hover{background:#f8f1e4}
+  .recentlist small{font-size:9.5px;color:#a89c88;margin:0;letter-spacing:0}
+  .settingline{display:flex;justify-content:space-between;font-size:11px;color:#807666;padding:5px 0;border-bottom:1px dashed #eee4d3}
+  .settingline:last-child{border:0}
+  .settingline b{color:#4a4437;font-weight:600}
+  .rcard .linkbtn{margin-top:11px;width:100%;border:1px solid var(--line);background:#fff;font-size:11.5px}
+
+  /* 弹层 */
+  .scherm{position:fixed;inset:0;z-index:40;background:#332c2440;backdrop-filter:blur(4px);display:grid;place-items:center;padding:20px}
+  .modal{width:min(640px,100%);max-height:86vh;overflow:auto;background:#fffdf8;border-radius:16px;
+    box-shadow:0 30px 80px #332c2438;padding:26px 30px}
+  .modal-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
+  .modal-head h2{margin:0;font-size:21px;font-family:"Noto Serif SC","Songti SC",SimSun,serif;letter-spacing:-.3px}
+  .modal-head small{display:block;font-size:11px;color:var(--mut);margin-top:4px}
+  .modal-head button{font-size:12px;color:var(--mut);padding:5px 8px}
+  .mgrid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .fld{display:block;font-size:11.5px;color:#6e6453;margin:12px 0}
+  .fld input,.fld select{display:block;width:100%;margin-top:5px;padding:9px 10px;border:1px solid var(--line);border-radius:8px;background:#fbf8f0}
+  .chk{display:flex;align-items:center;gap:8px;font-size:12px;color:#6e6453;margin:10px 0}
+  .chk input{width:14px;height:14px;accent-color:var(--orange)}
+  .mfoot{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
+  .mfoot .quiet{border:1px solid var(--line);background:#fff;font-size:12px}
+  .mfoot .pri{background:var(--orange);color:#fff;font-size:12px;font-weight:600}
+  .mrow{display:flex;justify-content:space-between;font-size:12px;padding:9px 0;border-bottom:1px dashed #eadfcd}
+  .mrow span:last-child{color:#464034;font-weight:600}
+  .article h1{font-size:24px;margin:18px 0 6px}
+  .article h2{font-size:17px;margin:22px 0 6px}
+  .article p{font-size:13.5px;line-height:1.85;margin:9px 0;color:#433b30}
+  .article ul{padding-left:20px}
+  .article li{font-size:13.5px;line-height:1.75;margin:4px 0;color:#433b30}
+  .article blockquote{margin:14px 0;padding:8px 14px;border-left:3px solid #dfc49d;background:#faf5e9;color:#73654f;border-radius:0 8px 8px 0}
+  .article code{background:#f2eadb;padding:1px 5px;border-radius:4px;font-size:12px}
+  .article .wikilink{color:var(--orange-d);border-bottom:1px solid #dcb893}
+  .article .wikilink:hover{background:var(--soft)}
+
+  .toast{position:fixed;bottom:28px;left:50%;transform:translateX(-50%) translateY(8px);z-index:60;
+    background:#3a3227;color:#fff;font-size:12px;padding:9px 16px;border-radius:999px;opacity:0;
+    transition:opacity .2s,transform .2s;pointer-events:none}
+  .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+
+  @media(max-width:940px){.cols{grid-template-columns:1fr}.rightcol{position:static}}
+  @media(max-width:760px){
+    .side{position:static;width:auto;height:auto;border-right:0;border-bottom:1px solid var(--line);
+      flex-direction:row;align-items:center;padding:14px 18px;gap:14px;flex-wrap:wrap}
+    .today,nav,.sidefoot{display:none}
+    main{margin-left:0;padding:22px 16px 50px}
+    .entry:before{left:-24px}
+  }
+</style>
+</head>
+<body>
+
+<aside class="side">
+  <div class="brand"><i>◈</i> Memora</div>
+  <div class="today"><small>TODAY</small><b>16</b><span>12 月 · 星期三 · 晴</span></div>
+  <nav>
+    <button class="on" id="navTime">◔　时间轴</button>
+    <button id="navSettings">⚙　空间设置</button>
+    <button id="navAdmin">⚣　平台管理</button>
+  </nav>
+  <div class="sidefoot">
+    <b>一周 6 篇 · 2 次修改</b>
+    <span>索引已追上 96 / 128，还有 32 篇在路上。</span>
+    <button id="navOut">↩　返回总览</button>
+  </div>
+</aside>
+
+<main>
+  <div class="head">
+    <div class="eye">YOUR KNOWLEDGE, OVER TIME</div>
+    <h1>知识的时间轴</h1>
+    <p>今天写了什么、索引了什么、改了什么，都顺着这条线索排下去。</p>
+  </div>
+
+  <div class="compose">
+    <div class="pen">✎</div>
+    <textareaa id="composer" placeholder="今天想记点什么？写下一条，会先落进收件箱。"></textareaa>
+    <button id="composeGo">记进收件箱 →</button>
+  </div>
+
+  <div class="cols">
+    <section class="timeline" id="timeline"></section>
+
+    <aside class="rightcol">
+      <div class="rcard">
+        <small>THIS WEEK</small>
+        <div class="week">
+          <div><b>6</b><span>篇新笔记</span></div>
+          <div><b>2</b><span>次修改</span></div>
+          <div><b>96</b><span>条已向量</span></div>
+          <div><b>12</b><span>条双链</span></div>
+        </div>
+      </div>
+      <div class="rcard">
+        <small>标签</small>
+        <div class="taglist" id="taglist"></div>
+      </div>
+      <div class="rcard">
+        <small>最近翻过的笔记</small>
+        <div class="recentlist" id="recentlist"></div>
+      </div>
+      <div class="rcard">
+        <small>当前设置</small>
+        <div class="settingline"><span>嵌入模型</span><b>BAAI/bge-small</b></div>
+        <div class="settingline"><span>检索模式</span><b>hybrid</b></div>
+        <div class="settingline"><span>重排序</span><b>已开启</b></div>
+        <button class="linkbtn" id="rightSettings">⚙　去改空间设置</button>
+      </div>
+    </aside>
+  </div>
+</main>
+
+<!-- 阅读弹层 -->
+<div class="scherm" id="readerModal" hidden>
+  <div class="modal">
+    <div class="modal-head">
+      <div><h2 id="rTitle"></h2><small id="rPath"></small></div>
+      <button id="closeReader">✕ 关闭</button>
+    </div>
+    <article class="article" id="rArticle"></article>
+  </div>
+</div>
+
+<!-- 设置 -->
+<div class="scherm" id="settingsModal" hidden>
+  <div class="modal" style="width:min(600px,100%)">
+    <div class="modal-head">
+      <div><h2>空间设置</h2><small>配置 Basic Memory 的索引与搜索行为</small></div>
+      <button id="closeSettings">✕ 关闭</button>
+    </div>
+    <div class="mgrid">
+      <label class="fld">服务商<select><option>FastEmbed 本地模型</option><option>OpenAI 兼容 API</option></select></label>
+      <label class="fld">模型<input value="BAAI/bge-small-en-v1.5"></label>
+      <label class="fld">API 地址<input placeholder="可选"></label>
+      <label class="fld">向量维度<input type="number" value="768"></label>
+    </div>
+    <label class="fld">API Key<input type="password" placeholder="已保存（留空保留）"></label>
+    <label class="chk"><input type="checkbox"> 清除已保存的 API Key</label>
+    <div class="mgrid">
+      <label class="fld">搜索类型<select><option>hybrid</option><option>text</option><option>vector</option></select></label>
+      <label class="fld">返回结果数<input type="number" value="12"></label>
+      <label class="fld">最低相似度<input type="number" value="0.25" step="0.05"></label>
+      <label class="fld">重排序候选<input type="number" value="24"></label>
+    </div>
+    <div class="mgrid">
+      <label class="chk"><input type="checkbox" checked> 自动索引文件变更</label>
+      <label class="chk"><input type="checkbox" checked> 启用结果重排序</label>
+    </div>
+    <div class="mfoot">
+      <button class="quiet" id="testEmbed">测试嵌入连接</button>
+      <button class="pri" id="saveSettings">保存全部设置</button>
+    </div>
+  </div>
+</div>
+
+<!-- 管理 -->
+<div class="scherm" id="adminModal" hidden>
+  <div class="modal" style="width:min(500px,100%)">
+    <div class="modal-head">
+      <div><h2>平台管理</h2><small>管理共享运行时 · 仅聚合计数</small></div>
+      <button id="closeAdmin">✕ 关闭</button>
+    </div>
+    <div class="mrow"><span>已安装版本</span><span>v0.11.2</span></div>
+    <div class="mrow"><span>最新可用</span><span>v0.11.2 · 已是最新</span></div>
+    <div class="mrow"><span>运行时环境</span><span>basic-memory-runtime</span></div>
+    <div class="mrow"><span>注册用户</span><span>4 个</span></div>
+    <div class="mrow"><span>工作区</span><span>4 个</span></div>
+    <div class="mrow"><span>全部笔记</span><span>312 篇 · 61.2 MB</span></div>
+    <div class="mrow"><span>向量就绪度</span><span>92%</span></div>
+    <div class="mfoot">
+      <button class="quiet" id="checkInstall">检查版本</button>
+      <button class="quiet" id="upgrade">升级</button>
+      <button class="pri" id="install">安装 Basic Memory</button>
+    </div>
+  </div>
+</div>
+
+<a class="demorib" href="index.html">← 总览 <b>方案 05 · 时间轴叙事</b></a>
+<div class="toast" id="toast"></div>
+
+<script src="assets/mock.js"></script>
+<script>
+(function () {
+  var M = window.MEMORA;
+
+  function q(id) { return document.querySelector('#' + id); }
+  function byId(id) { return M.notes.find(function (n) { return n.id === id; }); }
+  function toast(msg) {
+    var t = q('toast'); t.textContent = msg; t.classList.add('show');
+    setTimeout(function () { t.classList.remove('show'); }, 2400);
+  }
+
+  function entryNote(id, extra) {
+    var n = byId(id);
+    return '<div class="entry click hot" data-note="' + id + '">' +
+      '<div class="etime">' + extra.time + '<span class="kind">' + extra.kind + '</span></div>' +
+      '<h3>' + extra.title + '</h3>' +
+      '<p>' + n.excerpt + '</p>' +
+      '<div class="chips">' + n.tags.map(function (t) { return '<span>#' + t + '</span>'; }).join('') + '</div>' +
+      '</div>';
+  }
+
+  var html = '';
+  html += '<div class="daylabel">今天 · 12 月 16 日</div>';
+  html += entryNote('graph', { time: '14:20', kind: '编辑', title: '更新《知识图谱设计笔记》' });
+  html += '<div class="entry"><div class="etime">11:45<span class="kind">索引</span></div>' +
+    '<h3>向量索引同步完成</h3><p>96 / 128 篇已就绪，余下 32 篇将在下次保存时补上。</p>' +
+    '<div class="prog"><div class="bar"><i></i></div><span>75%</span></div></div>';
+  html += '<div class="entry click" data-note="inbox"><div class="etime">09:12<span class="kind">收件</span></div>' +
+    '<h3>收件箱新增 2 条灵感</h3><p>图谱节点悬停时浮出摘要；未解析链接加一键新建。</p></div>';
+
+  html += '<div class="daylabel">昨天 · 12 月 15 日</div>';
+  html += entryNote('links', { time: '19:05', kind: '新建', title: '写下《链接语法约定》' });
+  html += '<div class="entry"><div class="etime">15:30<span class="kind">设置</span></div>' +
+    '<h3>切换嵌入模型</h3><p>服务商改为 FastEmbed 本地模型，模型 BAAI/bge-small-en-v1.5，维度 768。</p></div>';
+  html += entryNote('embed', { time: '10:18', kind: '编辑', title: '补全《嵌入模型选型记录》' });
+
+  html += '<div class="daylabel">本周 · 12 月 14 日</div>';
+  html += entryNote('weekly', { time: '周一 21:40', kind: '新建', title: '写完《每周回顾 · 第 50 周》' });
+  html += entryNote('year', { time: '周天 16:02', kind: '新建', title: '起草《2026 年度关键词》' });
+
+  q('timeline').innerHTML = html;
+  q('timeline').querySelectorAll('.entry.click').forEach(function (el) {
+    el.onclick = function () { openReader(el.dataset.note); };
+  });
+
+  /* 标签与最近 */
+  var tags = {};
+  M.notes.forEach(function (n) { n.tags.forEach(function (t) { tags[t] = (tags[t] || 0) + 1; }); });
+  q('taglist').innerHTML = Object.keys(tags).map(function (t) {
+    return '<button data-tag="' + t + '">' + t + ' ' + tags[t] + '</button>';
+  }).join('');
+  q('taglist').querySelectorAll('button').forEach(function (b) {
+    b.onclick = function () { toast('筛选标签 #' + b.dataset.tag + ' · 演示站仅作提示'); };
+  });
+
+  q('recentlist').innerHTML = ['graph', 'links', 'inbox', 'weekly'].map(function (id) {
+    var n = byId(id);
+    return '<button data-note="' + id + '"><span>' + n.title + '</span><small>' + n.updated + '</small></button>';
+  }).join('');
+  q('recentlist').querySelectorAll('button').forEach(function (b) {
+    b.onclick = function () { openReader(b.dataset.note); };
+  });
+
+  function openReader(id) {
+    var n = byId(id); if (!n) return;
+    q('rTitle').textContent = n.title;
+    q('rPath').textContent = n.path + '　·　更新于 ' + n.updated;
+    q('rArticle').innerHTML = M.md(n.content);
+    q('rArticle').querySelectorAll('a.wikilink').forEach(function (a) {
+      a.onclick = function (e) {
+        e.preventDefault();
+        var target = a.dataset.wiki;
+        var f = M.notes.find(function (x) {
+          return x.title === target || x.path.replace(/\.md$/, '') === target || x.id === target;
+        });
+        if (f) openReader(f.id); else toast('未解析的链接：' + target);
+      };
+    });
+    q('readerModal').hidden = false;
+  }
+
+  q('composeGo').onclick = function () {
+    var v = (q('composer').value || '').trim();
+    if (!v) { toast('先写几个字，再收进箱子'); return; }
+    q('composer').value = '';
+    toast('已记进收件箱 · 演示站不写入数据');
+  };
+  q('closeReader').onclick = function () { q('readerModal').hidden = true; };
+  q('navSettings').onclick = function () { q('settingsModal').hidden = false; };
+  q('rightSettings').onclick = function () { q('settingsModal').hidden = false; };
+  q('navAdmin').onclick = function () { q('adminModal').hidden = false; };
+  q('closeSettings').onclick = function () { q('settingsModal').hidden = true; };
+  q('closeAdmin').onclick = function () { q('adminModal').hidden = true; };
+  q('saveSettings').onclick = function () { q('settingsModal').hidden = true; toast('空间设置已保存'); };
+  q('testEmbed').onclick = function () { toast('嵌入连接成功 · 384 维已就绪'); };
+  q('checkInstall').onclick = function () { toast('已是最新版本 v0.11.2'); };
+  q('upgrade').onclick = function () { toast('演示站不执行真实升级'); };
+  q('install').onclick = function () { toast('共享运行时已就绪'); };
+  q('navOut').onclick = function () { location.href = 'index.html'; };
+}());
+</script>
+</body>
+</html>

@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>方案 08 · 数据墙 · Memora 前端重构</title>
+<style>
+  :root{
+    --bg:#0a110e; --card:#101b17; --card2:#0d1714; --line:#1d332b; --ink:#d9f1e4; --mut:#77938a;
+    --mint:#4fe0a8; --cyan:#5cc9e8; --amber:#e8c06a; --violet:#b79cf5; --dim:#3c5f53;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;font-family:"Inter","PingFang SC","Microsoft YaHei",sans-serif;color:var(--ink);
+    background:var(--bg);line-height:1.55;min-height:100vh;
+    background-image:linear-gradient(#ffffff05 1px,transparent 1px),linear-gradient(90deg,#ffffff05 1px,transparent 1px);
+    background-size:44px 44px}
+  button,input,select{font:inherit;color:inherit}
+  button{cursor:pointer;border:1px solid transparent;background:transparent;border-radius:8px;padding:8px 12px}
+  a{color:inherit;text-decoration:none}
+  [hidden]{display:none!important}
+  .mono{font-family:"ui-monospace","SFMono-Repular",monospace}
+
+  .demorib{position:fixed;left:18px;bottom:16px;z-index:50;font-size:11px;font-weight:600;color:#9bb6ac;
+    background:#0f1a16e8;border:1px solid var(--line);padding:7px 12px;border-radius:999px}
+  .demorib b{color:var(--mint);font-weight:600}
+
+  .topbar{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:18px;padding:0 clamp(20px,3.4vw,46px);height:58px;
+    background:#0a110ee8;border-bottom:1px solid var(--line);backdrop-filter:blur(14px)}
+  .brand{display:flex;align-items:center;gap:9px;font-size:16px;font-weight:720;letter-spacing:-.2px}
+  .brand i{width:28px;height:28px;border-radius:8px;background:linear-gradient(150deg,#2d8a69,#4fe0a8);color:#04110c;
+    display:grid;place-items:center;font-style:normal;font-size:14px;font-weight:750}
+  .brand small{font-size:8px;letter-spacing:1.6px;color:#6e897f;margin-left:2px;font-weight:700}
+  .tnav{display:flex;gap:4px;margin-left:20px}
+  .tnav button{font-size:12px;color:#87a297;padding:6px 12px;border-radius:7px}
+  .tnav button:hover{background:#ffffff0a}
+  .tnav button.on{background:#13261f;color:var(--mint);font-weight:650}
+  .tright{margin-left:auto;display:flex;align-items:center;gap:14px;font-size:11px;color:#7f9c92}
+  .live{display:flex;align-items:center;gap:6px}
+  .live i{width:7px;height:7px;border-radius:50%;background:var(--mint);box-shadow:0 0 9px var(--mint)}
+  .ava{width:29px;height:29px;border-radius:8px;background:#173028;border:1px solid #275046;display:grid;place-items:center;
+    font-size:11px;font-weight:700;color:var(--mint)}
+
+  main{max-width:1320px;margin:0 auto;padding:30px clamp(18px,3.4vw,46px) 70px}
+  .head{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;margin-bottom:20px}
+  .eye{font-size:9.5px;letter-spacing:1.8px;font-weight:700;color:#658278}
+  .head h1{font-size:clamp(26px,3vw,36px);letter-spacing:-.7px;margin:6px 0 4px;font-weight:680}
+  .head p{margin:0;font-size:12px;color:var(--mut)}
+  .stamp{font-size:10.5px;color:#6e897f;text-align:right}
+  .stamp b{display:block;color:#b8d6c8;font-size:12.5px;font-weight:600}
+
+  .metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:14px}
+  .tile{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px 18px;position:relative;overflow:hidden}
+  .tile small{display:flex;align-items:center;gap:7px;font-size:10.5px;letter-spacing:.4px;color:#7b978d}
+  .tile small i{width:6px;height:6px;border-radius:2px;display:block;background:var(--mint)}
+  .tile .big{font-size:clamp(28px,3vw,38px);font-weight:650;letter-spacing:-1px;margin:8px 0 2px;line-height:1.1}
+  .tile .sub{font-size:10.5px;color:#6f8c82}
+  .tile .sub em{font-style:normal;color:var(--mint)}
+  .tile svg.spark{position:absolute;right:12px;bottom:12px;width:96px;height:34px}
+  .tile svg.spark path{stroke-width:1.6;fill:none}
+  .tile.cyan small i{background:var(--cyan)}
+  .tile.amber small i{background:var(--amber)}
+  .tile.violet small i{background:var(--violet)}
+
+  .row{display:grid;grid-template-columns:1.15fr 1fr;gap:14px;margin-bottom:14px}
+  .panel{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 20px}
+  .phead{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:14px}
+  .phead h2{font-size:14px;margin:0;letter-spacing:-.1px;display:flex;align-items:center;gap:8px}
+  .phead h2 em{font-style:normal;font-size:9px;letter-spacing:.8px;color:#7c9a90;border:1px solid #244238;padding:1px 6px;border-radius:5px;font-weight:600}
+  .phead small{font-size:10.5px;color:#6f8b81}
+
+  .ringwrap{display:flex;align-items:center;gap:22px}
+  .ring{position:relative;width:132px;height:132px;flex:none}
+  .ring svg{width:100%;height:100%;transform:rotate(-90deg)}
+  .ring .track{fill:none;stroke:#1b332b;stroke-width:9}
+  .ring .val{fill:none;stroke:var(--mint);stroke-width:9;stroke-linecap:round;stroke-dasharray:410 440}
+  .ring .pct{position:absolute;inset:0;display:grid;place-items:center;text-align:center}
+  .ring .pct b{font-size:23px;letter-spacing:-.5px;display:block}
+  .ring .pct span{font-size:9px;color:#7c998f}
+  .legend{flex:1;display:grid;gap:8px}
+  .legend .lrow{display:flex;align-items:center;gap:8px;font-size:11.5px;color:#a6c2b6}
+  .legend .lrow i{width:7px;height:7px;border-radius:2px;display:block}
+  .legend .lrow b{margin-left:auto;font-weight:600;color:#e2f4ea}
+  .bar{height:6px;border-radius:99px;background:#1a3029;overflow:hidden;margin-top:4px}
+  .bar i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,#2f9c7a,#4fe0a8)}
+
+  .kvinfo{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .kv{background:var(--card2);border:1px solid #182e27;border-radius:10px;padding:10px 12px}
+  .kv small{display:block;font-size:9.5px;letter-spacing:.8px;color:#6e8a80;margin-bottom:3px}
+  .kv b{font-size:12px;font-weight:600;color:#cfe8dc;overflow-wrap:anywhere}
+  .kv b.good{color:var(--mint)}
+
+  .table{display:grid}
+  .trow{display:flex;align-items:center;gap:12px;padding:9px 2px;border-bottom:1px dashed #1a3129;font-size:12px}
+  .trow:last-child{border:0}
+  .trow .dot{width:7px;height:7px;border-radius:50%;flex:none}
+  .trow .tt{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#b9d4c8}
+  .trow .tt small{display:block;font-size:10px;color:#6e8a80;margin-top:1px}
+  .trow .tag{font-size:9.5px;padding:2px 7px;border-radius:5px;background:#13261f;color:#84a89a;white-space:nowrap}
+  .trow .tm{font-size:10px;color:#67857b;white-space:nowrap}
+
+  .btns{display:flex;gap:7px;margin-top:14px;flex-wrap:wrap}
+  .btns button{font-size:11.5px;padding:8px 12px;border:1px solid #27443a;color:#a9c6ba}
+  .btns button:hover{background:#ffffff0a}
+  .btns .pri{background:linear-gradient(135deg,#2c8a68,#4fe0a8);color:#05130e;font-weight:700;border-color:transparent}
+
+  .mine{display:flex;align-items:center;gap:16px;background:var(--card2);border:1px solid #182e27;border-radius:14px;
+    padding:14px 18px;margin-top:4px;flex-wrap:wrap}
+  .mine .who{display:flex;align-items:center;gap:10px}
+  .mine .who .ava{width:32px;height:32px;border-radius:10px}
+  .mine .who b{font-size:12.5px}
+  .mine .who small{display:block;font-size:10px;color:#6e8a80}
+  .mine .sep{width:1px;height:26px;background:#1d352d}
+  .mine .mi{font-size:11px;color:#7f9b91}
+  .mine .mi b{display:block;font-size:13px;color:#d6efe4;font-weight:600}
+  .mine .right{margin-left:auto;display:flex;gap:8px}
+  .mine .right a{font-size:11.5px;border:1px solid #27443a;padding:7px 11px;border-radius:8px;color:#a9c6ba}
+
+  /* 设置弹层 */
+  .scherm{position:fixed;inset:0;z-index:40;background:#02060599;backdrop-filter:blur(5px);display:grid;place-items:center;padding:20px}
+  .modal{width:min(600px,100%);max-height:86vh;overflow:auto;background:#0e1a16;border:1px solid #28453b;border-radius:15px;
+    box-shadow:0 40px 100px #00000090;padding:24px 26px}
+  .modal-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:4px}
+  .modal-head h2{margin:0;font-size:18px}
+  .modal-head small{display:block;font-size:11px;color:var(--mut);margin-top:3px}
+  .modal-head button{font-size:12px;color:#8faaa0;padding:5px 8px}
+  .mgrid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .fld{display:block;font-size:11px;color:#8ba69c;margin:11px 0}
+  .fld input,.fld select{display:block;width:100%;margin-top:5px;padding:8px 10px;border:1px solid #2a463c;border-radius:8px;
+    background:#0a1411;font-size:12px;color:var(--ink)}
+  .chk{display:flex;align-items:center;gap:8px;font-size:11.5px;color:#96b2a7;margin:9px 0}
+  .chk input{width:14px;height:14px;accent-color:var(--mint)}
+  .mfoot{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
+  .mfoot .quiet{border:1px solid #2a463c;color:#a9c6ba;font-size:12px}
+  .mfoot .pri{background:var(--mint);color:#05130e;font-weight:700;font-size:12px}
+
+  .toast{position:fixed;bottom:26px;left:50%;transform:translateX(-50%) translateY(8px);z-index:60;
+    background:#13281f;border:1px solid #2f6a55;color:#d9f5e8;font-size:12px;padding:9px 16px;border-radius:999px;
+    opacity:0;transition:opacity .2s,transform .2s;pointer-events:none}
+  .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+
+  @media(max-width:1000px){
+    .metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+    .row{grid-template-columns:1fr}
+  }
+  @media(max-width:640px){
+    .tnav{display:none}
+    main{padding-top:20px}
+    .metrics, .kvinfo{grid-template-columns:1fr}
+    .head{flex-wrap:wrap}
+    .stamp{text-align:left}
+    .mine .sep{display:none}
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand"><i>◈</i> Memora <small>DATA WALL</small></div>
+  <nav class="tnav">
+    <button class="on" id="tabOver">总览</button>
+    <button id="tabSpace">我的工作区</button>
+    <button id="tabSettings">空间设置</button>
+  </nav>
+  <div class="tright">
+    <span class="live"><i></i> 运行中</span>
+    <span class="mono">v0.11.2</span>
+    <div class="ava">林</div>
+  </div>
+</header>
+
+<main>
+  <div class="head">
+    <div>
+      <div class="eye">PLATFORM OVERVIEW · ADMIN ONLY</div>
+      <h1>平台数据墙</h1>
+      <p>聚合计数 · 不包含任何工作区的笔记正文</p>
+    </div>
+    <div class="stamp"><b>12 月 16 日 · 16:08</b>数据每 30 秒刷新一次</div>
+  </div>
+
+  <section class="metrics">
+    <div class="tile">
+      <small><i></i> 注册用户</small>
+      <div class="big mono">4</div>
+      <div class="sub">本月新增 <em>+1</em></div>
+      <svg class="spark" viewBox="0 0 96 34"><path d="M2 26 L20 26 L38 20 L56 20 L74 12 L94 8" stroke="#4fe0a8"/></svg>
+    </div>
+    <div class="tile cyan">
+      <small><i></i> 工作区</small>
+      <div class="big mono">4</div>
+      <div class="sub">全部独立隔离 <em>●</em></div>
+      <svg class="spark" viewBox="0 0 96 34"><path d="M2 28 L20 24 L38 24 L56 16 L74 16 L94 10" stroke="#5cc9e8"/></svg>
+    </div>
+    <div class="tile amber">
+      <small><i></i> 全部笔记</small>
+      <div class="big mono">312</div>
+      <div class="sub">今日新增 <em>+5</em></div>
+      <svg class="spark" viewBox="0 0 96 34"><path d="M2 30 L20 22 L38 24 L56 18 L74 10 L94 6" stroke="#e8c06a"/></svg>
+    </div>
+    <div class="tile violet">
+      <small><i></i> 存储占用</small>
+      <div class="big mono">61.2<span style="font-size:14px;color:#7f9b91;font-weight:500"> MB</span></div>
+      <div class="sub">磁盘余量充足 <em>●</em></div>
+      <svg class="spark" viewBox="0 0 96 34"><path d="M2 30 L20 28 L38 26 L56 24 L74 20 L94 16" stroke="#b79cf5"/></svg>
+    </div>
+  </section>
+
+  <section class="row">
+    <div class="panel">
+      <div class="phead"><h2>向量就绪度 <em>INDEX HEALTH</em></h2><small>语义索引覆盖情况</small></div>
+      <div class="ringwrap">
+        <div class="ring">
+          <svg viewBox="0 0 140 140">
+            <circle class="track" cx="70" cy="70" r="58"/>
+            <circle class="val" cx="70" cy="70" r="58"/>
+          </svg>
+          <div class="pct"><b class="mono">92%</b><span>已就绪</span></div>
+        </div>
+        <div class="legend">
+          <div class="lrow"><i style="background:#4fe0a8"></i><span>已向量</span><b class="mono">287 / 312</b></div>
+          <div class="bar"><i style="width:92%"></i></div>
+          <div class="lrow"><i style="background:#2a4a3f"></i><span>待索引</span><b class="mono">25 篇</b></div>
+          <div class="lrow"><i style="background:#5cc9e8"></i><span>最近同步</span><b class="mono">14:20</b></div>
+          <div class="lrow"><i style="background:#e8c06a"></i><span>嵌入模型</span><b>FastEmbed 本地</b></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="phead"><h2>共享运行时 <em>RUNTIME</em></h2><small>basic-memory-runtime</small></div>
+      <div class="kvinfo">
+        <div class="kv"><small>已安装版本</small><b class="mono">v0.11.2</b></div>
+        <div class="kv"><small>最新可用</small><b class="good mono">v0.11.2 · 已是最新</b></div>
+        <div class="kv"><small>上次升级</small><b class="mono">2026-12-14 10:32</b></div>
+        <div class="kv"><small>数据库</small><b>SQLite（按账号独立）</b></div>
+      </div>
+      <div class="btns">
+        <button id="checkInstall">检查版本</button>
+        <button id="upgrade">升级</button>
+        <button class="pri" id="install">安装 Basic Memory</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="row">
+    <div class="panel">
+      <div class="phead"><h2>最近活动</h2><small id="actCount">5 条</small></div>
+      <div class="table" id="activity"></div>
+    </div>
+    <div class="panel">
+      <div class="phead"><h2>检索与嵌入摘要</h2><small>部署默认值</small></div>
+      <div class="kvinfo">
+        <div class="kv"><small>默认搜索类型</small><b class="mono">hybrid</b></div>
+        <div class="kv"><small>向量维度</small><b class="mono">768</b></div>
+        <div class="kv"><small>返回结果数</small><b class="mono">12</b></div>
+        <div class="kv"><small>重排序</small><b class="good">开启 · bge-rerank-v2</b></div>
+        <div class="kv"><small>最低相似度</small><b class="mono">0.25</b></div>
+        <div class="kv"><small>自动索引变更</small><b class="good">开启</b></div>
+      </div>
+      <div class="btns"><button id="openSettings">⚙ 打开工作区设置</button><button id="reload">↻ 刷新数据</button></div>
+    </div>
+  </section>
+
+  <div class="mine">
+    <div class="who"><div class="ava">林</div><div><b>我的工作区</b><small>lin@example.com · 管理员</small></div></div>
+    <div class="sep"></div>
+    <div class="mi"><b class="mono">128</b> 篇笔记</div>
+    <div class="mi"><b class="mono">24.6 MB</b> 占用</div>
+    <div class="mi"><b class="mono">96 / 128</b> 已向量</div>
+    <div class="mi"><b style="color:var(--mint)">● 运行中</b> 独立后端</div>
+    <div class="right"><a href="index.html">↩ 返回总览</a></div>
+  </div>
+</main>
+
+<!-- 设置 -->
+<div class="scherm" id="settingsModal" hidden>
+  <div class="modal">
+    <div class="modal-head">
+      <div><h2>空间设置</h2><small>配置 Basic Memory 的索引与搜索行为</small></div>
+      <button id="closeSettings">✕ 关闭</button>
+    </div>
+    <div class="mgrid">
+      <label class="fld">服务商<select><option>FastEmbed 本地模型</option><option>OpenAI 兼容 API</option></select></label>
+      <label class="fld">模型<input value="BAAI/bge-small-en-v1.5"></label>
+      <label class="fld">API 地址<input placeholder="可选"></label>
+      <label class="fld">向量维度<input type="number" value="768"></label>
+    </div>
+    <label class="fld">API Key<input type="password" placeholder="已保存（留空保留）"></label>
+    <label class="chk"><input type="checkbox"> 清除已保存的 API Key</label>
+    <div class="mgrid">
+      <label class="fld">搜索类型<select><option>hybrid</option><option>text</option><option>vector</option></select></label>
+      <label class="fld">返回结果数<input type="number" value="12"></label>
+      <label class="fld">最低相似度<input type="number" value="0.25" step="0.05"></label>
+      <label class="fld">重排序候选<input type="number" value="24"></label>
+    </div>
+    <div class="mgrid">
+      <label class="chk"><input type="checkbox" checked> 自动索引文件变更</label>
+      <label class="chk"><input type="checkbox" checked> 启用结果重排序</label>
+      <label class="chk"><input type="checkbox"> 只读模式</label>
+      <label class="chk"><input type="checkbox" checked> 新笔记文件名 kebab-case</label>
+    </div>
+    <div class="mfoot">
+      <button class="quiet" id="testEmbed">测试嵌入连接</button>
+      <button class="pri" id="saveSettings">保存全部设置</button>
+    </div>
+  </div>
+</div>
+
+<a class="demorib" href="index.html">← 总览 <b>方案 08 · 数据墙</b></a>
+<div class="toast" id="toast"></div>
+
+<script src="assets/mock.js"></script>
+<script>
+(function () {
+  var M = window.MEMORA;
+  function q(id) { return document.querySelector('#' + id); }
+  function toast(msg) {
+    var t = q('toast'); t.textContent = msg; t.classList.add('show');
+    setTimeout(function () { t.classList.remove('show'); }, 2400);
+  }
+
+  q('activity').innerHTML = M.activity.map(function (a) {
+    return '<div class="trow"><i class="dot" style="background:' + a.tone + '"></i>' +
+      '<div class="tt">' + a.text + '<small>林知遥 · 个人工作区</small></div>' +
+      '<span class="tag">日志</span><span class="tm mono">' + a.time + '</span></div>';
+  }).join('');
+
+  q('checkInstall').onclick = function () { toast('已是最新版本 v0.11.2'); };
+  q('upgrade').onclick = function () { toast('演示站不执行真实升级'); };
+  q('install').onclick = function () { toast('共享运行时已就绪'); };
+  q('reload').onclick = function () { toast('数据已刷新 · 312 篇笔记 · 61.2 MB'); };
+  q('openSettings').onclick = function () { q('settingsModal').hidden = false; };
+  q('tabSettings').onclick = function () { q('settingsModal').hidden = false; };
+  q('tabOver').onclick = function () { q('settingsModal').hidden = true; toast('已在平台总览'); };
+  q('tabSpace').onclick = function () { toast('我的工作区 · 128 篇 · 96/128 已向量'); };
+  q('closeSettings').onclick = function () { q('settingsModal').hidden = true; };
+  q('saveSettings').onclick = function () { q('settingsModal').hidden = true; toast('空间设置已保存'); };
+  q('testEmbed').onclick = function () { toast('嵌入连接成功 · 384 维已就绪'); };
+}());
+</script>
+</body>
+</html>

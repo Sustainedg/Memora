@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>方案 02 · 星图指挥舱 · Memora 前端重构</title>
+<style>
+  :root{
+    --bg:#08100f; --bg2:#0d1a17; --ink:#e4f0e8; --mut:#7f958a; --line:#1d332c;
+    --mint:#8ff0ca; --teal:#5fd6b4; --blue:#7bb8ff; --gold:#ffc57d; --violet:#b9a1ff;
+    --glass:#0f1d19cc; --glass-line:#ffffff14;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{margin:0;font-family:"Inter","PingFang SC","Microsoft YaHei",sans-serif;color:var(--ink);
+    background:var(--bg);overflow:hidden}
+  button,input,select{font:inherit;color:inherit}
+  button{cursor:pointer;border:1px solid transparent;background:transparent;border-radius:9px;padding:8px 12px;transition:background .18s,border-color .18s}
+  a{color:inherit;text-decoration:none}
+  ::-webkit-scrollbar{width:6px}
+  ::-webkit-scrollbar-thumb{background:#ffffff22;border-radius:3px}
+
+  .demorib{position:fixed;left:82px;bottom:14px;z-index:60;font-size:11px;font-weight:600;color:#cfe5d8;
+    background:#ffffff0d;border:1px solid var(--glass-line);padding:7px 12px;border-radius:999px;backdrop-filter:blur(10px)}
+  .demorib:hover{background:#ffffff18}
+  .demorib b{color:var(--mint);font-weight:600}
+
+  /* 顶部条 */
+  .topbar{position:fixed;inset:0 0 auto 0;height:64px;display:flex;align-items:center;gap:20px;padding:0 22px;z-index:10;
+    background:linear-gradient(180deg,#0a1210ee,#08100f66);border-bottom:1px solid #ffffff0d;backdrop-filter:blur(14px)}
+  .brand{display:flex;align-items:center;gap:9px;font-weight:720;letter-spacing:-.2px;font-size:17px}
+  .brand i{width:30px;height:30px;border-radius:9px;background:linear-gradient(150deg,#2e8c6c,#8ff0ca);
+    color:#06110d;display:grid;place-items:center;font-style:normal;font-size:15px;font-weight:750}
+  .brand small{font-size:8px;letter-spacing:1.7px;color:#6f887d;margin-left:3px;font-weight:700}
+  .search{display:flex;align-items:center;gap:8px;margin-left:auto;width:min(340px,34vw);
+    background:#ffffff0b;border:1px solid var(--glass-line);border-radius:10px;padding:9px 12px;color:#7e968b}
+  .search input{width:100%;border:0;outline:0;background:transparent;font-size:12px;color:var(--ink)}
+  .search input::placeholder{color:#6e857b}
+  .status{display:flex;align-items:center;gap:7px;font-size:11px;color:#9fb8ac;white-space:nowrap}
+  .status i{width:7px;height:7px;border-radius:50%;background:var(--mint);box-shadow:0 0 10px var(--mint)}
+  .avatar{width:32px;height:32px;border-radius:50%;background:#1b3a31;border:1px solid #2f5c4c;display:grid;place-items:center;font-size:12px;font-weight:700;color:var(--mint)}
+
+  /* 左轨 */
+  .rail{position:fixed;left:0;top:64px;bottom:0;width:64px;z-index:9;display:flex;flex-direction:column;align-items:center;
+    gap:10px;padding:20px 0;border-right:1px solid #ffffff0a;background:#091311aa}
+  .rail button{width:42px;height:42px;border-radius:12px;font-size:17px;display:grid;place-items:center;color:#7f978c}
+  .rail button:hover{background:#ffffff0d;color:var(--ink)}
+  .rail button.active{background:#173a30;color:var(--mint);box-shadow:inset 0 0 0 1px #2f6654}
+  .rail .gap{margin-top:auto}
+
+  /* 主舞台 */
+  .stage{position:absolute;inset:64px 0 0 64px;overflow:hidden;
+    background:radial-gradient(800px 600px at 42% 48%,#0f2a22 0%,#0a1613 46%,#08100f 80%)}
+  .stars{position:absolute;inset:0;pointer-events:none;
+    background-image:radial-gradient(#ffffff2a 1px,transparent 1px),radial-gradient(#ffffff18 1px,transparent 1px);
+    background-size:90px 90px,150px 150px;background-position:0 0,40px 60px;opacity:.5}
+  .graph{position:absolute;inset:0;width:100%;height:100%}
+  .graph path,.graph line{stroke:#2e5a4c;stroke-width:1.1;stroke-opacity:.55}
+  .gn{cursor:pointer}
+  .gn .halo{opacity:.18;filter:blur(6px)}
+  .gn .dot{stroke-width:1.6;transition:stroke-width .18s,filter .18s}
+  .gn:hover .dot{stroke-width:2.8}
+  .gn text{font-size:13px;fill:#a9c4b5;pointer-events:none;font-weight:500}
+  .gn.sel text{fill:#eafff4;font-weight:700}
+  .gn.sel .ring{opacity:1}
+  .gn .ring{opacity:0;fill:none;stroke:#8ff0ca;stroke-width:1.5;stroke-dasharray:4 4;transition:opacity .18s}
+  .pulse{animation:pulse 4s ease-in-out infinite}
+  @keyframes pulse{0%,100%{opacity:.35}50%{opacity:.85}}
+
+  /* HUD */
+  .hud{position:absolute;left:32px;top:26px;z-index:5;pointer-events:none;max-width:420px}
+  .hud .eye{font-size:10px;letter-spacing:2.2px;font-weight:700;color:#6e8a7e}
+  .hud h1{font-size:clamp(28px,3.2vw,42px);letter-spacing:-.8px;margin:8px 0 6px;font-weight:680}
+  .hud p{margin:0;font-size:12px;color:var(--mut);max-width:34ch}
+  .chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px;pointer-events:auto}
+  .chips a{display:flex;align-items:center;gap:7px;background:var(--glass);border:1px solid var(--glass-line);
+    padding:8px 12px;border-radius:10px;font-size:11px;color:#b5cbbe;backdrop-filter:blur(12px)}
+  .chips a b{color:#fff;font-size:14px;font-weight:650}
+  .chips a:hover{border-color:#2f6654}
+
+  /* 右侧玻璃面板 */
+  .panel{position:absolute;right:22px;top:24px;bottom:24px;width:min(400px,38vw);z-index:6;
+    background:var(--glass);border:1px solid var(--glass-line);border-radius:20px;backdrop-filter:blur(20px);
+    box-shadow:0 30px 80px #00000060;display:flex;flex-direction:column;overflow:hidden}
+  .panel-head{padding:18px 20px 12px;border-bottom:1px solid #ffffff0d}
+  .panel-head .row{display:flex;justify-content:space-between;align-items:center;gap:10px}
+  .panel-head h2{font-size:18px;margin:0;letter-spacing:-.3px}
+  .panel-head small{display:block;color:var(--mut);font-size:11px;margin-top:3px}
+  .panel-head .tag{font-size:10px;color:var(--mint);background:#173a30;padding:3px 8px;border-radius:999px;white-space:nowrap}
+  .panel-scroll{flex:1;overflow:auto;padding:8px 22px 24px}
+  .article h1{font-size:24px;letter-spacing:-.5px;margin:16px 0 6px}
+  .article h2{font-size:16px;margin:20px 0 6px}
+  .article h3{font-size:14px;margin:16px 0 4px}
+  .article p{font-size:13px;line-height:1.8;color:#b8cdc1;margin:9px 0}
+  .article ul{padding-left:20px;margin:8px 0}
+  .article li{font-size:13px;line-height:1.75;color:#b8cdc1;margin:4px 0}
+  .article blockquote{margin:14px 0;padding:7px 13px;border-left:2px solid var(--teal);background:#ffffff08;color:#9db7aa;border-radius:0 8px 8px 0}
+  .article code{background:#ffffff10;padding:1px 5px;border-radius:4px;font-size:11.5px}
+  .article .wikilink{color:var(--mint);border-bottom:1px dotted #6aa28f}
+  .article .wikilink:hover{color:#fff}
+  .meta{display:flex;gap:10px;font-size:10.5px;color:#6f8a7e;margin-top:2px}
+  .listrow{display:block;width:100%;text-align:left;padding:10px 11px;border-radius:10px;margin-bottom:4px;
+    background:#ffffff05;border:1px solid #ffffff08}
+  .listrow:hover{background:#ffffff0c;border-color:#2f6654}
+  .listrow b{display:block;font-size:13px;font-weight:600}
+  .listrow small{display:block;font-size:10.5px;color:#789285;margin-top:2px}
+  .empty{color:#6c867a;font-size:12px;padding:18px 4px}
+
+  /* 面板内表单 */
+  .fld{display:block;font-size:11px;color:#88a093;margin:12px 0}
+  .fld input,.fld select{display:block;width:100%;margin-top:6px;padding:9px 10px;border:1px solid #223f36;border-radius:9px;
+    background:#0b1714;font-size:12px;color:var(--ink)}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .chk{display:flex;align-items:center;gap:8px;font-size:11.5px;color:#93ab9e;margin:10px 0}
+  .chk input{width:14px;height:14px;accent-color:var(--teal)}
+  .btns{display:flex;gap:8px;margin-top:16px}
+  .primary{background:linear-gradient(135deg,#2d8a69,#63d9b4);color:#05130e;font-weight:700;padding:10px 15px}
+  .quiet{border:1px solid #264a3e;color:#a3bcae;padding:10px 14px}
+  .quiet:hover{background:#ffffff0a}
+  .infoRow{display:flex;justify-content:space-between;gap:10px;font-size:12px;padding:9px 0;border-bottom:1px dashed #1e352e}
+  .infoRow span:last-child{color:#c6dbd0}
+
+  .toast{position:fixed;top:76px;left:50%;transform:translateX(-50%) translateY(-8px);z-index:70;
+    background:#123128;border:1px solid #2f6654;color:#d9f5e8;font-size:12px;padding:9px 16px;border-radius:999px;
+    opacity:0;transition:opacity .2s,transform .2s;pointer-events:none}
+  .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+
+  @media(max-width:980px){
+    .panel{width:min(340px,44vw)}
+    .hud p{display:none}
+  }
+  @media(max-width:760px){
+    .rail{width:52px}
+    .rail button{width:36px;height:36px}
+    .stage{inset:64px 0 0 52px}
+    .search{width:auto;flex:1}
+    .panel{inset:auto 10px 10px 62px;width:auto;top:auto;height:52vh}
+    .hud{left:16px;top:16px}
+    .chips{display:none}
+    .demorib{left:62px}
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand"><i>◈</i> Memora <small>PLATFORM</small></div>
+  <label class="search"><span>⌕</span><input id="search" type="search" placeholder="搜索笔记：标题、路径或标签"></label>
+  <div class="status"><i></i> 运行中 · v0.11.2</div>
+  <div class="avatar">林</div>
+</header>
+
+<nav class="rail">
+  <button class="active" id="railGraph" title="知识星图">◈</button>
+  <button id="railList" title="笔记列">☰</button>
+  <button id="railSettings" title="空间设置">⚙</button>
+  <button id="railAdmin" title="平台管理">⚣</button>
+  <button class="gap" id="railback" title="返回总览" onclick="void 0">↩</button>
+</nav>
+
+<main class="stage">
+  <div class="stars"></div>
+  <svg class="graph" id="graph" viewBox="0 0 1000 700" preserveAspectRatio="xMidYMid meet"></svg>
+
+  <div class="hud">
+    <div class="eye">KNOWLEDGE CONSTELATION</div>
+    <h1>知识星图</h1>
+    <p>10 个示例节点，12 条真实双链。点一颗星，右侧展开它的笔记。</p>
+    <div class="chips">
+      <a href="#graph" onclick="return false"><b>128</b> 篇笔记</a>
+      <a href="#graph" onclick="return false"><b>96 / 128</b> 向量就绪</a>
+      <a href="#graph" onclick="return false"><b>24.6 MB</b> 占用</a>
+      <a href="#graph" onclick="return false"><b>hybrid</b> 检索模式</a>
+    </div>
+  </div>
+
+  <aside class="panel">
+    <div class="panel-head">
+      <div class="row"><h2 id="panelTitle">知识图谱设计笔记</h2><span class="tag" id="panelTag">设计</span></div>
+      <small id="panelSub">设计/知识图谱设计笔记.md</small>
+      <div class="meta" id="panelMeta"></div>
+    </div>
+    <div class="panel-scroll" id="panelBody"></div>
+  </aside>
+</main>
+
+<a class="demorib" href="index.html">← 总览 <b>方案 02 · 星图指挥舱</b></a>
+<div class="toast" id="toast"></div>
+
+<script src="assets/mock.js"></script>
+<script>
+(function () {
+  var M = window.MEMORA;
+  var selected = 'graph';
+  var mode = 'reader';
+
+  function q(id) { return document.querySelector('#' + id); }
+  function toast(msg) {
+    var t = q('toast'); t.textContent = msg; t.classList.add('show');
+    setTimeout(function () { t.classList.remove('show'); }, 2400);
+  }
+  function byId(id) { return M.notes.find(function (n) { return n.id === id; }); }
+
+  var POS = {
+    graph: [520, 340], links: [300, 180], embed: [760, 170], hybrid: [850, 370],
+    deploy: [250, 500], reading: [640, 545], inbox: [400, 520], permissions: [145, 340],
+    weekly: [480, 635], year: [800, 570]
+  };
+  var COLOR = {
+    graph: '#8ff0ca', links: '#9be37a', embed: '#7bb8ff', hybrid: '#ffc57d',
+    deploy: '#b9a1ff', reading: '#ff9b9b', inbox: '#c6a8ff', permissions: '#5fd6b4',
+    weekly: '#e7d27a', year: '#b8c8c0'
+  };
+
+  function drawGraph() {
+    var stars = '';
+    var seed = 7;
+    function rnd() { seed = (seed * 9301 + 49297) % 233280; return seed / 233280; }
+    for (var i = 0; i < 70; i++) {
+      var sx = 40 + rnd() * 920, sy = 30 + rnd() * 640, sr = rnd() < .2 ? 1.8 : 1;
+      stars += '<circle cx="' + sx.toFixed(1) + '" cy="' + sy.toFixed(1) + '" r="' + sr +
+        '" fill="#ffffff" opacity="' + (0.08 + rnd() * 0.18).toFixed(2) + '"/>';
+    }
+    var lines = M.edges.map(function (e) {
+      var a = POS[e[0]], b = POS[e[1]];
+      if (!a || !b) return '';
+      var mx = (a[0] + b[0]) / 2 + (b[1] - a[1]) * 0.08;
+      var my = (a[1] + b[1]) / 2 - (b[0] - a[0]) * 0.08;
+      return '<path d="M' + a[0] + ' ' + a[1] + ' Q' + mx.toFixed(0) + ' ' + my.toFixed(0) + ' ' + b[0] + ' ' + b[1] +
+        '" fill="none"/>';
+    }).join('');
+    var nodes = M.notes.map(function (n) {
+      var p = POS[n.id]; if (!p) return '';
+      var c = COLOR[n.id] || '#8ff0ca';
+      var r = n.id === 'graph' ? 26 : 15;
+      return '<g class="gn' + (n.id === selected ? ' sel' : '') + '" data-note="' + n.id + '">' +
+        '<circle class="halo pulse" cx="' + p[0] + '" cy="' + p[1] + '" r="' + (r + 12) + '" fill="' + c + '"/>' +
+        '<circle class="ring" cx="' + p[0] + '" cy="' + p[1] + '" r="' + (r + 7) + '"/>' +
+        '<circle class="dot" cx="' + p[0] + '" cy="' + p[1] + '" r="' + r + '" fill="' + c + '" fill-opacity=".86" stroke="#07120e"/>' +
+        '<text x="' + p[0] + '" y="' + (p[1] + r + 20) + '" text-anchor="middle">' + n.title + '</text></g>';
+    }).join('');
+    var svg = q('graph');
+    svg.innerHTML = stars + lines + nodes;
+    svg.querySelectorAll('.gn').forEach(function (g) {
+      g.onclick = function () { openReader(g.dataset.note); };
+    });
+  }
+
+  function markSelected(id) {
+    q('graph').querySelectorAll('.gn').forEach(function (g) {
+      g.classList.toggle('sel', g.dataset.note === id);
+    });
+  }
+
+  function setRail(active) {
+    ['railGraph', 'railList', 'railSettings', 'railAdmin'].forEach(function (id) {
+      q(id).classList.toggle('active', id === active);
+    });
+  }
+
+  /* 读一篇笔记 */
+  function openReader(id) {
+    var n = byId(id); if (!n) return;
+    selected = id; mode = 'reader';
+    markSelected(id);
+    setRail('railGraph');
+    q('panelTitle').textContent = n.title;
+    q('panelTag').textContent = n.tags.join(' · ');
+    q('panelSub').textContent = n.path;
+    q('panelMeta').innerHTML = '<span>更新于 ' + n.updated + '</span><span>' + n.words + ' 字</span>';
+    q('panelBody').innerHTML = M.md(n.content);
+    q('panelBody').querySelectorAll('a.wikilink').forEach(function (a) {
+      a.onclick = function (e) {
+        e.preventDefault();
+        var target = a.dataset.wiki;
+        var f = M.notes.find(function (x) {
+          return x.title === target || x.path.replace(/\.md$/, '') === target || x.id === target;
+        });
+        if (f) openReader(f.id); else toast('未解析的链接：' + target);
+      };
+    });
+  }
+
+  /* 列表面板 */
+  function openList(query) {
+    mode = 'list';
+    setRail('railList');
+    q('panelTitle').textContent = '笔记列';
+    q('panelTag').textContent = M.notes.length + ' 篇';
+    q('panelSub').textContent = '搜索“标题 / 路径 / 标签”，或点选一篇';
+    q('panelMeta').innerHTML = '';
+    var key = (query || '').trim().toLocaleLowerCase();
+    var hits = M.notes.filter(function (n) {
+      return !key || n.title.toLocaleLowerCase().indexOf(key) > -1 ||
+        n.path.toLocaleLowerCase().indexOf(key) > -1 ||
+        n.tags.join(' ').toLocaleLowerCase().indexOf(key) > -1;
+    });
+    var html = '<div style="display:flex;gap:8px;margin:6px 0 12px">' +
+      '<button class="primary" id="panelNew" style="padding:7px 12px;font-size:11.5px">＋ 新建笔记</button>' +
+      '<button class="quiet" id="panelGraph" style="padding:7px 12px;font-size:11.5px">回星图</button></div>';
+    html += hits.map(function (n) {
+      return '<button class="listrow" data-note="' + n.id + '"><b>' + n.title + '</b>' +
+        '<small>' + n.tags.join(' · ') + '　·　' + n.updated + '　·　' + n.words + ' 字</small></button>';
+    }).join('');
+    if (!hits.length) html = '<div class="empty">没有匹配的笔记。</div>' + html;
+    q('panelBody').innerHTML = html;
+    q('panelBody').querySelectorAll('.listrow').forEach(function (b) {
+      b.onclick = function () { openReader(b.dataset.note); };
+    });
+    var nb = q('panelNew'); if (nb) nb.onclick = function () { toast('新建入口 · 演示站不写入数据'); };
+    var gb = q('panelGraph'); if (gb) gb.onclick = function () { openReader('graph'); };
+  }
+
+  /* 设置面板 */
+  function openSettings() {
+    mode = 'settings';
+    setRail('railSettings');
+    q('panelTitle').textContent = '空间设置';
+    q('panelTag').textContent = '嵌入与检索';
+    q('panelSub').textContent = '配置 Basic Memory 的索引与搜索行为';
+    q('panelMeta').innerHTML = '';
+    q('panelBody').innerHTML =
+      '<label class="fld">服务商<select id="sProvider"><option>FastEmbed 本地模型</option><option>OpenAI 兼容 API</option></select></label>' +
+      '<label class="fld">模型<input id="sModel" value="BAAI/bge-small-en-v1.5"></label>' +
+      '<div class="grid2"><label class="fld">API 地址<input id="sBase" placeholder="可选"></label>' +
+      '<label class="fld">向量维度<input id="sDim" type="number" value="768"></label></div>' +
+      '<label class="fld">API Key<input id="sKey" type="password" placeholder="已保存（留空保留）"></label>' +
+      '<label class="chk"><input id="sClear" type="checkbox"> 清除已保存的 API Key</label>' +
+      '<div style="height:1px;background:#1c332c;margin:12px 0"></div>' +
+      '<div class="grid2">' +
+      '<label class="fld">搜索类型<select id="sSearch"><option>hybrid</option><option>text</option><option>vector</option></select></label>' +
+      '<label class="fld">返回结果数<input id="sK" type="number" value="12"></label>' +
+      '<label class="fld">最低相似度<input id="sMin" type="number" value="0.25" step="0.05"></label>' +
+      '<label class="fld">重排序候选<input id="sCand" type="number" value="24"></label></div>' +
+      '<label class="chk"><input id="sIndex" type="checkbox" checked> 自动索引文件变更</label>' +
+      '<label class="chk"><input id="sRerank" type="checkbox" checked> 启用结果重排序</label>' +
+      '<label class="chk"><input id="sReadonly" type="checkbox"> 只读模式</label>' +
+      '<div class="btns"><button class="quiet" id="sTest">测试嵌入连接</button>' +
+      '<button class="primary" id="sSave">保存设置</button></div>';
+    q('sTest').onclick = function () { toast('嵌入连接成功 · 384 维已就绪'); };
+    q('sSave').onclick = function () { toast('空间设置已保存'); openReader('graph'); };
+  }
+
+  /* 管理面板 */
+  function openAdmin() {
+    mode = 'admin';
+    setRail('railAdmin');
+    q('panelTitle').textContent = '平台管理';
+    q('panelTag').textContent = '管理员';
+    q('panelSub').textContent = '管理共享运行时 · 仅聚合计数';
+    q('panelMeta').innerHTML = '';
+    var inst = M.installation, met = M.metrics;
+    q('panelBody').innerHTML =
+      '<div class="infoRow"><span>已安装版本</span><span>v' + inst.version + '</span></div>' +
+      '<div class="infoRow"><span>最新可用</span><span style="color:var(--mint)">v' + inst.latest + ' · 已是最新</span></div>' +
+      '<div class="infoRow"><span>运行时环境</span><span>' + inst.runtime + '</span></div>' +
+      '<div class="infoRow"><span>上次升级</span><span>' + inst.updated + '</span></div>' +
+      '<div style="height:1px;background:#1c332c;margin:14px 0"></div>' +
+      '<div class="infoRow"><span>注册用户</span><span>' + met.users + ' 个</span></div>' +
+      '<div class="infoRow"><span>工作区</span><span>' + met.workspaces + ' 个</span></div>' +
+      '<div class="infoRow"><span>全部笔记</span><span>' + met.allNotes + ' 篇 · ' + met.allStorage + '</span></div>' +
+      '<div class="infoRow"><span>向量就绪度</span><span>' + met.vectorPct + '%</span></div>' +
+      '<p style="font-size:11px;color:var(--mut);line-height:1.6;margin-top:12px">管理员只能查看聚合统计，不能读取其他工作区的笔记正文。</p>' +
+      '<div class="btns"><button class="quiet" id="aCheck">检查版本</button>' +
+      '<button class="quiet" id="aUp">升级</button>' +
+      '<button class="primary" id="aInstall">安装 Basic Memory</button></div>';
+    q('aCheck').onclick = function () { toast('已是最新版本 v0.11.2'); };
+    q('aUp').onclick = function () { toast('演示站不执行真实升级'); };
+    q('aInstall').onclick = function () { toast('共享运行时已就绪'); };
+  }
+
+  /* 事件 */
+  q('railGraph').onclick = function () { openReader(selected || 'graph'); };
+  q('railList').onclick = function () { openList(''); };
+  q('railSettings').onclick = openSettings;
+  q('railAdmin').onclick = openAdmin;
+  q('search').addEventListener('input', function () { openList(q('search').value); });
+  q('search').addEventListener('focus', function () { if (mode !== 'list') openList(q('search').value); });
+  q('railback').onclick = function () { location.href = 'index.html'; };
+
+  drawGraph();
+  openReader('graph');
+}());
+</script>
+</body>
+</html>

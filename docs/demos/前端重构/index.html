@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Memora · 前端重构 10 方案总览</title>
+<style>
+  :root{
+    --ink:#1d2921; --muted:#6f7c72; --line:#dde2d8; --paper:#fffdf8; --base:#f1efe7;
+    --green:#2f6b49; --green-dark:#1f4c33; --mint:#e6efe6; --gold:#c79a4d; --rust:#b0563a;
+    --shadow:0 18px 50px #2432270f;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{margin:0;font-family:"Inter","PingFang SC","Microsoft YaHei",sans-serif;color:var(--ink);
+    background:var(--base);line-height:1.65;-webkit-font-smoothing:antialiased}
+  a{color:inherit;text-decoration:none}
+  .wrap{max-width:1240px;margin:0 auto;padding:0 28px}
+
+  /* 顶栏 */
+  .top{display:flex;justify-content:space-between;align-items:center;padding:22px 0}
+  .brand{display:flex;align-items:center;gap:9px;font-weight:750;letter-spacing:-.2px;font-size:17px}
+  .brand i{display:grid;place-items:center;width:30px;height:30px;border-radius:9px;
+    background:var(--green);color:#fff;font-style:normal;font-size:15px}
+  .top small{color:var(--muted);font-size:12px;letter-spacing:.4px}
+
+  /* 主视觉 */
+  .hero{position:relative;overflow:hidden;border-radius:28px;background:
+    radial-gradient(1100px 520px at 88% -10%,#dfeadd 0%,transparent 60%),
+    radial-gradient(900px 420px at -5% 110%,#f0e5cf 0%,transparent 62%),
+    var(--paper);
+    border:1px solid var(--line);padding:clamp(34px,5vw,68px);box-shadow:var(--shadow);margin-bottom:30px}
+  .hero .eyebrow{font-size:11px;font-weight:700;letter-spacing:2px;color:var(--green);display:flex;align-items:center;gap:10px}
+  .hero .eyebrow:before{content:"";width:26px;height:1px;background:var(--green)}
+  .hero h1{font-size:clamp(38px,5.4vw,66px);line-height:1.12;letter-spacing:-1.8px;margin:16px 0 14px;max-width:15em}
+  .hero h1 em{font-style:normal;color:var(--green);position:relative}
+  .hero h1 em:after{content:"";position:absolute;left:0;right:0;bottom:6px;height:10px;background:#cfe3cf;z-index:-1;border-radius:3px}
+  .hero p{font-size:16px;color:#4d5b50;max-width:60ch;margin:0 0 22px}
+  .chips{display:flex;flex-wrap:wrap;gap:9px}
+  .chips span{font-size:12px;font-weight:600;color:var(--green);background:#fff;border:1px solid #cfe0d1;
+    padding:7px 13px;border-radius:999px}
+  .hero-art{position:absolute;right:-20px;top:10px;width:300px;height:300px;opacity:.9;pointer-events:none}
+  .hero-art svg{width:100%;height:100%}
+  @media(max-width:900px){.hero-art{display:none}}
+
+  .sec-head{display:flex;align-items:baseline;justify-content:space-between;gap:20px;margin:34px 0 16px}
+  .sec-head h2{font-size:24px;letter-spacing:-.6px;margin:0}
+  .sec-head small{color:var(--muted);font-size:12px}
+
+  /* 方案网格 */
+  .grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px}
+  @media(max-width:1020px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+  @media(max-width:680px){.grid{grid-template-columns:1fr}}
+
+  .card{display:flex;flex-direction:column;background:var(--paper);border:1px solid var(--line);
+    border-radius:20px;overflow:hidden;box-shadow:0 6px 22px #24322708;transition:transform .22s,box-shadow .22s,border-color .22s}
+  .card:hover{transform:translateY(-4px);box-shadow:0 22px 44px #2432271c;border-color:#c6d6c7}
+  .thumb{position:relative;height:172px;overflow:hidden;border-bottom:1px solid var(--line)}
+  .thumb::after{content:"";position:absolute;inset:0;box-shadow:inset 0 -28px 33px -24px #00000020}
+  .thumb i{position:absolute;display:block}
+
+  /* 10 个缩略图形 */
+  .t1{background:#eff1e8}
+  .t1 i:nth-child(1){left:12px;top:12px;bottom:12px;width:44px;background:#2f6b49;border-radius:9px}
+  .t1 i:nth-child(2){left:76px;right:12px;top:12px;height:15px;background:#fff;border-radius:5px}
+  .t1 i:nth-child(3){left:76px;top:36px;width:115px;height:118px;background:#fff;border-radius:8px}
+  .t1 i:nth-child(4){left:203px;top:36px;right:12px;height:58px;background:#e6efe6;border-radius:8px}
+  .t1 i:nth-child(5){left:203px;top:104px;right:12px;height:50px;background:#fff;border-radius:8px}
+
+  .t2{background:linear-gradient(140deg,#0a1218,#12211d)}
+  .t2 i:nth-child(1){left:50%;top:54px;width:14px;height:14px;border-radius:50%;background:#8ff0ca;transform:translateX(-50%);box-shadow:0 0 22px #7ee8bf}
+  .t2 i:nth-child(2){left:23%;top:38px;width:9px;height:9px;border-radius:50%;background:#71c5ff;box-shadow:0 0 14px #67b6ff}
+  .t2 i:nth-child(3){left:72%;top:32px;width:8px;height:8px;border-radius:50%;background:#ffb571;box-shadow:0 0 14px #ffb571}
+  .t2 i:nth-child(4){left:32%;top:112px;width:8px;height:8px;border-radius:50%;background:#8ff0ca}
+  .t2 i:nth-child(5){left:70%;top:108px;width:10px;height:10px;border-radius:50%;background:#b499ff;box-shadow:0 0 14px #b499ff}
+  .t2 i:nth-child(6){left:64px;top:14px;right:64px;height:18px;border-radius:9px;background:#ffffff1a;border:1px solid #ffffff22}
+  .t2 i:nth-child(7){inset:auto 20px 16px auto;width:150px;height:64px;border-radius:10px;background:#ffffff12;border:1px solid #ffffff20}
+
+  .t3{background:#f7f8fa}
+  .t3 i:nth-child(1){left:0;top:0;bottom:0;width:34px;background:#e8ecf4}
+  .t3 i:nth-child(2){left:46px;top:14px;right:14px;height:16px;background:#fff;border:1px solid #dfe4ee;border-radius:5px}
+  .t3 i:nth-child(3){left:46px;top:42px;width:150px;bottom:14px;background:#fff;border:1px solid #dfe4ee;border-radius:8px}
+  .t3 i:nth-child(4){left:210px;top:42px;right:14px;bottom:14px;background:#2f4d8a;border-radius:8px;opacity:.92}
+
+  .t4{background:#f4f1e8}
+  .t4{background-image:radial-gradient(#cdc7b8 1px,transparent 1px);background-size:16px 16px}
+  .t4 i{border-radius:8px;background:#fffdf7;border:1px solid #d8d2c2;box-shadow:0 4px 10px #00000012}
+  .t4 i:nth-child(1){left:26px;top:24px;width:104px;height:58px;transform:rotate(-2deg)}
+  .t4 i:nth-child(2){left:150px;top:36px;width:112px;height:62px;background:#e9f0e5;transform:rotate(2deg)}
+  .t4 i:nth-child(3){left:70px;top:100px;width:104px;height:48px;transform:rotate(1deg)}
+  .t4 i:nth-child(4){left:196px;top:104px;width:96px;height:54px;background:#f3ead8;transform:rotate(-2deg)}
+
+  .t5{background:#fbf7ef}
+  .t5 i:nth-child(1){left:120px;top:0;bottom:0;width:2px;background:#e3d8c4}
+  .t5 i:nth-child(2){left:113px;top:26px;width:16px;height:16px;border-radius:50%;background:#c86f3d;box-shadow:0 0 0 4px #fbf7ef}
+  .t5 i:nth-child(3){left:146px;top:18px;right:24px;height:30px;background:#fff;border:1px solid #eee2cf;border-radius:7px}
+  .t5 i:nth-child(4){left:113px;top:72px;width:16px;height:16px;border-radius:50%;background:#e3d8c4;box-shadow:0 0 0 4px #fbf7ef}
+  .t5 i:nth-child(5){left:146px;top:64px;width:120px;height:42px;background:#fff;border:1px solid #eee2cf;border-radius:7px}
+  .t5 i:nth-child(6){left:113px;top:128px;width:13px;height:13px;border-radius:50%;background:#e3d8c4;box-shadow:0 0 0 4px #fbf7ef}
+  .t5 i:nth-child(7){left:146px;top:118px;right:66px;height:34px;background:#fff;border:1px solid #eee2cf;border-radius:7px}
+
+  .t6{background:#eceff3}
+  .t6 i:nth-child(1){left:0;top:0;bottom:0;width:40px;background:#1f2430}
+  .t6 i:nth-child(2){left:80px;top:36px;right:80px;height:26px;background:#fff;border-radius:9px;border:1px solid #d4d9e3;box-shadow:0 8px 24px #00000018}
+  .t6 i:nth-child(3){left:80px;top:68px;right:80px;height:66px;background:#fff;border-radius:9px;border:1px solid #d4d9e3}
+  .t6 i:nth-child(4){left:98px;top:82px;right:98px;height:7px;border-radius:4px;background:#e2e7f0}
+  .t6 i:nth-child(5){left:98px;top:102px;width:120px;height:7px;border-radius:4px;background:#c9d3e6}
+
+  .t7{background:#f2efe9}
+  .t7{display:flex;gap:8px;padding:16px;align-items:flex-start}
+  .t7 i{position:relative;flex:1;border-radius:8px;background:#fff;border:1px solid #e0dbd0}
+  .t7 i:nth-child(1){height:96px}
+  .t7 i:nth-child(2){height:132px;margin-top:-8px;background:#e6efe4}
+  .t7 i:nth-child(3){height:112px;margin-top:10px}
+  .t7 i:nth-child(4){height:84px}
+  .t7 i:before{content:"";display:block;height:26px;border-radius:7px 7px 0 0;background:#c8d8c6}
+  .t7 i:nth-child(2):before{background:#2f6b49}
+  .t7 i:nth-child(3):before{background:#d9c39b}
+  .t7 i:nth-child(4):before{background:#b8c6d9}
+
+  .t8{background:#0c1310}
+  .t8 i:nth-child(1){left:16px;top:18px;width:78px;height:46px;border-radius:7px;background:#15302a;border:1px solid #1f4a3e}
+  .t8 i:nth-child(2){left:104px;top:18px;width:78px;height:46px;border-radius:7px;background:#123026;border:1px solid #1f4a3e}
+  .t8 i:nth-child(3){left:192px;top:18px;right:16px;height:46px;border-radius:7px;background:#142a2f;border:1px solid #1f4a3e}
+  .t8 i:nth-child(4){left:16px;top:78px;right:16px;bottom:16px;border-radius:7px;background:#101d19;border:1px solid #1c3a32}
+  .t8 i:nth-child(5){left:30px;bottom:30px;width:120px;height:30px;border-radius:4px;background:linear-gradient(90deg,#2fd4a0,#2f8f74 70%,transparent)}
+
+  .t9{background:linear-gradient(150deg,#dfe9dd,#cfe0d2);display:grid;place-items:center}
+  .t9 i:nth-child(1){position:relative;width:76px;height:142px;border-radius:14px;background:#fff;border:4px solid #23322b;box-shadow:0 10px 24px #00000022}
+  .t9 i:nth-child(2){position:absolute;left:14px;right:14px;top:20px;height:8px;border-radius:4px;background:#cfe0d1}
+  .t9 i:nth-child(3){position:absolute;left:12px;right:12px;top:38px;height:38px;border-radius:6px;background:#e6efe6}
+  .t9 i:nth-child(4){position:absolute;left:12px;right:12px;top:84px;height:22px;border-radius:5px;background:#f1f3ee}
+  .t9 i:nth-child(5){position:absolute;left:10px;right:10px;bottom:10px;height:15px;border-radius:5px;background:#23322b}
+
+  .t10{background:#f0eef5}
+  .t10 i{border-radius:8px;background:#fff;border:1px solid #ddd8e8}
+  .t10 i:nth-child(1){left:14px;top:14px;right:14px;height:18px}
+  .t10 i:nth-child(2){left:14px;top:42px;width:72px;height:46px;background:#e7e1f5}
+  .t10 i:nth-child(3){left:94px;top:42px;width:72px;height:46px}
+  .t10 i:nth-child(4){left:174px;top:42px;right:14px;height:46px;background:#f7eddf}
+  .t10 i:nth-child(5){left:14px;top:98px;width:124px;bottom:14px}
+  .t10 i:nth-child(6){left:146px;top:98px;right:14px;bottom:14px;background:#e7e1f5}
+
+  .card-body{padding:18px 20px 20px;display:flex;flex-direction:column;flex:1}
+  .card-top{display:flex;align-items:center;gap:10px;margin-bottom:4px}
+  .num{font-size:11px;font-weight:750;color:var(--green);letter-spacing:1px;background:var(--mint);
+    padding:3px 8px;border-radius:6px}
+  .card-top small{color:var(--muted);font-size:11px}
+  .card h3{font-size:19px;letter-spacing:-.3px;margin:4px 0 6px}
+  .card p{font-size:13px;color:#5b695f;margin:0 0 16px;flex:1}
+  .card-foot{display:flex;transform:translateY(0);align-items:center;justify-content:space-between;gap:10px}
+  .tags{display:flex;flex-wrap:wrap;gap:6px}
+  .tags span{font-size:10px;color:var(--muted);background:#f3f4ee;padding:3px 8px;border-radius:999px}
+  .open{font-size:12px;font-weight:700;color:#fff;background:var(--green);padding:8px 13px;border-radius:9px;
+    white-space:nowrap;transition:background .18s}
+  .card:hover .open{background:var(--green-dark)}
+
+  /* 原则 */
+  .principles{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px;margin-top:10px}
+  @media(max-width:920px){.principles{grid-template-columns:repeat(2,minmax(0,1fr))}}
+  @media(max-width:520px){.principles{grid-template-columns:1fr}}
+  .pr{background:var(--paper);border:1px solid var(--line);border-radius:16px;padding:20px}
+  .pr b{display:grid;place-items:center;width:36px;height:36px;border-radius:10px;background:var(--mint);
+    color:var(--green);font-size:16px;margin-bottom:12px}
+  .pr h4{margin:0 0 5px;font-size:14px}
+  .pr p{margin:0;font-size:12px;color:var(--muted)}
+
+  .foot{margin:44px 0 0;padding:26px 0 40px;border-top:1px solid var(--line);
+    display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;color:var(--muted);font-size:12px}
+  .foot b{color:var(--ink)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <div class="brand"><i>◈</i> Memora <small>Basic Memory Platform</small></div>
+    <small>前端重构 · 设计提案 · 2026.12</small>
+  </div>
+
+  <section class="hero">
+    <svg class="hero-art" viewBox="0 0 300 300" aria-hidden="true">
+      <defs>
+        <radialGradient id="hfade"><stop offset="0" stop-color="#2f6b49" stop-opacity=".22"/><stop offset="1" stop-color="#2f6b49" stop-opacity="0"/></radialGradient>
+      </defs>
+      <circle cx="210" cy="120" r="130" fill="url(#hfade)"/>
+      <g stroke="#2f6b49" stroke-opacity=".32" stroke-width="1.2">
+        <line x1="210" y1="120" x2="120" y2="60"/>
+        <line x1="210" y1="120" x2="262" y2="190"/>
+        <line x1="210" y1="120" x2="150" y2="200"/>
+        <line x1="120" y1="60" x2="56" y2="112"/>
+      </g>
+      <circle cx="210" cy="120" r="20" fill="#2f6b49"/>
+      <circle cx="120" cy="60" r="10" fill="#7ba88a"/>
+      <circle cx="262" cy="190" r="12" fill="#c79a4d"/>
+      <circle cx="150" cy="200" r="8" fill="#7ba88a"/>
+      <circle cx="56" cy="112" r="7" fill="#b0563a"/>
+    </svg>
+    <div class="eyebrow">MEMORA · FRONTEND REDESIGN</div>
+    <h1>十个入口，<br>走向同一座<em>知识库</em>。</h1>
+    <p>面向 Basic Memory 平台的一次完整前端重构提案：从知识图谱、笔记阅读到嵌入设置与平台管理，十个气质不同的设计方向都做成了可点击、可搜索、可切换的交互演示。</p>
+    <div class="chips">
+      <span>🪞 10 个独立方案</span>
+      <span>🖲 纯静态 · 可离线打开</span>
+      <span>🕸 真实文案与 Mock 数据</span>
+      <span>🖴 桌面 / 窄屏适配</span>
+    </div>
+  </section>
+
+  <div class="sec-head">
+    <h2>十个方案</h2>
+    <small>点击任一卡片进入该方案的单页交互演示</small>
+  </div>
+
+  <section class="grid">
+    <a class="card" href="方案01-墨绿书斋.html">
+      <div class="thumb t1"><i></i><i></i><i></i><i></i><i></i></div>
+      <div class="card-body">
+        <div class="card-top"><span class="num">01</span><small>书房 · 沉着</small></div>
+        <h3>墨绿书斋</h3>
+        <p>暖纸底色 + 墨绿主色，左侧书斋导航、中间笔记列、右侧阅读长文。把“知识库”做回安静的书房，图谱是藏在文首的一张星图。</p>
+        <div class="card-foot"><div class="tags"><span>阅读优先</span><span>含登录页</span><span>最耐看</span></div><span class="open">查看 →</span></div>
+      </div>
+    </a>
+
+    <a class="card" href="方案02-星图指挥舱.html">
+      <div class="thumb t2"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+      <div class="card-body">
+        <div class="card-top"><span class="num">02</span><small>星图 · 沉浸</small></div>
+        <h3>星图指挥舱</h3>
+        <p>深空底色，让知识图谱成为全屏主角。节点自带柔光，点中后在右侧浮出玻璃纸片读笔记，底部一列细导航。是“图谱即入口”的极端表达。</p>
+        <div class="card-foot"><div class="tags"><span>图谱优先</span><span>暗色</span><span>气质最强</span></div><span class="open">查看 →</span></div>
+      </div>
+    </a>
+
+    <a class="card" href="方案03-双栏主从.html">
+      <div class="thumb t3"><i></i><i></i><i></i><i></i></div>
+      <div class="card-body">
+        <div class="card-top"><span class="num">03</span><small>工具 · 利落</small></div>
+        <h3>双栏主从</h3>
+        <p>极窄图标轨 + 主从双栏的书签式阅读。钴蓝点缀，分隔干净如调试器，搜索和列表都在一屏内。适合长时间高密度使用的重度用户。</p>
+        <div class="card-foot"><div class="tags"><span>效率优先</span><span>浅色</span><span>好上手</span></div><span class="open">查看 →</span></div>
+      </div>
+    </a>
+
+    <a class="card" href="方案04-磁贴画布.html">
+      <div class="thumb t4"><i></i><i></i><i></i><i></i></div>
+      <div class="card-body">
+        <div class="card-top"><span class="num">04</span><small>画布 · 空间</small></div>
+        <h3>磁贴画布</h3>
+        <p>点阵底上是一张无边的磁贴画布，笔记是会自己越界的便签卡片，拖拽即挪位，真实连边随卡片走。把知识空间当成可以“摆”的桌面。</p>
+        <div class="card-foot"><div class="tags"><span>空间记忆</span><span>可拖拽</span><span>好玩</span></div><span class="open">查看 →</span></div>
+      </div>
+    </a>
+
+    <a class="card" href="方案05-时间轴叙事.html">
+      <div class="thumb t5"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+      <div class="card-body">
+        <div class="card-top"><span class="num">05</span><small>日志 · 温度</small></div>
+        <h3>时间轴叙事</h3>
+        <p>把工作区读成一条流水：今天写了什么、索引了什么、改了什么，都顺着中轴排下来。顶部一句“今天想记点什么？”的收件条，适合日记型知识者。</p>
+        <div class="card-foot"><div class="tags"><span>记录优先</span><span>暖色</span><span>有温度</span></div><span class="open">查看 →</span></div>
+      </div>
+    </a>
+
+    <a class="card" href="方案06-命令面板.html">
+      <div class="thumb t6"><i></i><i></i><i></i><i></i><i></i></div>
+      <div class="card-body">
+        <div class="card-top"><span class="num">06</span><small>命令 · 键盘</small></div>
+        <h3>命令面板</h3>
+        <p>键盘党向：整个应用收进一个居中的命令框，搜笔记、开设置、新建、刷新全在同一处完成。真支持 ↑↓ 选、回车开。背下来就不想放下手。</p>
+        <div class="card-foot"><div class="tags"><span>键盘优先</span><span>极简</span><span>高级用户</span></div><span class="open">查看 →</span></div>
+      </div>
+    </a>
+
+    <a class="card" href="方案07-卡片瀑布.html">
+      <div class="thumb t7"><i></i><i></i><i></i><i></i></div>
+      <div class="card-body">
+        <div class="card-top"><span class="num">07</span><small>卡片 · 浏览</small></div>
+        <h3>卡片瀑布</h3>
+        <p>每篇笔记是一张有封色、有标签、有摘要的卡片，瀑布式排下去。标签即筛选，点开有轻阅读弹层。适合笔记很多、但只想“扫一眼”的场景。</p>
+        <div class="card-foot"><div class="tags"><span>浏览优先</span><span>标签筛选</span><span>轻快</span></div><span class="open">查看 →</span></div>
+      </div>
+    </a>
+
+    <a class="card" href="方案08-数据墙.html">
+      <div class="thumb t8"><i></i><i></i><i></i><i></i><i></i></div>
+      <div class="card-body">
+        <div class="card-top"><span class="num">08</span><small>机房 · 数据</small></div>
+        <h3>数据墙</h3>
+        <p>黑色仪表盘 + 荧光绿数据：大字指标、向量就绪度进度条、平台聚合统计与运行时安装/升级。管理员打开就有“整套系统尽在眼底”的安全感。</p>
+        <div class="card-foot"><div class="tags"><span>管理员向</span><span>暗色</span><span>数据感</span></div><span class="open">查看 →</span></div>
+      </div>
+    </a>
+
+    <a class="card" href="方案09-移动优先.html">
+      <div class="thumb t9"><i></i><i></i><i></i><i></i><i></i></div>
+      <div class="card-body">
+        <div class="card-top"><span class="num">09</span><small>移动 · 随手</small></div>
+        <h3>移动优先</h3>
+        <p>先把手机上的三件事做好：搜、读、记。页面中央是一台可交互的手机模型（带底部四栏切换），旁边摆上桌面端怎么“摊开”的说明与适配示范。</p>
+        <div class="card-foot"><div class="tags"><span>手机优先</span><span>信息极简</span><span>含适配对照</span></div><span class="open">查看 →</span></div>
+      </div>
+    </a>
+
+    <a class="card" href="方案10-可配置驾驶舱.html">
+      <div class="thumb t10"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+      <div class="card-body">
+        <div class="card-top"><span class="num">10</span><small>驾驶 · 个性</small></div>
+        <h3>可配置驾驶舱</h3>
+        <p>把工作区拆成可开关的“舱块”：指标、图谱、笔记、阅读、快速记录、设置摘要、管理条。点“编辑布局”就能逐个藏起/放回，每人一台自己的驾驶舱。</p>
+        <div class="card-foot"><div class="tags"><span>个性化</span><span>布局编排</span><span>可交互编辑</span></div><span class="open">查看 →</span></div>
+      </div>
+    </a>
+  </section>
+
+  <div class="sec-head">
+    <h2>四条共同原则</h2>
+    <small>十个方案共用同一份交互与文案基线</small>
+  </div>
+  <section class="principles">
+    <div class="pr"><b>⌘</b><h4>知识优先</h4><p>无论什么外观，进入工作区第一屏都能搜索、能读到笔记、能看到自己的知识规模。</p></div>
+    <div class="pr"><b>◈</b><h4>数据自持</h4><p>所有设计只呈现聚合计数与自己的内容；管理员的概览永远看不到他人笔记正文。</p></div>
+    <div class="pr"><b>⚙</b><h4>设置可降噪</h4><p>嵌入模型、检索、重排序这些重参数收进侧面板分節展示，不把第一屏变成表单。</p></div>
+    <div class="pr"><b>↻</b><h4>一屏一主事</h4><p>每个方案的视觉重心只给一件事：读、看图谱、扫卡片、或管系统。不挤也不空。</p></div>
+  </section>
+
+  <div class="foot">
+    <div><b>Memora 前端重构 · 10 方案演示站</b> —— 本页仅为设计提案的静态交互演示，全部数据为本地 Mock，不写入真实工作区。</div>
+    <div>总览 / 方案 01–10 · 2026.12</div>
+  </div>
+</div>
+</body>
+</html>

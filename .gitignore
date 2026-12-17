@@ -9,3 +9,9 @@ platform-data/
 frontend/node_modules/
 frontend/dist/
 frontend/tsconfig.tsbuildinfo
+
+.env
+.python/
+
+# 本机 Basic Memory 配置（含绝对路径与本机专属标识）
+bm-config/

@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>方案 10 · 可配置驾驶舱 · Memora 前端重构</title>
+<style>
+  :root{
+    --ink:#28243a; --mut:#807c94; --line:#e5e1ee; --paper:#fffefd; --base:#f1eff6;
+    --violet:#6b5bd6; --violet-d:#5142b8; --soft:#eeeafb; --amber:#c98a3c; --green:#2f7a57;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;font-family:"Inter","PingFang SC","Microsoft YaHei",sans-serif;color:var(--ink);
+    background:var(--base);line-height:1.6}
+  button,input,select,textareaa{font:inherit;color:inherit}
+  button{cursor:pointer;border:1px solid transparent;background:transparent;border-radius:9px;padding:8px 12px;transition:background .16s,border-color .16s}
+  a{color:inherit;text-decoration:none}
+  [hidden]{display:none!important}
+  ::-webkit-scrollbar{width:6px}
+  ::-webkit-scrollbar-thumb{background:#d9d4e8;border-radius:3px}
+
+  .demorib{position:fixed;left:18px;bottom:16px;z-index:50;font-size:11px;font-weight:600;color:#6f6a87;
+    background:#fffefdee;border:1px solid var(--line);padding:7px 12px;border-radius:999px}
+  .demorib b{color:var(--violet);font-weight:600}
+
+  .topbar{position:sticky;top:0;z-index:20;height:58px;display:flex;align-items:center;gap:16px;padding:0 clamp(20px,3.2vw,42px);
+    background:#fbfafdf2;border-bottom:1px solid var(--line);backdrop-filter:blur(12px)}
+  .brand{display:flex;align-items:center;gap:9px;font-size:17px;font-weight:730;letter-spacing:-.2px}
+  .brand i{width:29px;height:29px;border-radius:9px;background:var(--violet);color:#fff;display:grid;place-items:center;
+    font-style:normal;font-size:14px}
+  .crumb{font-size:11px;color:var(--mut);border-left:1px solid var(--line);padding-left:14px;margin-left:2px}
+  .crumb b{color:#4f4a63;font-weight:600}
+  .tactic{margin-left:auto;display:flex;align-items:center;gap:8px}
+  .tactic button{font-size:11.5px;border:1px solid var(--line);background:#fff;padding:7px 12px;color:#55506c}
+  .tactic button:hover{border-color:#bfb5e8}
+  .tactic button.editing{background:var(--violet);color:#fff;border-color:var(--violet);font-weight:650}
+  .ava{width:30px;height:30px;border-radius:50%;background:var(--soft);color:var(--violet);display:grid;place-items:center;
+    font-size:11.5px;font-weight:700}
+
+  main{max-width:1340px;margin:0 auto;padding:28px clamp(16px,3.2vw,42px) 70px}
+  .head{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;margin-bottom:16px}
+  .eye{font-size:10px;letter-spacing:1.7px;font-weight:700;color:#9a95af}
+  .head h1{font-size:28px;letter-spacing:-.6px;margin:5px 0 0}
+  .head p{margin:0;font-size:12px;color:var(--mut);text-align:right}
+
+  .grid{display:grid;grid-template-columns:repeat(12,1fr);gap:14px;align-items:stretch}
+  .w{background:var(--paper);border:1px solid var(--line);border-radius:16px;padding:16px 17px;display:flex;flex-direction:column;
+    min-width:0;box-shadow:0 4px 16px #2c24460a;position:relative}
+  .w-foot{grid-column:span 12}
+  .w-metrics{grid-column:span 12;padding:0;overflow:hidden;display:grid;grid-template-columns:repeat(4,1fr)}
+  .w-metrics .mcell{padding:15px 19px;border-right:1px solid var(--line)}
+  .w-metrics .mcell:last-child{border-right:0}
+  .mcell small{display:flex;align-items:center;gap:7px;font-size:10.5px;color:var(--mut)}
+  .mcell small i{width:7px;height:7px;border-radius:2px;display:block}
+  .mcell b{display:block;font-size:24px;letter-spacing:-.5px;margin-top:5px;font-weight:680}
+  .mcell b em{font-style:normal;font-size:11px;color:var(--mut);font-weight:500;margin-left:3px}
+  .w-graph{grid-column:span 5}
+  .w-notes{grid-column:span 3}
+  .w-reader{grid-column:span 4}
+  .w-capture{grid-column:span 4}
+  .w-settings{grid-column:span 4}
+  .w-admin{grid-column:span 4}
+
+  .whead{display:flex;align-items:center;gap:8px;margin-bottom:11px;flex:none}
+  .whead .grip{color:#c5c0d8;font-size:12px;letter-spacing:-1px;user-select:none}
+  .whead h2{font-size:14px;margin:0;letter-spacing:-.1px;flex:1}
+  .whead small{font-size:10px;color:var(--mut)}
+  .whead .editx{display:none;font-size:10.5px;border:1px dashed #b9b0da;color:#756d96;padding:2px 8px;border-radius:999px}
+  .grid.editing .w{outline:1.5px dashed #b7addf;outline-offset:3px}
+  .grid.editing .whead .editx{display:inline-block}
+  .grid.editing .whead .editx:hover{background:#eeeafb}
+  .grid.editing .w-capture textareaa,.grid.editing .w-notes input{pointer-events:none}
+
+  /* 图谱 */
+  .gwrap{flex:1;min-height:250px;background:radial-gradient(ellipse at 50% 45%,#fff,#f8f6fd 80%);
+    border:1px solid #edeaf5;border-radius:12px;overflow:hidden}
+  .gwrap svg{width:100%;height:100%}
+  .gwrap line{stroke:#cfc9e4;stroke-width:1.1}
+  .gwrap .gn{cursor:pointer}
+  .gwrap .gn circle{fill:#e6e1f8;stroke:#9f93d6;stroke-width:1.3}
+  .gwrap .gn:hover circle{fill:#cfc5f2}
+  .gwrap .gn.sel circle{fill:var(--violet);stroke:var(--violet)}
+  .gwrap .gn.sel text{fill:#fff}
+  .gwrap .gn text{font-size:8.5px;fill:#5d5778;pointer-events:none}
+
+  /* 笔记列 */
+  .nsearch{display:flex;align-items:center;gap:7px;background:#f7f5fc;border:1px solid var(--line);border-radius:9px;
+    padding:6px 10px;color:#9d98b0;margin-bottom:8px;flex:none}
+  .nsearch input{flex:1;border:0;outline:0;background:transparent;font-size:11.5px;color:var(--ink)}
+  .nlist{flex:1;overflow:auto;display:grid;gap:2px;align-content:start}
+  .nlist button{text-align:left;padding:8px 9px;border-radius:8px;display:block;width:100%}
+  .nlist button:hover{background:#f7f5fc}
+  .nlist button.sel{background:var(--soft)}
+  .nlist b{display:block;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .nlist small{font-size:9.5px;color:#9a95ad}
+  .nlist .tg{color:#756d96}
+
+  /* 阅读 */
+  .rhead{display:flex;align-items:center;gap:7px;margin-bottom:5px;flex-wrap:wrap}
+  .rhead .tg{font-size:9.5px;background:var(--soft);color:var(--violet-d);padding:2px 7px;border-radius:999px}
+  .rhead .meta{font-size:9.5px;color:var(--mut)}
+  .rbody{flex:1;overflow:auto;border-top:1px solid #f0eef7;padding-top:8px}
+  .article h1{font-size:19px;margin:4px 0 5px;letter-spacing:-.3px}
+  .article h2{font-size:14.5px;margin:16px 0 4px}
+  .article p{font-size:12px;line-height:1.8;color:#48445f;margin:7px 0}
+  .article ul{padding-left:18px;margin:6px 0}
+  .article li{font-size:12px;line-height:1.7;color:#48445f;margin:3px 0}
+  .article blockquote{margin:11px 0;padding:6px 11px;border-left:2px solid #c3b9ea;background:#f7f4fd;color:#6f6a87;border-radius:0 7px 7px 0}
+  .article code{background:#f1eef9;padding:1px 4px;border-radius:3px;font-size:10.5px}
+  .article .wikilink{color:var(--violet-d);border-bottom:1px solid #c2b8ea}
+  .article .wikilink:hover{background:var(--soft)}
+
+  /* 快速记录 */
+  .w-capture textareaa{width:100%;flex:1;min-height:74px;resize:none;border:1px solid var(--line);border-radius:10px;
+    background:#fbfafe;padding:10px 12px;font-size:12px;line-height:1.6;outline:0}
+  .w-capture .row{display:flex;align-items:center;gap:8px;margin-top:10px}
+  .w-capture .row span{font-size:10px;color:var(--mut);margin-right:auto}
+  .w-capture .row button{background:var(--violet);color:#fff;font-size:11.5px;font-weight:650;padding:8px 13px}
+
+  /* 设置摘要 */
+  .sinfo{display:grid;gap:1px;flex:1}
+  .srow{display:flex;justify-content:space-between;gap:8px;font-size:11.5px;color:#6e6a84;padding:6px 2px;border-bottom:1px dashed #eeeaf5}
+  .srow:last-child{border:0}
+  .srow b{color:#3e3a54;font-weight:600;text-align:right}
+  .srow b.good{color:var(--green)}
+  .wbtn{margin-top:10px;border:1px solid var(--line);background:#fff;font-size:11.5px;padding:7px 11px;align-self:flex-start}
+  .wbtn:hover{border-color:#bfb5e8;background:#faf9fe}
+  .abtns{display:flex;gap:7px;flex-wrap:wrap;margin-top:10px}
+  .abtns button{font-size:11.5px;border:1px solid var(--line);background:#fff;padding:6px 10px}
+  .abtns button.pri{background:var(--violet);color:#fff;border-color:var(--violet);font-weight:650}
+
+  /* 隐藏托盘 */
+  .tray{margin-top:14px;background:#faf9fd;border:1px dashed #c9c1e6;border-radius:14px;padding:12px 15px;
+    display:flex;align-items:center;gap:9px;flex-wrap:wrap;min-height:48px}
+  .tray small{font-size:10px;letter-spacing:1.2px;font-weight:700;color:#9a95af;margin-right:4px}
+  .tray button{font-size:11px;border:1px solid #cfc8e8;background:#fff;padding:5px 10px;border-radius:999px;color:#5a5476}
+  .tray button:hover{background:var(--soft);border-color:#b7addf}
+  .tray .empty{font-size:11px;color:#a7a2ba}
+
+  /* 设置 / 管理弹层 */
+  .scherm{position:fixed;inset:0;z-index:40;background:#28243a44;backdrop-filter:blur(4px);display:grid;place-items:center;padding:20px}
+  .modal{width:min(600px,100%);max-height:86vh;overflow:auto;background:#fffefd;border-radius:16px;
+    box-shadow:0 30px 80px #28243a3d;padding:24px 26px}
+  .modal-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:4px}
+  .modal-head h2{margin:0;font-size:19px}
+  .modal-head small{display:block;font-size:11px;color:var(--mut);margin-top:3px}
+  .modal-head button{font-size:12px;color:var(--mut);padding:5px 8px}
+  .mgrid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .fld{display:block;font-size:11.5px;color:#65617c;margin:12px 0}
+  .fld input,.fld select{display:block;width:100%;margin-top:5px;padding:9px 10px;border:1px solid var(--line);border-radius:8px;background:#fbfafe}
+  .chk{display:flex;align-items:center;gap:8px;font-size:12px;color:#65617c;margin:10px 0}
+  .chk input{width:14px;height:14px;accent-color:var(--violet)}
+  .mfoot{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
+  .mfoot .quiet{border:1px solid var(--line);background:#fff;font-size:12px}
+  .mfoot .pri{background:var(--violet);color:#fff;font-size:12px;font-weight:600}
+
+  .toast{position:fixed;bottom:28px;left:50%;transform:translateX(-50%) translateY(8px);z-index:60;
+    background:#2c2740;color:#fff;font-size:12px;padding:9px 16px;border-radius:999px;opacity:0;
+    transition:opacity .2s,transform .2s;pointer-events:none}
+  .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+
+  @media(max-width:1060px){
+    .w-graph{grid-column:span 12}
+    .w-notes{grid-column:span 5}
+    .w-reader{grid-column:span 7}
+    .w-capture,.w-settings{grid-column:span 6}
+    .w-admin{grid-column:span 12}
+    .w-metrics{grid-template-columns:repeat(2,1fr)}
+    .w-metrics .mcell:nth-child(2){border-right:0}
+    .w-metrics .mcell:nth-child(3),.w-metrics .mcell:nth-child(4){border-top:1px solid var(--line)}
+  }
+  @media(max-width:700px){
+    .tactic button span.lbl{display:none}
+    .crumb{display:none}
+    .w-notes,.w-reader,.w-capture,.w-settings{grid-column:span 12}
+    .head{flex-wrap:wrap}
+    .head p{text-align:left}
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand"><i>◈</i> Memora</div>
+  <div class="crumb"><b>个人工作区</b> / 驾驶舱</div>
+  <div class="tactic">
+    <button id="editBtn"><span class="lbl">⌘ 编辑布局</span></button>
+    <button id="resetBtn" title="恢复全部舱块"><span class="lbl">↻ 重置</span></button>
+    <div class="ava">林</div>
+  </div>
+</header>
+
+<main>
+  <div class="head">
+    <div>
+      <div class="eye">A COCKPIT OF YOUR OWN</div>
+      <h1>可配置驾驶舱</h1>
+    </div>
+    <p>每个舱块都能藏起来，也能放回来。<br>点右上「编辑布局」试试。</p>
+  </div>
+
+  <div class="grid" id="grid">
+    <!-- 指标 -->
+    <section class="w w-metrics" data-widget="metrics">
+      <div class="whead" style="display:none"><h2>指标</h2></div>
+      <div class="mcell"><small><i style="background:#6b5bd6"></i>笔记</small><b>128<em>篇</em></b></div>
+      <div class="mcell"><small><i style="background:#c98a3c"></i>磁盘占用</small><b>24.6<em>MB</em></b></div>
+      <div class="mcell"><small><i style="background:#2f7a57"></i>向量索引</small><b>96<em>/ 128</em></b></div>
+      <div class="mcell"><small><i style="background:#3a8a9a"></i>运行状态</small><b style="font-size:19px;color:var(--green)">● 运行中</b></div>
+      <button class="editx" data-hide="metrics" style="position:absolute;right:10px;top:6px">隐藏 ✕</button>
+    </section>
+
+    <!-- 图谱 -->
+    <section class="w w-graph" data-widget="graph">
+      <div class="whead"><span class="grip">⠿</span><h2>知识图谱</h2><small>点击节点阅读</small>
+        <button class="editx" data-hide="graph">隐藏 ✕</button></div>
+      <div class="gwrap"><svg id="graph" viewBox="0 0 520 300" preserveAspectRatio="xMidYMid meet"></svg></div>
+    </section>
+
+    <!-- 笔记列 -->
+    <section class="w w-notes" data-widget="notes">
+      <div class="whead"><span class="grip">⠿</span><h2>笔记</h2>
+        <button class="editx" data-hide="notes">隐藏 ✕</button></div>
+      <label class="nsearch"><span>⌕</span><input id="nsearch" type="search" placeholder="筛选…"></label>
+      <div class="nlist" id="nlist"></div>
+    </section>
+
+    <!-- 阅读 -->
+    <section class="w w-reader" data-widget="reader">
+      <div class="whead"><span class="grip">⠿</span><h2>阅读</h2><small id="rHeadSmall"></small>
+        <button class="editx" data-hide="reader">隐藏 ✕</button></div>
+      <div class="rhead" id="rhead"></div>
+      <div class="rbody"><article class="article" id="article"></article></div>
+    </section>
+
+    <!-- 快速记录 -->
+    <section class="w w-capture" data-widget="capture">
+      <div class="whead"><span class="grip">⠿</span><h2>快速记录</h2><small>落进收件箱</small>
+        <button class="editx" data-hide="capture">隐藏 ✕</button></div>
+      <textareaa id="capture" placeholder="随手记一句，不必先想分类…"></textareaa>
+      <div class="row"><span>今天还有 2 条待整理</span><button id="captureGo">记进收件箱 →</button></div>
+    </section>
+
+    <!-- 设置摘要 -->
+    <section class="w w-settings" data-widget="settings">
+      <div class="whead"><span class="grip">⠿</span><h2>空间设置摘要</h2>
+        <button class="editx" data-hide="settings">隐藏 ✕</button></div>
+      <div class="sinfo">
+        <div class="srow"><span>嵌入模型</span><b>BAAI/bge-small-en-v1.5</b></div>
+        <div class="srow"><span>检索模式</span><b>hybrid · 12 条</b></div>
+        <div class="srow"><span>最低相似度</span><b>0.25</b></div>
+        <div class="srow"><span>重排序</span><b class="good">开启 · 候选 24</b></div>
+      </div>
+      <button class="wbtn" id="openSettings">⚙ 打开空间设置</button>
+    </section>
+
+    <!-- 平台管理 -->
+    <section class="w w-admin" data-widget="admin">
+      <div class="whead"><span class="grip">⠿</span><h2>共享运行时</h2><small>管理员可见</small>
+        <button class="editx" data-hide="admin">隐藏 ✕</button></div>
+      <div class="sinfo">
+        <div class="srow"><span>已安装版本</span><b>v0.11.2 · 已是最新</b></div>
+        <div class="srow"><span>运行时环境</span><b>basic-memory-runtime</b></div>
+        <div class="srow"><span>工作区 / 用户</span><b>4 个 / 4 个</b></div>
+        <div class="srow"><span>向量就绪度</span><b class="good">92%</b></div>
+      </div>
+      <div class="abtns">
+        <button id="checkInstall">检查版本</button>
+        <button id="upgrade">升级</button>
+        <button class="pri" id="install">安装 Basic Memory</button>
+      </div>
+    </section>
+  </div>
+
+  <div class="tray" id="tray">
+    <small>隐藏的舱块</small>
+    <span class="empty" id="trayEmpty">还没有隐藏的舱块 · 点「编辑布局」可把任意一块收起来</span>
+  </div>
+</main>
+
+<!-- 设置弹层 -->
+<div class="scherm" id="settingsModal" hidden>
+  <div class="modal">
+    <div class="modal-head">
+      <div><h2>空间设置</h2><small>配置 Basic Memory 的索引与搜索行为</small></div>
+      <button id="closeSettings">✕ 关闭</button>
+    </div>
+    <div class="mgrid">
+      <label class="fld">服务商<select><option>FastEmbed 本地模型</option><option>OpenAI 兼容 API</option></select></label>
+      <label class="fld">模型<input value="BAAI/bge-small-en-v1.5"></label>
+      <label class="fld">API 地址<input placeholder="可选"></label>
+      <label class="fld">向量维度<input type="number" value="768"></label>
+    </div>
+    <label class="fld">API Key<input type="password" placeholder="已保存（留空保留）"></label>
+    <label class="chk"><input type="checkbox"> 清除已保存的 API Key</label>
+    <div class="mgrid">
+      <label class="fld">搜索类型<select><option>hybrid</option><option>text</option><option>vector</option></select></label>
+      <label class="fld">返回结果数<input type="number" value="12"></label>
+      <label class="fld">最低相似度<input type="number" value="0.25" step="0.05"></label>
+      <label class="fld">重排序候选<input type="number" value="24"></label>
+    </div>
+    <div class="mgrid">
+      <label class="chk"><input type="checkbox" checked> 自动索引文件变更</label>
+      <label class="chk"><input type="checkbox" checked> 启用结果重排序</label>
+      <label class="chk"><input type="checkbox"> 只读模式</label>
+      <label class="chk"><input type="checkbox" checked> 新笔记文件名 kebab-case</label>
+    </div>
+    <div class="mfoot">
+      <button class="quiet" id="testEmbed">测试嵌入连接</button>
+      <button class="pri" id="saveSettings">保存全部设置</button>
+    </div>
+  </div>
+</div>
+
+<a class="demorib" href="index.html">← 总览 <b>方案 10 · 可配置驾驶舱</b></a>
+<div class="toast" id="toast"></div>
+
+<script src="assets/mock.js"></script>
+<script>
+(function () {
+  var M = window.MEMORA;
+  var selected = 'graph';
+  var editing = false;
+  var hidden = [];
+  var NAMES = { metrics: '指标带', graph: '知识图谱', notes: '笔记列', reader: '阅读',
+    capture: '快速记录', settings: '设置摘要', admin: '共享运行时' };
+
+  function q(id) { return document.querySelector('#' + id); }
+  function byId(id) { return M.notes.find(function (n) { return n.id === id; }); }
+  function toast(msg) {
+    var t = q('toast'); t.textContent = msg; t.classList.add('show');
+    setTimeout(function () { t.classList.remove('show'); }, 2400);
+  }
+
+  /* 图谱（520×300） */
+  var POS = {
+    graph: [260, 148], links: [132, 74], embed: [386, 68], hybrid: [432, 152],
+    deploy: [118, 214], reading: [330, 244], inbox: [192, 238], permissions: [58, 140],
+    weekly: [238, 278], year: [412, 242]
+  };
+  function drawGraph() {
+    var lines = M.edges.map(function (e) {
+      var a = POS[e[0]], b = POS[e[1]];
+      return a && b ? '<line x1="' + a[0] + '" y1="' + a[1] + '" x2="' + b[0] + '" y2="' + b[1] + '"/>' : '';
+    }).join('');
+    var nodes = M.notes.map(function (n) {
+      var p = POS[n.id]; if (!p) return '';
+      var r = n.id === 'graph' ? 13 : 8.5;
+      return '<g class="gn' + (n.id === selected ? ' sel' : '') + '" data-note="' + n.id + '">' +
+        '<circle cx="' + p[0] + '" cy="' + p[1] + '" r="' + r + '"/>' +
+        '<text x="' + p[0] + '" y="' + (p[1] + r + 12) + '" text-anchor="middle">' + n.title + '</text></g>';
+    }).join('');
+    q('graph').innerHTML = lines + nodes;
+    q('graph').querySelectorAll('.gn').forEach(function (g) {
+      g.onclick = function () { openNote(g.dataset.note); };
+    });
+  }
+
+  /* 笔记列 */
+  function renderList() {
+    var key = (q('nsearch').value || '').trim().toLocaleLowerCase();
+    var list = M.notes.filter(function (n) {
+      return !key || n.title.toLocaleLowerCase().indexOf(key) > -1 || n.tags.join(' ').toLocaleLowerCase().indexOf(key) > -1;
+    });
+    q('nlist').innerHTML = list.map(function (n) {
+      return '<button class="' + (selected === n.id ? 'sel' : '') + '" data-note="' + n.id + '">' +
+        '<b>' + n.title + '</b><small><span class="tg">' + n.tags[0] + '</span>　' + n.updated + '</small></button>';
+    }).join('');
+    q('nlist').querySelectorAll('button').forEach(function (b) {
+      b.onclick = function () { openNote(b.dataset.note); };
+    });
+    if (!list.length) q('nlist').innerHTML = '<div style="font-size:11px;color:#9a95ad;padding:14px 2px">没有匹配的笔记。</div>';
+  }
+
+  function openNote(id) {
+    var n = byId(id); if (!n) return;
+    selected = id;
+    q('rHeadSmall').textContent = n.path;
+    q('rhead').innerHTML = n.tags.map(function (t) { return '<span class="tg">' + t + '</span>'; }).join('') +
+      '<span class="meta">更新于 ' + n.updated + '　·　' + n.words + ' 字</span>';
+    q('article').innerHTML = M.md(n.content);
+    q('article').querySelectorAll('a.wikilink').forEach(function (a) {
+      a.onclick = function (e) {
+        e.preventDefault();
+        var target = a.dataset.wiki;
+        var f = M.notes.find(function (x) {
+          return x.title === target || x.path.replace(/\.md$/, '') === target || x.id === target;
+        });
+        if (f) openNote(f.id); else toast('未解析的链接：' + target);
+      };
+    });
+    drawGraph();
+    renderList();
+  }
+
+  /* 布局编辑 */
+  function applyEditing() {
+    q('grid').classList.toggle('editing', editing);
+    q('editBtn').classList.toggle('editing', editing);
+    q('editBtn').querySelector('.lbl').textContent = editing ? '✓ 完成编辑' : '⌘ 编辑布局';
+  }
+  q('editBtn').onclick = function () {
+    editing = !editing;
+    applyEditing();
+    toast(editing ? '编辑布局：点每块右上角「隐藏 ✕」可收起' : '布局已保存到这台设备（演示）');
+  };
+
+  function renderTray() {
+    var empty = q('trayEmpty');
+    q('tray').querySelectorAll('button[data-show]').forEach(function (b) { b.remove(); });
+    if (!hidden.length) { empty.hidden = false; return; }
+    empty.hidden = true;
+    hidden.forEach(function (key) {
+      var b = document.createElement('button');
+      b.dataset.show = key;
+      b.textContent = '＋ 放回 ' + NAMES[key];
+      b.onclick = function () {
+        var el = q('grid').querySelectorAll('.w').find(function (w) { return w.dataset.widget === key; });
+        if (el) el.hidden = false;
+        hidden = hidden.filter(function (x) { return x !== key; });
+        renderTray();
+        if (key === 'graph') drawGraph();
+        if (key === 'capture') q('capture').value = '';
+        toast(NAMES[key] + ' 已放回驾驶舱');
+      };
+      q('tray').append(b);
+    });
+  }
+
+  q('grid').querySelectorAll('.editx').forEach(function (b) {
+    b.onclick = function (e) {
+      e.stopPropagation();
+      if (!editing) return;
+      var key = b.dataset.hide;
+      var el = q('grid').querySelectorAll('.w').find(function (w) { return w.dataset.widget === key; });
+      if (el) el.hidden = true;
+      if (hidden.indexOf(key) === -1) hidden.push(key);
+      renderTray();
+      toast('已把「' + NAMES[key] + '」收进下方托盘');
+    };
+  });
+
+  q('resetBtn').onclick = function () {
+    hidden = [];
+    q('grid').querySelectorAll('.w').forEach(function (w) { w.hidden = false; });
+    renderTray();
+    editing = false; applyEditing();
+    drawGraph();
+    toast('驾驶舱已恢复初始布局');
+  };
+
+  q('nsearch').addEventListener('input', renderList);
+  q('captureGo').onclick = function () {
+    var v = (q('capture').value || '').trim();
+    if (!v) { toast('先写几个字，再收进箱子'); return; }
+    q('capture').value = '';
+    toast('已记进收件箱 · 演示站不写入数据');
+  };
+  q('openSettings').onclick = function () { q('settingsModal').hidden = false; };
+  q('closeSettings').onclick = function () { q('settingsModal').hidden = true; };
+  q('saveSettings').onclick = function () { q('settingsModal').hidden = true; toast('空间设置已保存'); };
+  q('testEmbed').onclick = function () { toast('嵌入连接成功 · 384 维已就绪'); };
+  q('checkInstall').onclick = function () { toast('已是最新版本 v0.11.2'); };
+  q('upgrade').onclick = function () { toast('演示站不执行真实升级'); };
+  q('install').onclick = function () { toast('共享运行时已就绪'); };
+
+  drawGraph();
+  renderList();
+  openNote(selected);
+  applyEditing();
+}());
+</script>
+</body>
+</html>
