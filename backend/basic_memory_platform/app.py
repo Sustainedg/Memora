@@ -40,17 +40,20 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     from basic_memory_platform.api.dependencies import projects
 
     await projects.recover()
+    from basic_memory_platform.application.indexing import IndexService
     from basic_memory_platform.application.installations import InstallationService
     from basic_memory_platform.manager import stop_workspace_apis
 
     installs = InstallationService(DATA_ROOT)
     await installs.recover()
     application.state.installations = installs
+    application.state.indexing = IndexService(DATA_ROOT, projects)
     try:
         application.state.agent_mcp = agent_mcp.manager()
         async with application.state.agent_mcp.run():
             yield
     finally:
+        await application.state.indexing.close()
         await installs.close()
         await stop_workspace_apis()
         await engine.dispose()

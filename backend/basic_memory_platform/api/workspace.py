@@ -5,6 +5,7 @@ from pathlib import Path
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
+from pydantic import BaseModel, ConfigDict
 
 from basic_memory_platform.api.dependencies import (
     Action,
@@ -13,6 +14,7 @@ from basic_memory_platform.api.dependencies import (
     project_payload,
     projects,
 )
+from basic_memory_platform.application.indexing import IndexBusy, IndexJob
 from basic_memory_platform.application.overview import (
     KnowledgeOverview,
     knowledge_overview,
@@ -21,13 +23,61 @@ from basic_memory_platform.application.projects import ProjectPathViolation
 from basic_memory_platform.auth import authenticated_user, user_workspace
 from basic_memory_platform.infrastructure.db.models import Project, User, Workspace
 from basic_memory_platform.infrastructure.db.session import DATA_ROOT
-from basic_memory_platform.manager import ensure_api_server, restart_workspace
+from basic_memory_platform.manager import (
+    ensure_api_server,
+    restart_workspace,
+    runtime_active,
+)
 from basic_memory_platform.workspace import (
     workspace_graph,
     workspace_summary,
 )
 
 router = APIRouter(prefix="/api", tags=["workspace"])
+
+
+class RebuildRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    full: bool
+
+
+@router.post("/workspace/vector-job", status_code=202)
+async def rebuild_vectors(
+    request: Request, data: RebuildRequest, user: User = Depends(authenticated_user)
+) -> IndexJob:
+    workspace = await user_workspace(user)
+    try:
+        return await request.app.state.indexing.submit(workspace, data.full)
+    except OSError as error:
+        raise HTTPException(503, "无法保存索引任务，请检查存储空间和权限") from error
+    except IndexBusy as error:
+        raise HTTPException(409, "当前工作区已有索引任务") from error
+
+
+@router.get("/workspace/vector-job")
+async def vector_status(
+    request: Request,
+    response: Response,
+    project_id: str = Query(min_length=1, max_length=36),
+    user: User = Depends(authenticated_user),
+) -> dict[str, object]:
+    response.headers["Cache-Control"] = "no-store"
+    access = await owner_access(user, project_id, Action.SUMMARY)
+    workspace, project = access.workspace, access.project
+    home = Path(workspace.data_dir)
+    job = await request.app.state.indexing.current(workspace)
+    external = await projects.resolve_memory_id(workspace, project)
+    if project.memory_project_id and project.memory_project_id != external:
+        external = None
+    stats = await workspace_summary(
+        home, access.root, external, include_previews=False, vectors_only=True
+    )
+    return {
+        "job": job,
+        "vectors": stats["vectors"],
+        "running": runtime_active(home),
+        "sync_pending": workspace.sync_pending or not external,
+    }
 
 
 @router.get("/workspace/overview")

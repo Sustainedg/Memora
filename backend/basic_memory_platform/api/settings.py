@@ -2,12 +2,17 @@
 
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
 from basic_memory_platform.application.embedding import (
+    DimensionMismatch,
     EmbeddingCheckFailed,
     EmbeddingRuntimeUnavailable,
-    EmbeddingService,
+)
+from basic_memory_platform.application.indexing import (
+    IndexBusy,
+    IndexService,
+    InvalidSettings,
 )
 from basic_memory_platform.application.workspace_settings import (
     WORKSPACE_SETTING_BOUNDS,
@@ -17,53 +22,82 @@ from basic_memory_platform.application.workspace_settings import (
 )
 from basic_memory_platform.auth import authenticated_user, user_workspace
 from basic_memory_platform.infrastructure.config import workspace_configs
-from basic_memory_platform.infrastructure.db.models import User
-from basic_memory_platform.infrastructure.db.session import DATA_ROOT
+from basic_memory_platform.infrastructure.db.models import User, Workspace
 from basic_memory_platform.schemas import EmbeddingSettings, SettingsUpdate
 
 router = APIRouter(prefix="/api/setup", tags=["settings"])
-embedding_service = EmbeddingService(DATA_ROOT)
 
 
 @router.post("/embedding/test")
 async def test_embedding(
+    request: Request,
     settings: EmbeddingSettings,
     user: User = Depends(authenticated_user),
 ) -> dict[str, str]:
     workspace = await user_workspace(user)
-    home = Path(workspace.data_dir)
-    config = await workspace_configs.read(home)
-    saved_key = config.get("semantic_embedding_api_key")
-    if (
-        isinstance(saved_key, str)
-        and saved_key
-        and not settings.api_key
-        and not settings.clear_api_key
-    ):
-        settings = settings.model_copy(update={"api_key": saved_key})
     try:
-        await embedding_service.check(home, settings.model_dump())
+        await request.app.state.indexing.test(workspace, *_embedding_changes(settings))
+    except IndexBusy as error:
+        raise HTTPException(409, "引擎正在维护") from error
+    except InvalidSettings as error:
+        raise HTTPException(422, str(error)) from error
+    except TimeoutError as error:
+        raise HTTPException(504, "模型验证超时") from error
     except EmbeddingRuntimeUnavailable as error:
         raise HTTPException(
             409, "Install Basic Memory before testing an embedding provider"
         ) from error
+    except DimensionMismatch as error:
+        raise HTTPException(422, "模型返回维度不匹配，请核对维度") from error
     except EmbeddingCheckFailed as error:
         raise HTTPException(
-            502, "Embedding connection failed; verify provider settings"
+            502, "模型验证失败，请检查连接、密钥、模型名称和输出维度"
         ) from error
     return {"status": "connected"}
 
 
 @router.put("/embedding")
 async def save_embedding(
+    request: Request,
+    response: Response,
     settings: EmbeddingSettings,
     user: User = Depends(authenticated_user),
 ) -> dict[str, str]:
     workspace = await user_workspace(user)
     changes, remove_keys = _embedding_changes(settings)
-    await workspace_configs.update(
-        Path(workspace.data_dir), changes, remove_keys=remove_keys
+    return await _save(
+        request.app.state.indexing,
+        response,
+        workspace,
+        settings,
+        changes,
+        remove_keys,
     )
+
+
+async def _save(
+    service: IndexService,
+    response: Response,
+    workspace: Workspace,
+    settings: EmbeddingSettings | None,
+    changes: dict[str, object],
+    remove: tuple[str, ...],
+) -> dict[str, str]:
+    try:
+        job = await service.save_settings(
+            workspace, changes, remove, bool(settings and settings.rebuild)
+        )
+    except InvalidSettings as error:
+        raise HTTPException(422, str(error)) from error
+    except IndexBusy as error:
+        raise HTTPException(409, str(error) or "引擎正在维护，请稍后重试") from error
+    except OSError as error:
+        raise HTTPException(
+            503, "无法保存设置或索引任务，请检查存储空间和权限"
+        ) from error
+    if job:
+        response.status_code = 202
+        return {"status": "queued", "id": job.id}
     return {"status": "saved"}
 
 
@@ -124,15 +158,17 @@ async def workspace_settings(
 
 @router.put("/config")
 async def save_workspace_settings(
-    values: dict[str, object], user: User = Depends(authenticated_user)
+    request: Request,
+    response: Response,
+    values: dict[str, object],
+    user: User = Depends(authenticated_user),
 ) -> dict[str, str]:
     try:
         clean = validate_workspace_settings(values)
     except ValueError as error:
         raise HTTPException(422, str(error)) from error
     workspace = await user_workspace(user)
-    await workspace_configs.update(Path(workspace.data_dir), clean)
-    return {"status": "saved"}
+    return await _save(request.app.state.indexing, response, workspace, None, clean, ())
 
 
 def _embedding_changes(
@@ -152,7 +188,10 @@ def _embedding_changes(
 
 @router.put("/settings")
 async def save_settings(
-    data: SettingsUpdate, user: User = Depends(authenticated_user)
+    request: Request,
+    response: Response,
+    data: SettingsUpdate,
+    user: User = Depends(authenticated_user),
 ) -> dict[str, str]:
     """Validate the complete change set before one atomic file replacement."""
     workspace = await user_workspace(user)
@@ -170,7 +209,11 @@ async def save_settings(
         remove += ("reranker_api_key",)
     elif data.reranker_api_key:
         changes["reranker_api_key"] = data.reranker_api_key
-    await workspace_configs.update(
-        Path(workspace.data_dir), changes, remove_keys=remove
+    return await _save(
+        request.app.state.indexing,
+        response,
+        workspace,
+        data.embedding,
+        changes,
+        remove,
     )
-    return {"status": "saved"}

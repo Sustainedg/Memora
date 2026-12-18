@@ -34,6 +34,143 @@ def setUpModule() -> None:
 
 
 class PlatformAuthTests(unittest.TestCase):
+    def test_failed_snapshot_prevents_settings_commit(self) -> None:
+        headers = {"Authorization": f"Bearer {self.admin_token}"}
+        url = "/api/setup/embedding"
+        before = self.client.get(url, headers=headers).json()
+        with patch(
+            "basic_memory_platform.application.indexing._save", side_effect=OSError
+        ):
+            response = self.client.put(
+                url,
+                headers=headers,
+                json={"provider": "openai", "model": "new", "rebuild": True},
+            )
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(self.client.get(url, headers=headers).json(), before)
+
+    def test_vector_poll_does_not_walk_notes(self) -> None:
+        headers = {"Authorization": f"Bearer {self.admin_token}"}
+        pid = self.client.get("/api/workspace/projects", headers=headers).json()[0][
+            "id"
+        ]
+        with patch.object(Path, "rglob", side_effect=AssertionError("directory scan")):
+            response = self.client.get(
+                "/api/workspace/vector-job?project_id=" + pid, headers=headers
+            )
+        self.assertEqual(response.status_code, 200)
+
+    def test_auto_registry_only_retries_active_workspaces(self) -> None:
+        from basic_memory_platform.api.dependencies import projects
+
+        with patch.object(projects, "synchronize", new_callable=AsyncMock) as sync:
+            with patch(
+                "basic_memory_platform.manager.runtime_active", return_value=False
+            ):
+                self.client.portal.call(projects.sync_active)
+                sync.assert_not_awaited()
+            with patch(
+                "basic_memory_platform.manager.runtime_active", return_value=True
+            ):
+                self.client.portal.call(projects.sync_active)
+                self.assertGreaterEqual(sync.await_count, 1)
+
+    def test_vector_job_scope_conflict_and_failure(self) -> None:
+        owner = {"Authorization": f"Bearer {self.member_token}"}
+        other = {"Authorization": f"Bearer {self.admin_token}"}
+        url = "/api/workspace/vector-job"
+        project = self.client.get("/api/workspace/projects", headers=owner).json()[0][
+            "id"
+        ]
+        status = url + "?project_id=" + project
+        self.assertEqual(self.client.get(status, headers=other).status_code, 404)
+        self.assertEqual(
+            self.client.get(url + "?project_id=invalid", headers=owner).status_code, 404
+        )
+        self.assertEqual(
+            self.client.post(
+                url, json={"full": True, "workspace_id": "x"}, headers=owner
+            ).status_code,
+            422,
+        )
+        self.assertEqual(self.client.post(url, json={"full": False}).status_code, 401)
+
+        async def fail(*args):
+            await asyncio.sleep(0.6)
+            raise RuntimeError("private-error")
+
+        with patch.object(app.state.indexing.embedding, "check", side_effect=fail):
+            response = self.client.post(url, json={"full": False}, headers=owner)
+            self.assertEqual(response.status_code, 202)
+            read = self.client.get(status, headers=owner)
+            self.assertEqual(read.headers["cache-control"], "no-store")
+            self.assertEqual(read.json()["job"]["id"], response.json()["id"])
+            self.assertEqual(
+                self.client.post(url, json={"full": True}, headers=owner).status_code,
+                409,
+            )
+            for _ in range(50):
+                read = self.client.get(status, headers=owner)
+                if read.json()["job"]["status"] != "running":
+                    break
+                time.sleep(0.05)
+            self.assertEqual(read.json()["job"]["status"], "failed")
+            self.assertNotIn("private-error", read.text)
+
+    def test_vector_model_validation_preserves_saved_config(self) -> None:
+        from basic_memory_platform.application.embedding import EmbeddingCheckFailed
+
+        owner = {"Authorization": f"Bearer {self.admin_token}"}
+        url = "/api/setup/embedding"
+        before = self.client.get(url, headers=owner).json()
+        with patch.object(
+            app.state.indexing.embedding,
+            "check",
+            side_effect=EmbeddingCheckFailed,
+        ):
+            result = self.client.put(
+                "/api/setup/settings",
+                headers=owner,
+                json={
+                    "values": {},
+                    "embedding": {
+                        "model": "wrong",
+                        "provider": "openai",
+                        "dimensions": 1024,
+                        "rebuild": True,
+                    },
+                },
+            )
+            self.assertEqual(result.status_code, 202)
+            project = self.client.get("/api/workspace/projects", headers=owner).json()[
+                0
+            ]["id"]
+            for _ in range(100):
+                job = self.client.get(
+                    "/api/workspace/vector-job?project_id=" + project, headers=owner
+                ).json()["job"]
+                if job["status"] != "running":
+                    break
+                time.sleep(0.02)
+            self.assertEqual(job["error"], "check_failed")
+            self.assertFalse(job["settings_applied"])
+        self.assertEqual(before, self.client.get(url, headers=owner).json())
+
+    def test_abandoned_index_job_requires_explicit_retry(self) -> None:
+        from basic_memory_platform.infrastructure.index_jobs import (
+            IndexJob,
+            _last,
+            _save,
+        )
+
+        with tempfile.TemporaryDirectory() as root:
+            job = IndexJob(full=True)
+            _save(Path(root), job)
+            restored = _last(Path(root))
+            self.assertEqual(restored.id, job.id)
+            self.assertEqual(restored.status, "interrupted")
+            self.assertEqual(_last(Path(root)), restored)
+
     @classmethod
     def setUpClass(cls) -> None:
         cls.client_context = TestClient(app)

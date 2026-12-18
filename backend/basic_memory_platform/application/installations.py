@@ -10,7 +10,11 @@ from uuid import uuid4
 from pydantic import BaseModel, Field, ValidationError
 
 from basic_memory_platform.infrastructure.runtime.packages import InstallError
-from basic_memory_platform.manager import install_or_upgrade
+from basic_memory_platform.manager import (
+    claim_install,
+    install_or_upgrade,
+    release_install,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -78,11 +82,18 @@ class InstallationService:
             if self._task and not self._task.done():
                 raise InstallationBusy
             job = Installation(action=action, target=target)
-            await asyncio.to_thread(self._write, job)
-            self.current = job
-            self._task = asyncio.create_task(
-                self._run(job), name="basic-memory-installation"
-            )
+            if not claim_install():
+                raise InstallationBusy
+            try:
+                await asyncio.to_thread(self._write, job)
+                self.current = job
+                self._task = asyncio.create_task(
+                    self._run(job), name="basic-memory-installation"
+                )
+                self._task.add_done_callback(lambda _: release_install())
+            finally:
+                if self._task is None or self._task.done():
+                    release_install()
             return job.model_copy(deep=True)
 
     async def _finish(self, job: Installation) -> None:

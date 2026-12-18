@@ -504,6 +504,27 @@ class ProjectService:
                 await session.commit()
             return True
 
+    async def sync_active(self) -> None:
+        """Retry durable registry changes only for already started workspaces."""
+        from basic_memory_platform.manager import runtime_active
+
+        async with self._sessions() as session:
+            pending = list(
+                await session.scalars(
+                    select(Workspace).where(Workspace.sync_pending.is_(True))
+                )
+            )
+        for workspace in pending:
+            if (
+                runtime_active(Path(workspace.data_dir))
+                and not self.lock(workspace).locked()
+            ):
+                try:
+                    await self.synchronize(workspace)
+                except (ProjectRegistryUnavailable, OSError, SQLAlchemyError):
+                    # The durable flag remains set for the next pass.
+                    continue
+
     async def recover(self) -> None:
         """Recover interrupted legacy transitions without starting idle runtimes."""
         async with self._sessions() as session:

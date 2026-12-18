@@ -17,7 +17,7 @@ const items = [
   ["agents", "我的 Agent", Bot],
   ["credentials", "访问凭据", KeyRound],
   ["settings", "工作区设置", SlidersHorizontal],
-  ["sync", "项目同步", RefreshCw],
+  ["sync", "知识库与索引", RefreshCw],
 ] as const;
 </script>
 <template>

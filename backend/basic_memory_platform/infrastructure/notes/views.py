@@ -27,13 +27,13 @@ def safe_markdown_files(notes_dir: Path) -> list[Path]:
 
 def _summary(
     home: Path,
-    project_root: Path,
+    project_root: Path | None,
     memory_project_id: str | None,
     include_previews: bool = True,
 ) -> dict[str, object]:
     config_dir = home / "config"
     database = config_dir / "memory.db"
-    note_files = safe_markdown_files(project_root)
+    note_files = safe_markdown_files(project_root) if project_root else []
     vectors_total = 0
     vectors_ready = 0
     note_files.sort(key=lambda file: file.stat().st_mtime_ns, reverse=True)
@@ -77,7 +77,7 @@ def _summary(
                     ).fetchone()
                     vectors_total, vectors_ready = row or (0, 0)
 
-    safe_root = project_root.resolve()
+    safe_root = project_root.resolve() if project_root else home
     storage_bytes = (
         sum(
             file.stat().st_size
@@ -86,7 +86,7 @@ def _summary(
             and not file.is_symlink()
             and file.resolve().is_relative_to(safe_root)
         )
-        if project_root.exists()
+        if project_root and project_root.exists()
         else 0
     )
     return {
@@ -107,8 +107,13 @@ async def workspace_summary(
     memory_project_id: str | None = None,
     *,
     include_previews: bool = True,
+    vectors_only: bool = False,
 ) -> dict[str, object]:
-    root = await asyncio.to_thread((project_root or home / "notes").resolve)
+    root = (
+        None
+        if vectors_only
+        else await asyncio.to_thread((project_root or home / "notes").resolve)
+    )
     summary = await asyncio.to_thread(
         _summary, home, root, memory_project_id, include_previews
     )

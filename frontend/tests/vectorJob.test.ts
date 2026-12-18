@@ -1,0 +1,71 @@
+import { effectScope } from "vue";
+import { beforeEach, afterEach, it, expect, vi } from "vitest";
+import * as client from "../src/api/client";
+import { user, current } from "../src/state";
+import { useVectorJob } from "../src/vectorJob";
+
+const data = {
+  job: { id: "a", status: "running" },
+  vectors: { ready: 0, total: 56, pending: 56 },
+};
+let scope = effectScope();
+beforeEach(() => {
+  scope = effectScope();
+  vi.useFakeTimers();
+  vi.stubGlobal("window", globalThis);
+  user.value = { id: "u", email: "u@example.org", is_admin: false };
+  current.value = {
+    id: "p",
+    name: "test",
+    is_default: true,
+    state: "active",
+    visibility: "user_private",
+    created_at: "2026-01-01",
+  };
+});
+afterEach(() => {
+  scope.stop();
+  user.value = undefined;
+  current.value = undefined;
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+it("刷新后恢复任务，断网重连，切换账户时丢弃旧响应", async () => {
+  let resolve!: (result: unknown) => void;
+  const get = vi
+    .spyOn(client, "api")
+    .mockResolvedValueOnce(data)
+    .mockRejectedValueOnce(Error())
+    .mockReturnValueOnce(new Promise((r) => (resolve = r)))
+    .mockResolvedValue({ ...data, job: null });
+  const job = scope.run(useVectorJob)!;
+  await vi.advanceTimersByTimeAsync(0);
+  expect(job.busy.value).toBe(true);
+  await job.submit(true);
+  expect(get).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(job.error.value).toBeTruthy();
+  expect(job.busy.value).toBe(true);
+  await vi.advanceTimersByTimeAsync(2000);
+  user.value = undefined;
+  resolve(data);
+  await vi.advanceTimersByTimeAsync(10000);
+  expect(job.snapshot.value).toBeUndefined();
+  expect(get).toHaveBeenCalledTimes(3);
+  user.value = { id: "next", email: "b@example.org", is_admin: false };
+  await vi.advanceTimersByTimeAsync(0);
+  expect(job.snapshot.value?.job).toBeNull();
+});
+it("连续提交仅发送一次，提交后立即读取", async () => {
+  const get = vi
+    .spyOn(client, "api")
+    .mockResolvedValueOnce({ ...data, job: null })
+    .mockResolvedValueOnce(data.job)
+    .mockResolvedValue(data);
+  const job = scope.run(useVectorJob)!;
+  await vi.advanceTimersByTimeAsync(0);
+  await Promise.all([job.submit(false), job.submit(false)]);
+  expect(get).toHaveBeenCalledTimes(3);
+  expect(job.busy.value).toBe(true);
+});

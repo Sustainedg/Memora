@@ -3,6 +3,8 @@
 import asyncio
 import os
 import subprocess
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
@@ -20,6 +22,71 @@ _api_processes: dict[Path, asyncio.subprocess.Process] = {}
 _ports: dict[Path, int] = {}
 _api_locks: dict[Path, asyncio.Lock] = {}
 _install_lock = asyncio.Lock()
+_maintenance: set[Path] = set()
+_index_users: set[Path] = set()
+_install_requested = False
+
+
+def claim_install() -> bool:
+    global _install_requested
+    if _install_requested or _index_users or _maintenance:
+        return False
+    _install_requested = True
+    return True
+
+
+def release_install() -> None:
+    global _install_requested
+    _install_requested = False
+
+
+def claim_index(home: Path) -> bool:
+    if _install_requested or home in _index_users or home in _maintenance:
+        return False
+    _index_users.add(home)
+    return True
+
+
+def release_index(home: Path) -> None:
+    _index_users.discard(home)
+
+
+async def terminate_process(process: asyncio.subprocess.Process) -> None:
+    if process.returncode is not None:
+        return
+    process.terminate()
+    try:
+        await asyncio.wait_for(process.wait(), 10)
+    except TimeoutError:
+        pass
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await asyncio.wait_for(process.wait(), 5)
+
+
+def runtime_active(home: Path) -> bool:
+    process = _api_processes.get(home)
+    return process is not None and process.returncode is None
+
+
+@asynccontextmanager
+async def index_maintenance(home: Path) -> AsyncIterator[None]:
+    """Keep a single workspace offline while the CLI owns its index."""
+    async with _api_locks.setdefault(home, asyncio.Lock()):
+        if _install_lock.locked() or home in _maintenance:
+            raise RuntimeError("Runtime busy")
+        _maintenance.add(home)
+        try:
+            process = _api_processes.pop(home, None)
+            _ports.pop(home, None)
+            if process and process.returncode is None:
+                await terminate_process(process)
+            yield
+        finally:
+            _maintenance.discard(home)
+
+
 SYSTEM_DATABASE_URL = os.getenv(
     "BMP_DATABASE_URL",
     f"sqlite+aiosqlite:///{(Path(os.getenv('BMP_DATA_DIR', './platform-data')).resolve() / 'platform.db').as_posix()}",
@@ -98,6 +165,8 @@ async def install_or_upgrade(
         raise InstallError("invalid_version")
     target = version or options[0]
     async with _install_lock:
+        if _maintenance or _index_users:
+            raise InstallError("index_busy")
         progress("stopping", "")
         await stop_workspace_apis()
         return await install_package(data_root, target, progress)
@@ -109,6 +178,8 @@ def _installing() -> dict[str, object]:
 
 async def ensure_api_server(home: Path, data_root: Path) -> dict[str, object]:
     """Start this workspace's private Basic Memory HTTP API on loopback."""
+    if home in _maintenance:
+        return {"running": False, "reason": "Index maintenance"}
     if _install_lock.locked():
         return _installing()
     async with _api_locks.setdefault(home, asyncio.Lock()):
@@ -144,7 +215,7 @@ async def _ensure_api_server(home: Path, data_root: Path) -> dict[str, object]:
         except (ValueError, TimeoutError, asyncio.CancelledError) as error:
             if process.returncode is None:
                 process.kill()
-            await process.wait()
+            await asyncio.wait_for(process.wait(), 5)
             if isinstance(error, asyncio.CancelledError):
                 raise
             return {"running": False, "reason": "Runtime failed to bind"}
@@ -168,8 +239,7 @@ async def _ensure_api_server(home: Path, data_root: Path) -> dict[str, object]:
     process = _api_processes.pop(home, None)
     _ports.pop(home, None)
     if process is not None and process.returncode is None:
-        process.terminate()
-        await process.wait()
+        await terminate_process(process)
     return {
         "running": False,
         "reason": "Basic Memory API did not start; inspect its workspace log",
@@ -178,14 +248,13 @@ async def _ensure_api_server(home: Path, data_root: Path) -> dict[str, object]:
 
 async def restart_workspace(home: Path, data_root: Path) -> bool:
     """Reload this workspace's configuration without stopping other tenants."""
-    if _install_lock.locked():
+    if _install_lock.locked() or home in _maintenance or home in _index_users:
         return False
     async with _api_locks.setdefault(home, asyncio.Lock()):
         process = _api_processes.pop(home, None)
         _ports.pop(home, None)
         if process and process.returncode is None:
-            process.terminate()
-            await process.wait()
+            await terminate_process(process)
         runtime = await _ensure_api_server(home, data_root)
         return bool(runtime.get("running"))
 
@@ -195,9 +264,6 @@ async def stop_workspace_apis() -> None:
     processes = tuple(_api_processes.values())
     _api_processes.clear()
     _ports.clear()
-    for process in processes:
-        if process.returncode is None:
-            process.terminate()
     await asyncio.gather(
-        *(process.wait() for process in processes), return_exceptions=True
+        *(terminate_process(process) for process in processes), return_exceptions=True
     )

@@ -3,7 +3,7 @@ import { ref, computed, watch, onMounted, onBeforeUnmount } from "vue";
 import { Save, RotateCcw, Plug, Search } from "@lucide/vue";
 import type { WorkspaceSettings, EmbeddingSettings } from "./api/contracts";
 import { api, send } from "./api/client";
-import { dirty, toast } from "./state";
+import { dirty, toast, go } from "./state";
 const groups = [
   "搜索与向量",
   "嵌入模型",
@@ -146,18 +146,31 @@ async function submit(test = false) {
         ([k, v]) => values[k] !== v,
       ),
     );
+    const changed = embeddingInitial !== JSON.stringify(model());
+    if (
+      changed &&
+      !confirm(
+        `将验证 ${model().model}（${model().dimensions || (model().provider === "fastembed" ? 384 : 1536)} 维）并重建此工作区所有活动项目的向量，包括 Agent 私有项目。维度变化会清除旧向量。重建期间索引搜索会暂停。远程模型会收到笔记内容，可能产生费用。继续吗？`,
+      )
+    )
+      return;
     await send("setup/settings", "PUT", {
       values: changes,
-      embedding:
-        embeddingInitial !== JSON.stringify(model()) ? model() : undefined,
+      embedding: changed ? { ...model(), rebuild: true } : undefined,
       reranker_api_base:
         rerank.value !== initialBase ? rerank.value : undefined,
       reranker_api_key: rerankKey.value || undefined,
       clear_reranker_key: clearRank.value,
     });
     if (!alive) return;
-    await load();
-    if (alive) toast("设置已写入工作区配置");
+    if (changed) {
+      dirty.value = false;
+      toast("已提交验证，验证通过后保存设置并重建索引");
+      await go("sync");
+    } else {
+      await load();
+      if (alive) toast("设置已写入工作区配置");
+    }
   } catch (e) {
     error.value = (e as Error).message;
   } finally {

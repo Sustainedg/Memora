@@ -23,6 +23,7 @@ class NoteWrite(BaseModel):
 
 
 class EmbeddingSettings(BaseModel):
+    rebuild: bool = Field(default=False, strict=True)
     provider: str = Field(pattern="^(fastembed|openai)$")
     model: str = Field(min_length=1, max_length=200)
     api_base: str | None = Field(default=None, max_length=1000)

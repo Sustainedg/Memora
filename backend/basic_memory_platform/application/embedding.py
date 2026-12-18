@@ -18,6 +18,10 @@ class EmbeddingCheckFailed(Exception):
     """The Basic Memory worker rejected the configured embedding provider."""
 
 
+class DimensionMismatch(EmbeddingCheckFailed):
+    pass
+
+
 class EmbeddingService:
     """Run provider checks in the configured workspace environment."""
 
@@ -43,11 +47,34 @@ class EmbeddingService:
             )
         except asyncio.CancelledError:
             process.kill()
-            await process.wait()
+            await asyncio.wait_for(process.wait(), 5)
             raise
         except TimeoutError as error:
             process.kill()
-            await process.wait()
-            raise EmbeddingCheckFailed from error
+            await asyncio.wait_for(process.wait(), 5)
+            raise TimeoutError from error
+        if process.returncode == 42:
+            raise DimensionMismatch
         if process.returncode or not stdout or len(stdout) > _MAX_WORKER_OUTPUT:
+            raise EmbeddingCheckFailed
+
+    async def rebuild(self, home: Path, project: str, full: bool) -> None:
+        process = await asyncio.create_subprocess_exec(
+            str(runtime_python(self._data_root)),
+            str(_WORKER),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            env=workspace_environment(home),
+        )
+        try:
+            payload = {"action": "index", "project": project, "full": full}
+            await asyncio.wait_for(
+                process.communicate(json.dumps(payload).encode()), timeout=3600
+            )
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await asyncio.wait_for(process.wait(), 5)
+        if process.returncode:
             raise EmbeddingCheckFailed
