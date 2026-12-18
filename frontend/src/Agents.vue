@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { onMounted } from "vue";
 import { Bot, KeyRound, Plus } from "@lucide/vue";
-import { useAgents, mcpConfig } from "./agents";
-import { projects } from "./state";
+import { useAgents } from "./agents";
+import McpGuide from "./workspace/McpGuide.vue";
+import { projects, go } from "./state";
 const { items, busy, error, secret, message, name, run, create } = useAgents();
-const config = mcpConfig(window.location.origin);
+defineProps<{ credentialsOnly?: boolean }>();
 onMounted(() => run());
 function change(path: string, prompt: string, method = "POST") {
   if (confirm(prompt)) void run(path, undefined, method);
@@ -12,42 +13,23 @@ function change(path: string, prompt: string, method = "POST") {
 </script>
 <template>
   <section class="block">
-    <h2>Agent 私有记忆</h2>
+    <h1>{{ credentialsOnly ? "访问凭据" : "我的 Agent" }}</h1>
+    <button
+      class="link"
+      @click="go(credentialsOnly ? 'agents' : 'credentials')"
+    >
+      {{ credentialsOnly ? "管理 Agent" : "签发和管理凭据" }} →
+    </button>
     <p>
       创建时会分配独立项目。签发凭证后，Agent
       可访问自己的项目和明确授权的共享项目。
     </p>
-    <details class="panel setup">
-      <summary>如何通过 MCP 连接独立知识库</summary>
-      <ol>
-        <li>
-          为每个智能体分别创建 Agent，点击对应的「签发凭证」。同一 Agent
-          的多个凭证访问同一个项目。
-        </li>
-        <li>
-          选择 Streamable HTTP，将各自的凭证放入客户端的 Bearer
-          认证设置。每个智能体只加载自己的凭证。
-        </li>
-        <li>
-          在各自的客户端调用 <code>list_projects</code>，核对唯一返回的 ID
-          与下方所属项目一致。
-        </li>
-      </ol>
-      <template v-if="config">
-        <b>Codex 配置 · config.toml</b>
-        <pre>{{ config }}</pre>
-        <p>
-          在各自的启动环境中设置
-          MEMORA_AGENT_TOKEN，只填凭证本身。远程连接请使用平台 HTTPS
-          地址，并由管理员设置 BMP_MCP_ORIGIN。
-        </p>
-      </template>
-      <p v-else>
-        请使用 HTTPS 平台地址并配置 BMP_MCP_ORIGIN，再连接
-        /mcp/agent。仅本机回环地址可以使用 HTTP。
-      </p>
-    </details>
-    <form class="panel row create wrap" @submit.prevent="create">
+    <McpGuide v-if="credentialsOnly" />
+    <form
+      v-if="!credentialsOnly"
+      class="panel row create wrap"
+      @submit.prevent="create"
+    >
       <input
         v-model.trim="name"
         required
@@ -78,6 +60,9 @@ function change(path: string, prompt: string, method = "POST") {
       />
       <button @click="secret = ''">已保存，隐藏凭证</button>
     </div>
+    <p v-if="!busy && !error && !items.length">
+      暂无 Agent，请先在「我的 Agent」创建。
+    </p>
     <div v-if="items.length" class="panel">
       <div v-for="agent in items" :key="agent.id" class="projectrow">
         <div class="row wrap">
@@ -86,12 +71,14 @@ function change(path: string, prompt: string, method = "POST") {
           <div class="spacer"></div>
           <template v-if="agent.status === 'active'">
             <button
+              v-if="credentialsOnly"
               :disabled="busy"
               @click="run('/' + agent.id + '/credentials')"
             >
               <KeyRound />签发凭证
             </button>
             <button
+              v-else
               :disabled="busy"
               @click="
                 change(
@@ -104,22 +91,38 @@ function change(path: string, prompt: string, method = "POST") {
             </button>
           </template>
           <button
-            v-else-if="projects.some((p) => p.id === agent.project_id)"
+            v-else-if="
+              !credentialsOnly &&
+              projects.some((p) => p.id === agent.project_id)
+            "
             :disabled="busy"
             @click="run('/' + agent.id + '/enable')"
           >
             重新启用
           </button>
-          <small v-else>请先恢复私有项目</small>
+          <small v-else-if="!credentialsOnly">请先恢复私有项目</small>
         </div>
         <p class="identifier">项目 ID · {{ agent.project_id }}</p>
-        <div class="row wrap" v-for="key in agent.credentials" :key="key.id">
+        <p v-if="credentialsOnly && !agent.credentials.length">暂无凭据</p>
+        <div
+          class="row wrap"
+          v-for="key in credentialsOnly ? agent.credentials : []"
+          :key="key.id"
+        >
           <code>{{ key.key_prefix }}…</code>
           <small>{{
             key.expires_at
               ? new Date(key.expires_at).toLocaleString() + " 到期"
               : "长期有效"
           }}</small>
+          <small
+            >最近使用 ·
+            {{
+              key.last_used_at
+                ? new Date(key.last_used_at).toLocaleString()
+                : "暂无记录"
+            }}</small
+          >
           <div class="spacer"></div>
           <button
             :disabled="busy"
@@ -150,26 +153,6 @@ function change(path: string, prompt: string, method = "POST") {
   </section>
 </template>
 <style scoped>
-.setup {
-  margin-top: 14px;
-  padding: 14px 20px;
-}
-summary {
-  color: var(--green);
-  cursor: pointer;
-  font-weight: 600;
-}
-ol {
-  padding-left: 20px;
-  line-height: 1.9;
-}
-pre {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  background: var(--tint);
-  padding: 12px;
-  border-radius: 8px;
-}
 .secret {
   width: 100%;
   margin: 10px 0;

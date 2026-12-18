@@ -58,6 +58,10 @@ class PlatformMigrationTests(unittest.TestCase):
 
                 upgrade(connection)
                 assert_current(connection)
+                self.assertIn("account_profile", inspect(connection).get_table_names())
+                self.assertEqual(
+                    connection.scalar(text("SELECT count(*) FROM account_profile")), 0
+                )
                 admin_flag = connection.execute(
                     text("SELECT is_admin FROM user_account WHERE id=:id"),
                     {"id": owner_id},

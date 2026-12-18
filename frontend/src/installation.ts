@@ -1,6 +1,6 @@
 import { computed, ref, watch, onBeforeUnmount } from "vue";
 import { api, send, ApiError } from "./api/client";
-import { user, page, refresh, toast } from "./state";
+import { user, page, toast } from "./state";
 
 export type Job = {
   id: string;
@@ -41,14 +41,13 @@ function accept(job: Job | null) {
     toast(
       job.status === "succeeded"
         ? "引擎已安装 · " + job.version
-        : "安装未完成，请查看版本管理",
+        : "安装未完成，请查看后台引擎管理",
     );
-    void refresh();
   }
 }
 export async function poll() {
   stop();
-  if (!user.value) return;
+  if (!user.value?.is_admin) return;
   const ticket = sequence;
   controller = new AbortController();
   const deadline = window.setTimeout(() => {
@@ -83,9 +82,9 @@ export function monitorInstallation() {
       installation.value = null;
       pollingError.value = false;
       submitting.value = false;
-      if (account) void poll();
+      if (account?.is_admin) void poll();
     },
-    { immediate: true },
+    { immediate: true, flush: "sync" },
   );
   watch(page, (p) => {
     if (p === "versions") void poll();
@@ -93,7 +92,8 @@ export function monitorInstallation() {
   onBeforeUnmount(stop);
 }
 export async function submitInstall(target: string, upgrade: boolean) {
-  if (installing.value || submitting.value || !target) return;
+  if (!user.value?.is_admin || installing.value || submitting.value || !target)
+    return;
   const account = user.value;
   submitting.value = true;
   try {

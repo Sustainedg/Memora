@@ -12,15 +12,19 @@ import {
   PenLine,
   History,
   Save,
-  FileText,
+  Link2,
   Eye,
   RotateCcw,
   X,
 } from "@lucide/vue";
+import { router, destination } from "./navigation";
+import { rememberNote, resumeNote } from "./workspace/reading";
+import NoteLinks from "./workspace/NoteLinks.vue";
 import { renderNote } from "./markdown";
 import { api, send, noteUrl, projectsUrl, ApiError, size } from "./api/client";
 import {
   current,
+  user,
   graph,
   note,
   go,
@@ -36,7 +40,6 @@ const path = ref(""),
   text = ref(""),
   original = ref(""),
   hash = ref(""),
-  filter = ref(""),
   editing = ref(false),
   preview = ref(false),
   saving = ref(false),
@@ -57,11 +60,65 @@ watchEffect(
   },
   { flush: "post" },
 );
-const nodes = computed(() =>
-  graph.value?.nodes.filter((n) =>
-    n.path.toLowerCase().includes(filter.value.toLowerCase()),
-  ),
+const title = computed(() =>
+  path.value.split("/").at(-1)?.replace(/\.md$/i, ""),
 );
+watch(
+  [graph, note],
+  ([data, file]) => {
+    const first =
+      data && user.value
+        ? resumeNote(user.value.id, id, data.nodes)
+        : undefined;
+    if (
+      first &&
+      file === undefined &&
+      router.currentRoute.value.name === "notes" &&
+      router.currentRoute.value.params.projectId === id
+    ) {
+      void router.replace(destination("notes", id, first.path));
+    }
+  },
+  { immediate: true },
+);
+const content = ref<HTMLTextAreaElement>();
+const partial = ref<string>();
+const matches = computed(() =>
+  partial.value === undefined
+    ? []
+    : (graph.value?.nodes
+        .filter(
+          (n) =>
+            n.path !== note.value &&
+            n.path.toLowerCase().includes(partial.value!.toLowerCase()),
+        )
+        .slice(0, 6) ?? []),
+);
+function complete() {
+  const field = content.value;
+  partial.value = field?.value
+    .slice(0, field.selectionStart)
+    .match(/\[\[([^\[\]\n]*)$/)?.[1];
+}
+function insert(target: string) {
+  const field = content.value;
+  if (!field || partial.value === undefined) return;
+  const start = field.selectionStart;
+  if (!field.value.slice(0, start).endsWith("[[" + partial.value)) {
+    partial.value = undefined;
+    return;
+  }
+  const end = field.value.slice(start, start + 2) === "]]" ? start + 2 : start;
+  field.setRangeText(
+    target.replace(/\.md$/i, "") + "]]",
+    start - partial.value.length,
+    end,
+    "end",
+  );
+  text.value = field.value;
+  partial.value = undefined;
+  field.focus();
+}
 let seq = 0,
   revisionSeq = 0;
 watch(
@@ -74,6 +131,7 @@ watch(
   { flush: "sync" },
 );
 async function load(file?: string) {
+  partial.value = undefined;
   const ticket = ++seq;
   revisionSeq++;
   history.value = undefined;
@@ -90,6 +148,8 @@ async function load(file?: string) {
   try {
     const doc = await api<Doc>(noteUrl(id, file));
     if (ticket !== seq) return;
+    if (user.value && current.value?.id === id)
+      rememberNote(user.value.id, id, file);
     original.value = text.value = doc.content;
     hash.value = doc.sha256;
   } catch (e) {
@@ -107,7 +167,7 @@ function cancel() {
 }
 function goEmpty() {
   dirty.value = false;
-  note.value = undefined;
+  void go("notes");
 }
 async function save() {
   if (saving.value || !editing.value) return;
@@ -137,7 +197,7 @@ async function save() {
     editing.value = false;
     original.value = text.value;
     hash.value = result.sha256;
-    note.value = result.path;
+    if (created) void router.replace(destination("notes", id, result.path));
     toast("笔记已保存");
     void refresh(id);
   } catch (e) {
@@ -190,26 +250,12 @@ onBeforeUnmount(() => {
 });
 </script>
 <template>
-  <div class="library">
-    <section class="panel collection">
-      <h2>
-        <Files />全部笔记 <small>{{ nodes?.length }}</small>
-      </h2>
-      <input type="search" placeholder="筛选标题或路径" v-model="filter" />
-      <button
-        v-for="n in nodes"
-        :key="n.id"
-        :class="{ active: n.path === note }"
-        @click="go('notes', n.path)"
-      >
-        <FileText /><span class="truncate">{{ n.path }}</span>
-      </button>
-      <p v-if="!nodes?.length">{{ filter ? "无匹配笔记" : "暂无笔记" }}</p>
-    </section>
-    <section class="panel editor">
+  <div class="writing">
+    <section class="editor">
       <div v-if="note === undefined" class="empty">
         <Files />
-        <h3>选择笔记开始阅读</h3>
+        <h3>{{ graph ? "开始你的第一篇笔记" : "正在加载笔记…" }}</h3>
+        <p v-if="graph">在正文中输入 [[ ，把两篇笔记连接起来。</p>
         <button class="primary" @click="go('notes', '')">新建笔记</button>
       </div>
       <p v-else-if="loading">正在读取…</p>
@@ -225,8 +271,11 @@ onBeforeUnmount(() => {
             placeholder="笔记名称，如 读书/随笔"
             :disabled="saving"
           />
-          <b class="truncate" v-else>{{ path }}</b>
-          <div class="spacer"></div>
+          <span class="truncate breadcrumb" v-else
+            >{{ current?.name }}　/　{{
+              path.replace(/\.md$/i, "").split("/").join("　/　")
+            }}</span
+          >
           <template v-if="editing"
             ><button @click="preview = !preview">
               <Eye />{{ preview ? "编辑" : "预览" }}</button
@@ -255,7 +304,7 @@ onBeforeUnmount(() => {
             重新加载
           </button>
         </div>
-        <p class="error">{{ historyError }}</p>
+        <p v-if="historyError" class="error">{{ historyError }}</p>
         <div v-if="history" class="history">
           <div class="row">
             <b>历史版本 · 最近 30 次修改</b
@@ -282,18 +331,164 @@ onBeforeUnmount(() => {
             </button></template
           >
         </div>
-        <textarea
-          v-else-if="editing && !preview"
-          :disabled="saving"
-          v-model="text"
-          placeholder="用 Markdown 记录想法，通过 [[笔记名称]] 连接已有笔记…"
-        ></textarea>
-        <article v-else ref="article"></article>
+        <template v-else-if="editing && !preview">
+          <div v-if="matches.length" class="suggestions">
+            <button
+              v-for="item in matches"
+              :key="item.path"
+              @mousedown.prevent
+              @click="insert(item.path)"
+            >
+              <Link2 /><span class="truncate">{{ item.path }}</span>
+            </button>
+          </div>
+          <textarea
+            ref="content"
+            @input="complete"
+            @click="complete"
+            @keyup.home="complete"
+            @keyup.end="complete"
+            @keyup.up="complete"
+            @keyup.down="complete"
+            @keyup.left="complete"
+            @keyup.right="complete"
+            @keydown.esc="partial = undefined"
+            @keydown.enter="
+              (e) => {
+                if (!e.isComposing && matches[0]) {
+                  e.preventDefault();
+                  insert(matches[0].path);
+                }
+              }
+            "
+            :disabled="saving"
+            v-model="text"
+            placeholder="用 Markdown 记录想法，通过 [[笔记名称]] 连接已有笔记…"
+          ></textarea>
+        </template>
+        <div v-else class="paper" :key="path">
+          <h1 v-if="!/^#\s/.test(text.trim())">{{ title }}</h1>
+          <article ref="article"></article>
+        </div>
+
         <small v-if="editing"
           >{{ text.length }} 字符 · {{ dirty ? "尚未保存" : "未修改" }} · Ctrl S
           保存</small
         >
       </template>
+      <div class="docstatus" v-if="!editing">
+        <span>{{ text.length }} 字符</span
+        ><span>{{ graph?.nodes.length ?? "—" }} 篇笔记</span>
+      </div>
     </section>
+    <NoteLinks />
   </div>
 </template>
+<style scoped>
+.writing {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+}
+.writing .editor {
+  min-width: 0;
+  min-height: 0;
+  flex: 1;
+  padding: 0 22px 12px;
+  overflow: auto;
+  gap: 12px;
+}
+.editor > .row {
+  position: sticky;
+  top: 0;
+  background: white;
+  padding: 7px 0;
+  border-bottom: 1px solid #efedf2;
+  z-index: 1;
+  font-size: 13px;
+}
+.breadcrumb {
+  flex: 1;
+  color: var(--muted);
+}
+.editor .paper,
+.editor textarea,
+.suggestions {
+  width: min(100%, 760px);
+  margin: 0 auto;
+}
+.editor .paper {
+  padding: clamp(10px, 3vw, 48px) clamp(0px, 2vw, 32px) 48px;
+  overflow-wrap: anywhere;
+}
+.editor article {
+  padding: 0;
+  font-size: 16px;
+  line-height: 1.95;
+}
+.paper h1,
+.paper :deep(h1) {
+  font-size: clamp(24px, 2.2vw, 34px);
+  letter-spacing: -0.6px;
+  line-height: 1.4;
+}
+.paper :deep(h2) {
+  margin-top: 1.5em;
+}
+.paper :deep(a) {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  color: var(--green);
+  cursor: pointer;
+}
+.paper :deep(blockquote) {
+  border-left: 3px solid #9475dc;
+  margin: 1em 0;
+  padding: 1px 18px;
+  background: #f6f3fc;
+}
+.paper :deep(pre) {
+  background: #f5f4f8;
+}
+.docstatus {
+  display: flex;
+  justify-content: flex-end;
+  gap: 18px;
+  margin-top: auto;
+  font-size: 12px;
+  color: var(--muted);
+}
+.suggestions {
+  background: #f7f5fc;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.suggestions button {
+  max-width: 100%;
+}
+.suggestions button:first-child {
+  color: var(--green);
+}
+.editor textarea {
+  padding: 18px 0;
+  line-height: 1.9;
+}
+@media (max-width: 800px) {
+  .writing .editor {
+    padding: 0 14px 10px;
+  }
+  .editor .paper {
+    padding: 12px 2px 40px;
+  }
+  .editor > .row {
+    gap: 3px;
+  }
+  .editor > .row .spacer {
+    display: none;
+  }
+  .breadcrumb {
+    min-width: 48px;
+  }
+}
+</style>

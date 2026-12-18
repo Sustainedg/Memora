@@ -1,6 +1,7 @@
 """Read-only Project-scoped views over isolated Basic Memory data."""
 
 import asyncio
+import heapq
 import re
 import sqlite3
 from contextlib import closing
@@ -234,26 +235,50 @@ async def resolve_project_bindings(
 
 def _graph(notes_dir: Path) -> dict[str, list[dict[str, object]]]:
     """Build one Project's Markdown wikilink graph."""
-    files = safe_markdown_files(notes_dir)
-    if not files:
-        return {"nodes": [], "edges": []}
+    return _file_graph(notes_dir, safe_markdown_files(notes_dir))
+
+
+def project_activity(root: Path) -> tuple[int, int, list[tuple[int, str]]]:
+    """Count resolved directed links using the same files as the graph."""
+    files = safe_markdown_files(root)
+    edges = _resolved_edges(root, files)
+    recent = heapq.nlargest(
+        6,
+        (
+            (int(file.stat().st_mtime * 1000), file.relative_to(root).as_posix())
+            for file in files
+        ),
+    )
+    return len(files), len(edges), recent
+
+
+def _resolved_edges(notes_dir: Path, files: list[Path]) -> set[tuple[str, str]]:
     by_title = {path.stem.casefold(): path for path in files}
     by_path = {
         path.relative_to(notes_dir).with_suffix("").as_posix().casefold(): path
         for path in files
     }
-    nodes = []
     edges = set()
     for path in files:
         relative = path.relative_to(notes_dir).as_posix()
         content = path.read_text("utf-8", errors="replace")
-        nodes.append({"id": relative, "title": path.stem, "path": relative, "links": 0})
         for target in WIKILINK.findall(content):
             destination = by_path.get(target.strip().casefold()) or by_title.get(
                 target.strip().casefold()
             )
             if destination:
                 edges.add((relative, destination.relative_to(notes_dir).as_posix()))
+    return edges
+
+
+def _file_graph(
+    notes_dir: Path, files: list[Path]
+) -> dict[str, list[dict[str, object]]]:
+    edges = _resolved_edges(notes_dir, files)
+    nodes = []
+    for path in files:
+        relative = path.relative_to(notes_dir).as_posix()
+        nodes.append({"id": relative, "title": path.stem, "path": relative, "links": 0})
     counts = {node["id"]: 0 for node in nodes}
     for source, target in edges:
         counts[source] += 1

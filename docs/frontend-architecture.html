@@ -1,0 +1,586 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>前端架构图 · Memora</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      :root {
+        --ink: #142e40;
+        --sub: #536878;
+        --line: #d8e2e6;
+        --teal: #087567;
+        --mint: #e4f6f0;
+        --blue: #345fbb;
+        --purple: #7251ad;
+        --ochre: #a05912;
+      }
+      body {
+        margin: 0;
+        background: #f5f8f9;
+        color: var(--ink);
+        font:
+          15px/1.65 "Segoe UI",
+          "Microsoft YaHei",
+          sans-serif;
+      }
+      main,
+      header > div {
+        max-width: 1232px;
+        margin: auto;
+        padding: 0 36px;
+      }
+      header {
+        background: white;
+        border-bottom: 1px solid var(--line);
+      }
+      .flex,
+      nav,
+      button,
+      .label,
+      .brand,
+      .top,
+      .n,
+      .tag,
+      .project {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      header > div,
+      .top {
+        justify-content: space-between;
+      }
+      header > div {
+        height: 64px;
+      }
+      .brand {
+        font-size: 17px;
+        font-weight: 700;
+        letter-spacing: -0.4px;
+      }
+      .logo,
+      .icon {
+        display: grid;
+        place-items: center;
+        border-radius: 10px;
+        width: 36px;
+        height: 36px;
+        flex: none;
+        background: var(--ink);
+        color: white;
+      }
+      svg {
+        width: 21px;
+        height: 21px;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 1.7;
+        stroke-linejoin: round;
+        stroke-linecap: round;
+      }
+      button {
+        cursor: pointer;
+        border: none;
+        background: transparent;
+        color: inherit;
+        font: inherit;
+        border-radius: 8px;
+        padding: 7px 13px;
+        font-weight: 600;
+      }
+      button:hover {
+        background: #edf3f6;
+      }
+      button:focus-visible {
+        outline: 3px solid #008cbe;
+        outline-offset: 3px;
+      }
+      #print {
+        font-size: 13px;
+        color: var(--sub);
+        border: 1px solid var(--line);
+      }
+      #print svg {
+        width: 16px;
+        height: 16px;
+      }
+      h1,
+      h2,
+      h3,
+      p {
+        margin: 0;
+      }
+      h1 {
+        font-size: clamp(28px, 3vw, 38px);
+        letter-spacing: -1.2px;
+        line-height: 1.3;
+      }
+      h2 {
+        font-size: 23px;
+        letter-spacing: -0.6px;
+      }
+      h3 {
+        font-size: 16px;
+      }
+      .intro {
+        margin: 40px 0 22px;
+      }
+      .flex {
+        justify-content: space-between;
+        flex-wrap: wrap;
+      }
+      a {
+        color: var(--teal);
+        text-decoration: none;
+        font-weight: 600;
+      }
+      a:hover {
+        text-decoration: underline;
+      }
+      nav {
+        flex-wrap: wrap;
+        gap: 10px 26px;
+      }
+      p {
+        color: var(--sub);
+        margin-top: 6px;
+      }
+      section {
+        margin: 38px 0;
+        scroll-margin-top: 16px;
+      }
+      small {
+        font-weight: 700;
+        letter-spacing: 1px;
+        color: var(--teal);
+      }
+      h2 {
+        margin-bottom: 14px;
+      }
+      article,
+      .box {
+        background: white;
+        border: 1px solid var(--line);
+        border-radius: 16px;
+        padding: 24px;
+        min-width: 0;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 18px;
+      }
+      .map {
+        text-align: center;
+        background: #edf2f5;
+      }
+      .map .grid {
+        position: relative;
+        margin: 22px 0;
+      }
+      .map article {
+        border-top: 4px solid var(--teal);
+      }
+      .map article + article {
+        border-color: var(--blue);
+      }
+      .map article + article small {
+        color: var(--blue);
+      }
+      .line {
+        border-radius: 9px;
+        background: white;
+        padding: 12px;
+        border: 1px solid var(--line);
+      }
+      .line:last-child,
+      output {
+        background: var(--mint);
+        color: var(--teal);
+      }
+      code {
+        overflow-wrap: anywhere;
+        font-size: 0.94em;
+      }
+      .tabs {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      button[aria-pressed="true"],
+      .logo {
+        background: var(--ink);
+        color: white;
+      }
+      ol {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        padding: 0;
+        list-style: none;
+        gap: 14px;
+        counter-reset: step;
+      }
+      li {
+        border-top: 2px solid var(--line);
+        padding: 12px 0;
+        min-width: 0;
+      }
+      li:before {
+        counter-increment: step;
+        content: "0" counter(step);
+        display: block;
+        color: var(--teal);
+        font-weight: 700;
+      }
+      output {
+        display: block;
+        padding: 14px;
+        border-radius: 10px;
+      }
+      label {
+        display: inline-flex;
+        gap: 8px;
+        align-items: center;
+        cursor: pointer;
+        margin: 14px 18px 14px 0;
+      }
+      input {
+        accent-color: var(--teal);
+      }
+      table {
+        border-collapse: collapse;
+        width: 100%;
+        text-align: left;
+      }
+      td,
+      th {
+        padding: 14px 8px;
+        border-bottom: 1px solid var(--line);
+        vertical-align: top;
+      }
+      th {
+        color: var(--teal);
+      }
+      td:first-child {
+        width: 23%;
+        font-weight: 600;
+      }
+      @media (max-width: 720px) {
+        main,
+        header > div {
+          padding: 0 15px;
+        }
+        .grid,
+        ol {
+          grid-template-columns: 1fr;
+        }
+        .box,
+        article {
+          padding: 15px;
+        }
+        table {
+          font-size: 13px;
+        }
+        td,
+        th {
+          padding: 9px 4px;
+          overflow-wrap: anywhere;
+        }
+        .brand {
+          font-size: 15px;
+        }
+        nav {
+          gap: 8px 16px;
+        }
+      }
+      @media print {
+        nav,
+        #print,
+        .tabs,
+        .lab {
+          display: none;
+        }
+        article,
+        tr,
+        .box {
+          break-inside: avoid;
+        }
+        main {
+          padding: 0;
+        }
+        section {
+          margin: 18px 0;
+        }
+        body {
+          background: white;
+          font-size: 12px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="flex">
+        <div class="brand">
+          <span class="logo"
+            ><svg viewBox="0 0 24 24">
+              <path
+                d="M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"
+              /></svg></span
+          >Memora
+        </div>
+        <a href="backend-architecture.html">后端架构 ↗</a
+        ><button id="print">打印 / 保存 PDF</button>
+      </div>
+    </header>
+    <main>
+      <div class="intro">
+        <div class="flex">
+          <h1>Memora 前端架构</h1>
+          <small>Vue 3　/　TypeScript　/　Vue Router</small>
+        </div>
+        <p>
+          从个人知识空间进入笔记，或从系统后台管理引擎。沿着一次操作查看页面、请求和授权边界。
+        </p>
+      </div>
+      <nav>
+        <a href="#map">01　应用入口</a><a href="#modules">02　模块边界</a
+        ><a href="#flow">03　请求路径</a><a href="#access">04　权限推演</a
+        ><a href="#next">05　扩展计划</a>
+      </nav>
+      <section id="map">
+        <small>01　/　当前设计</small>
+        <h2>同一套登录，两套独立布局</h2>
+        <div class="box map">
+          <div class="line">
+            <b>App.vue　·　Login.vue　·　会话恢复</b>
+            <p>GET /api/me 确认身份，路由守卫决定可进入的页面</p>
+          </div>
+          <div class="grid">
+            <article>
+              <small>↓　已登录用户　·　/app</small>
+              <h2>个人知识空间</h2>
+              文件目录　笔记编辑　双向链接　局部图谱
+              <p>项目内阅读、编辑、图谱与双向链接</p>
+              <p>设置中心集中管理资料、头像和工作区</p>
+            </article>
+            <article>
+              <small>↓　管理员　·　/admin</small>
+              <h2>系统管理后台</h2>
+              平台概览　引擎版本　安装进度
+              <p>只汇总数量、存储和索引状态</p>
+              <p>独立地址登录，用户网站不提供跳转</p>
+            </article>
+          </div>
+          <div class="line">
+            <b>↓　共享 api/client.ts</b>　认证头 · 错误转换 · 会话失效
+          </div>
+          <div class="line">
+            <b>↓　FastAPI 逐请求授权</b>　工作区归属与项目动作　/　管理员角色
+          </div>
+        </div>
+      </section>
+      <section id="modules">
+        <small>02　/　代码地图</small>
+        <h2>新增功能应该放在哪里？</h2>
+        <div class="box">
+          <table>
+            <thead>
+              <tr>
+                <th>模块</th>
+                <th>负责</th>
+                <th>边界</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>navigation.ts</code><br /><code>router.ts</code></td>
+                <td>注册嵌套路由、按需加载布局与页面、保护未保存编辑。</td>
+                <td>页面地址表达目标，权限以服务端为准。</td>
+              </tr>
+              <tr>
+                <td>workspace/</td>
+                <td>
+                  目录、关联面板、个人资料和设置中心。复用 Notes、Graph、Finder
+                  等功能组件。
+                </td>
+                <td>统计位于设置中心。图谱与链接限定在所选项目。</td>
+              </tr>
+              <tr>
+                <td>admin/</td>
+                <td>
+                  独立布局、全局汇总和引擎版本页。安装任务由 installation.ts
+                  跟踪。
+                </td>
+                <td>进入后台无需先加载个人项目。任务重连只查询状态。</td>
+              </tr>
+              <tr>
+                <td>state.ts</td>
+                <td>身份、项目、当前笔记和编辑状态。切换项目终止旧加载。</td>
+                <td>退出清空会话。一次性凭据只保留在签发组件内。</td>
+              </tr>
+              <tr>
+                <td>api/ · markdown.ts</td>
+                <td>
+                  统一 HTTP 请求与类型。Markdown 解析后清洗，链接使用 DOM 构造。
+                </td>
+                <td>页面不自行拼认证头，不直接注入用户 HTML。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+      <section id="flow">
+        <small>03　/　交互流程</small>
+        <h2>跟踪一次请求</h2>
+        <div class="box">
+          <div class="tabs"></div>
+          <div id="steps" aria-live="polite"></div>
+        </div>
+      </section>
+      <section id="access">
+        <small>04　/　权限推演</small>
+        <h2>管理员可以看别人的笔记吗？</h2>
+        <div class="box lab">
+          <p>
+            本地规则演示，不发送网络请求。改变身份和项目状态，观察三个操作的结果。
+          </p>
+          <label><input type="checkbox" checked />已登录</label
+          ><label><input type="checkbox" checked />管理员</label
+          ><label><input type="checkbox" />本人工作区</label
+          ><label><input type="checkbox" checked />项目正常</label
+          ><output aria-live="polite"></output>
+        </div>
+        <p>
+          管理员角色允许查看平台汇总和提交全局安装。读取笔记仍需所属工作区匹配、项目处于活动状态且有读取权限。Agent
+          使用独立凭据和项目授权。
+        </p>
+      </section>
+      <section id="next">
+        <small>05　/　演进</small>
+        <h2>交付范围与下一步</h2>
+        <div class="grid">
+          <article>
+            <small>本阶段</small>
+            <h3>笔记工作台与设置中心</h3>
+            <p>
+              后台使用现有平台汇总与安装接口。笔记工作台支持目录、链接补全、局部图谱和双向跳转。设置中心提供个人资料、头像、项目和访问凭据管理。
+            </p>
+          </article>
+          <article>
+            <small>后续目标 · 尚未实现</small>
+            <h3>扩展前先定义数据权限</h3>
+            <p>
+              收藏和回顾需要用户级存储。跨项目链接需要目标项目授权与重名规则。用户管理、配额、审计与备份需独立后台接口和操作审计。
+            </p>
+          </article>
+        </div>
+      </section>
+    </main>
+    <script>
+      const scenarios = [
+        [
+          "空间统计",
+          "打开设置中心的空间统计",
+          "请求 workspace/overview",
+          "按身份选取活动项目",
+          "汇总计数与最近更新",
+          "归档项目不参与统计。失败可重试，不将失败显示为零。",
+        ],
+        [
+          "保存头像",
+          "选择本地图片",
+          "裁成 96 × 96 像素",
+          "PUT /api/me/profile",
+          "按身份与版本写入",
+          "仅本人可写。服务端校验像素编码，版本过期返回 409。登录邮箱和管理员角色不在可写字段内。",
+        ],
+        [
+          "阅读笔记",
+          "选择项目与笔记",
+          "携带项目 ID 请求正文",
+          "校验归属、状态与动作",
+          "清洗 Markdown 并展示链接",
+          "显式项目不可用时停止，禁止改读默认项目的同名笔记。",
+        ],
+        [
+          "安装引擎",
+          "进入 /admin/engine",
+          "管理员确认全局影响",
+          "提交安装并接收任务 ID",
+          "查询 installation/job",
+          "重复提交返回 409 后接回任务。刷新恢复查询，断网不会自动重装。",
+        ],
+        [
+          "切换账号",
+          "退出当前身份",
+          "终止项目加载与轮询",
+          "清除项目和一次性凭据",
+          "重新请求 me 确认身份",
+          "旧账号的迟到响应不能覆盖新会话。401 只使对应会话失效，403 保留登录。",
+        ],
+      ];
+      const steps = document.querySelector("#steps");
+      scenarios.forEach(([name, ...items], i) => {
+        const button = document.createElement("button");
+        button.textContent = name;
+        document.querySelector(".tabs").append(button);
+        const flow = document.createElement("div"),
+          list = document.createElement("ol"),
+          hint = document.createElement("output");
+        hint.textContent = items.pop();
+        for (const item of items) {
+          const li = document.createElement("li");
+          li.textContent = item;
+          list.append(li);
+        }
+        flow.append(list, hint);
+        steps.append(flow);
+        button.onclick = () => {
+          Array.from(steps.children).forEach((el, j) => (el.hidden = j !== i));
+          document
+            .querySelectorAll(".tabs button")
+            .forEach((el, j) =>
+              el.setAttribute("aria-pressed", String(j === i)),
+            );
+        };
+      });
+      document.querySelector(".tabs button").click();
+      function simulate() {
+        const [login, admin, own, active] = Array.from(
+          document.querySelectorAll("input"),
+          (el) => el.checked,
+        );
+        const result = (allow) =>
+          !login ? "需要登录" : allow ? "允许" : "拒绝";
+        document.querySelector(".lab output").textContent =
+          "读取笔记 · " +
+          result(own && active) +
+          "　　平台汇总 · " +
+          result(admin) +
+          "　　提交安装 · " +
+          result(admin);
+      }
+      document.querySelector(".lab").onchange = simulate;
+      simulate();
+      document.querySelector("#print").onclick = () => window.print();
+      window.onbeforeprint = () =>
+        Array.from(steps.children).forEach((el, i) => {
+          el.hidden = false;
+          el.prepend(
+            Object.assign(document.createElement("b"), {
+              textContent: scenarios[i][0],
+            }),
+          );
+        });
+      window.onafterprint = () => {
+        steps.querySelectorAll("b").forEach((el) => el.remove());
+        document.querySelector(".tabs button[aria-pressed=true]").click();
+      };
+    </script>
+  </body>
+</html>

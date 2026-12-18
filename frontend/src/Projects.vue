@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import Members from "./Members.vue";
-import Agents from "./Agents.vue";
+
 import { ref, onMounted, onBeforeUnmount } from "vue";
 import {
   FolderOpen,
@@ -84,14 +84,14 @@ async function act(
     );
     await Promise.all([list(), refresh()]);
   } catch (e) {
-    toast(e);
+    if (alive) toast(e);
   } finally {
     pending.value = false;
   }
 }
 </script>
 <template>
-  <h1>项目管理</h1>
+  <h1>我的项目</h1>
   <p>每个项目单独保存笔记和图谱。切换项目不会改变默认项目。</p>
   <form class="panel row create" @submit.prevent="act('create')">
     <input
@@ -162,5 +162,4 @@ async function act(
       <Archive />暂无归档项目
     </div>
   </section>
-  <Agents />
 </template>

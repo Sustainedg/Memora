@@ -77,3 +77,24 @@ it("重复提交后接回已有任务", async () => {
   await expect(submitInstall("1.0", false)).rejects.toThrow("已有安装任务");
   expect(installation.value?.id).toBe("job-1");
 });
+
+it("普通账号不会请求后台任务或提交安装", async () => {
+  user.value = { id: "other", email: "other@example.com", is_admin: false };
+  const get = vi.spyOn(client, "api"),
+    post = vi.spyOn(client, "send");
+  await poll();
+  await submitInstall("1.0", false);
+  expect(get).not.toHaveBeenCalled();
+  expect(post).not.toHaveBeenCalled();
+});
+it("安装进度断网后继续查询而不重复提交", async () => {
+  const get = vi
+    .spyOn(client, "api")
+    .mockRejectedValueOnce(Error("offline"))
+    .mockResolvedValueOnce(running);
+  await poll();
+  expect(pollingError.value).toBe(true);
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(get).toHaveBeenCalledTimes(2);
+  expect(installing.value).toBe(true);
+});

@@ -18,7 +18,9 @@
 - 创建请求可携带 request_id，在同一 Workspace 内重试返回已创建的活动项目。数据库约束限制活动默认项目至多一个。归档保留文件和名称，原目录丢失时恢复返回 409。
 - 内容请求通过 owner_access 解析人类所有者、操作、项目和根目录。读取返回 SHA-256，平台编辑器更新时提交预期版本。history/{project_id} 下按相对路径摘要保存最多 30 份旧正文，适用于平台编辑器及 Agent 更新接口。
 - Vue 3 前端使用独立页面组件、统一请求客户端和工作区状态。工作区设置从 API 获取枚举和范围，PUT /api/setup/settings 统一验证并原子替换配置。平台版本切换由管理员执行，单工作区重启由所属用户执行。
-- 项目管理页支持共享项目创建、成员授权、Agent 生命周期和凭证管理。顶部搜索框支持当前项目离线查找，以及选择多个项目进行全文、语义和混合检索。设置接口只允许白名单内的标量参数。
+- [前端架构图](frontend-architecture.html) 与 [ADR-0006](decisions/0006-frontend-spaces.md) 说明双入口和权限边界。Vue Router 以 /app 和 /admin 区分个人空间和管理后台。/app 打开笔记工作台，/admin 仅通过独立地址进入。设置中心的空间统计 GET /api/workspace/overview 只统计所属工作区的活动项目、笔记、已解析链接以及工作区未撤销凭据。GET /api/admin/overview 增加活动项目数，仍仅向管理员提供平台汇总。
+- GET /api/me/profile 与 PUT /api/me/profile 按已认证用户 ID 读取和保存个人资料。迁移 0007_profile 增加 account_profile 表，头像只保存固定尺寸像素数据。资料版本冲突返回 409。
+- 设置中心「项目管理」支持共享项目创建、成员授权。「我的 Agent」和「访问凭据」分别管理生命周期和凭据。顶部搜索框支持当前项目离线查找，以及选择多个项目进行全文、语义和混合检索。设置接口只允许白名单内的标量参数。
 - 注册锁、运行时安装锁和 API 子进程登记是进程内状态；部署文档要求单实例运行。平台元数据使用 Alembic 版本化迁移，并将旧 notes 路径回填为默认 Project。
 
 [Agent MCP 接入指南](agent-mcp.md) 介绍客户端配置。平台在 /mcp/agent 提供无状态 Streamable HTTP。MCP 和 REST 共用 AgentMemory 应用服务，MCP 仅开放项目发现、笔记列表、读取、创建、更新、删除、搜索和图谱。

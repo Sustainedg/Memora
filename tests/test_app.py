@@ -63,6 +63,57 @@ class PlatformAuthTests(unittest.TestCase):
         self.assertTrue(admin.json()["is_admin"])
         self.assertFalse(member.json()["is_admin"])
 
+    def test_profile_owner_version_and_avatar_validation(self) -> None:
+        url = "/api/me/profile"
+        owner = {"Authorization": f"Bearer {self.member_token}"}
+        admin = {"Authorization": f"Bearer {self.admin_token}"}
+        self.assertEqual(self.client.get(url).status_code, 401)
+        blank = self.client.get(url, headers=owner).json()
+        self.assertEqual(
+            blank, dict(display_name="", bio="", avatar_rgba="", version=0)
+        )
+        data = {
+            **blank,
+            "display_name": "小林",
+            "bio": "我的简介",
+            "avatar_rgba": "A" * 49152,
+        }
+        self.assertEqual(self.client.put(url, json=data).status_code, 401)
+        for fields in (
+            {"user_id": "other"},
+            {"is_admin": True},
+            {"email": "new@example.com"},
+            {"avatar_rgba": "https://example.com/a.png"},
+            {"avatar_rgba": "A" * 49151},
+            {"avatar_rgba": "!" * 49152},
+            {"display_name": "x" * 65},
+            {"bio": "x" * 281},
+            {"version": -1},
+        ):
+            self.assertEqual(
+                self.client.put(
+                    url, headers=owner, json={**data, **fields}
+                ).status_code,
+                422,
+            )
+        result = self.client.put(url, headers=owner, json=data)
+        self.assertEqual(result.headers["cache-control"], "no-store")
+        self.assertEqual(result.json(), {**data, "version": 1})
+        self.assertEqual(self.client.get(url, headers=owner).json(), result.json())
+        self.assertEqual(self.client.get(url, headers=admin).json(), blank)
+        self.assertEqual(
+            self.client.put(url, headers=owner, json=data).status_code, 409
+        )
+        removed = {**result.json(), "avatar_rgba": ""}
+        self.assertEqual(
+            self.client.put(url, headers=owner, json=removed).json(),
+            {**removed, "version": 2},
+        )
+        self.assertEqual(
+            self.client.put(url, headers=owner, json=removed).status_code, 409
+        )
+        self.assertEqual(self.client.get(url, headers=admin).json(), blank)
+
     def test_registration_password_minimum(self) -> None:
         credentials = {"email": "boundary@example.com", "password": "12345678"}
         self.assertEqual(
@@ -494,6 +545,9 @@ class PlatformAuthTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["users"], 2)
         self.assertEqual(response.json()["workspaces"], 2)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertEqual(response.json()["projects"], 2)
+        self.assertNotIn("recent", response.json())
         self.assertEqual(response.json()["notes"], 0)
         forbidden = self.client.get(
             "/api/admin/overview",
@@ -573,6 +627,49 @@ class PrivateAgentTests(unittest.TestCase):
             url, headers=self.owner, json=dict(access=access, version=version)
         )
         self.assertEqual(response.status_code, status, response.text)
+
+    def test_personal_overview_scopes_projects_links_and_credentials(self):
+        url = "/api/workspace/overview"
+        control, pid, agent, key = self.agent("One")
+        _, foreign, other, _ = self.agent("Two", self.other)
+        self.write(pid, agent, "private body [[same]] [[same]] [[missing]]")
+        self.write(foreign, other, "other body")
+        shared = self.shared()
+        saved = self.client.post(
+            f"{self.projects}/{shared}/notes?path=same.md",
+            headers=self.owner,
+            json={"content": "another project"},
+        )
+        self.assertEqual(saved.status_code, 200)
+        for headers in (agent, {}):
+            self.assertEqual(self.client.get(url, headers=headers).status_code, 401)
+            self.assertEqual(
+                self.client.get("/api/me/profile", headers=headers).status_code, 401
+            )
+        response = self.client.get(
+            url, headers=self.owner, params={"workspace_id": foreign}
+        )
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        data = response.json()
+        self.assertEqual(data["projects"], 3)
+        self.assertEqual(data["notes"], 2)
+        self.assertEqual(data["links"], 1)
+        self.assertEqual(data["credentials"], 1)
+        self.assertEqual({n["project_id"] for n in data["recent"]}, {pid, shared})
+        self.assertNotIn(foreign, response.text)
+        self.assertNotIn("body", response.text)
+        self.assertNotIn(key, response.text)
+        self.client.delete(control + "/credentials/" + key, headers=self.owner)
+        self.client.delete(self.projects + "/" + shared, headers=self.owner)
+        updated = self.client.get(url, headers=self.owner).json()
+        self.assertEqual(updated["credentials"], 0)
+        self.assertEqual(updated["projects"], 2)
+        self.assertEqual(updated["notes"], 1)
+        self.assertEqual(len(updated["recent"]), 1)
+        self.assertEqual(updated["recent"][0]["project_id"], pid)
+        self.assertEqual(
+            self.client.get(url, headers=self.other).json()["credentials"], 1
+        )
 
     def test_search_requires_explicit_synchronized_scope(self):
         _, pid, auth, _ = self.agent("Search")

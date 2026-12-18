@@ -8,10 +8,16 @@ from fastapi.responses import Response
 
 from basic_memory_platform.api.dependencies import (
     Action,
+    agents,
     owner_access,
     project_payload,
     projects,
 )
+from basic_memory_platform.application.overview import (
+    KnowledgeOverview,
+    knowledge_overview,
+)
+from basic_memory_platform.application.projects import ProjectPathViolation
 from basic_memory_platform.auth import authenticated_user, user_workspace
 from basic_memory_platform.infrastructure.db.models import Project, User, Workspace
 from basic_memory_platform.infrastructure.db.session import DATA_ROOT
@@ -22,6 +28,18 @@ from basic_memory_platform.workspace import (
 )
 
 router = APIRouter(prefix="/api", tags=["workspace"])
+
+
+@router.get("/workspace/overview")
+async def personal_overview(
+    response: Response, user: User = Depends(authenticated_user)
+) -> KnowledgeOverview:
+    response.headers["Cache-Control"] = "no-store"
+    workspace = await user_workspace(user)
+    try:
+        return await knowledge_overview(workspace, projects, agents)
+    except (ProjectPathViolation, OSError) as exc:
+        raise HTTPException(503, "知识概览暂不可用，请重试") from exc
 
 
 @router.get("/dashboard")

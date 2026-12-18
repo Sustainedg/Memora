@@ -4,17 +4,27 @@ import asyncio
 from pathlib import Path
 
 from pwdlib import PasswordHash
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from basic_memory_platform.auth import token_for
 from basic_memory_platform.infrastructure.config import WorkspaceConfigStore
-from basic_memory_platform.infrastructure.db.models import Project, User, Workspace
+from basic_memory_platform.infrastructure.db.models import (
+    AccountProfile,
+    Project,
+    User,
+    Workspace,
+)
 from basic_memory_platform.manager import provision_workspace_database
 
 
 class AccountAlreadyExists(Exception):
     """An account already uses the submitted email address."""
+
+
+class ProfileConflict(Exception):
+    """Another session updated this account's profile."""
 
 
 class InvalidCredentials(Exception):
@@ -89,3 +99,46 @@ class AccountService:
             if not valid:
                 raise InvalidCredentials
             return token_for(user)
+
+    async def profile(self, user: User) -> AccountProfile:
+        async with self._sessions() as session:
+            return await session.get(AccountProfile, user.id) or AccountProfile(
+                user_id=user.id, display_name="", bio="", avatar_rgba="", version=0
+            )
+
+    async def save_profile(
+        self, user: User, display_name: str, bio: str, avatar_rgba: str, version: int
+    ) -> AccountProfile:
+        async with self._sessions() as session:
+            if version == 0:
+                profile = AccountProfile(
+                    user_id=user.id,
+                    display_name=display_name,
+                    bio=bio,
+                    avatar_rgba=avatar_rgba,
+                    version=1,
+                )
+                session.add(profile)
+                try:
+                    await session.flush()
+                except IntegrityError as exc:
+                    raise ProfileConflict from exc
+            else:
+                profile = await session.scalar(
+                    update(AccountProfile)
+                    .where(
+                        AccountProfile.user_id == user.id,
+                        AccountProfile.version == version,
+                    )
+                    .values(
+                        display_name=display_name,
+                        bio=bio,
+                        avatar_rgba=avatar_rgba,
+                        version=version + 1,
+                    )
+                    .returning(AccountProfile)
+                )
+                if profile is None:
+                    raise ProfileConflict
+            await session.commit()
+            return profile

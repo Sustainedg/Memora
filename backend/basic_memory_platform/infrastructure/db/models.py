@@ -43,6 +43,18 @@ class User(Base):
     workspace: Mapped["Workspace"] = relationship(back_populates="owner", uselist=False)
 
 
+class AccountProfile(Base):
+    __tablename__ = "account_profile"
+
+    user_id: Mapped[str] = mapped_column(
+        ForeignKey("user_account.id", ondelete="CASCADE"), primary_key=True
+    )
+    display_name: Mapped[str] = mapped_column(String(64))
+    bio: Mapped[str] = mapped_column(String(280))
+    avatar_rgba: Mapped[str] = mapped_column(String(49152))
+    version: Mapped[int] = mapped_column()
+
+
 class Workspace(Base):
     __tablename__ = "workspace"
 

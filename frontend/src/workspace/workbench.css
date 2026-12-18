@@ -1,0 +1,243 @@
+.vault {
+  --green: #694bb5;
+  --tint: #ece7fb;
+  --line: #e5e4ea;
+  --muted: #767582;
+  display: flex;
+  background: #fff;
+  color: #32313a;
+  height: 100dvh;
+  overflow: hidden;
+}
+.vault button:not(.primary, .outline, .link, .file, .hit) {
+  color: #565460;
+  border-radius: 6px;
+  padding: 7px;
+}
+.vault button:not(.primary):hover {
+  background: #eae8f0;
+  color: #3c3455;
+}
+.vault button.selected,
+.vault .tree button.selected:hover {
+  background: #e9e3fb;
+  color: #5d40ad;
+  font-weight: 600;
+}
+.vault button.primary:hover {
+  background: #553997;
+}
+.vault .rail,
+.vault .explorer,
+.vault .desk {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.vault .rail {
+  align-items: center;
+  gap: 8px;
+  padding: 13px 0 9px;
+  width: 48px;
+  background: #eeedf2;
+  border-right: 1px solid var(--line);
+  flex: none;
+}
+.vault .rail .mark {
+  color: #724ec6;
+  width: 24px;
+  height: 24px;
+  margin-bottom: 14px;
+}
+.vault .rail button:last-child {
+  padding: 0;
+}
+.vault .explorer {
+  width: clamp(216px, 19vw, 302px);
+  background: #f7f7f9;
+  border-right: 1px solid var(--line);
+  flex: none;
+}
+.vault-picker,
+.treehead,
+.identity,
+.filterbar,
+.tabbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+.vault-picker {
+  position: relative;
+  padding: 16px 17px;
+  font-weight: 600;
+}
+.vault-picker svg:last-of-type {
+  margin-left: auto;
+}
+.vault-picker select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+.vault-picker:focus-within {
+  outline: 2px solid var(--green);
+  outline-offset: -3px;
+}
+.vault .filterbar {
+  background: #eeedf2;
+  border-radius: 7px;
+  font-size: 13px;
+  margin: 4px 12px 10px;
+  padding: 0 8px;
+  height: 34px;
+  color: var(--muted);
+}
+.vault .filterbar input {
+  flex: 1;
+  width: 100%;
+  padding: 0;
+  border: none;
+  box-shadow: none;
+  color: #393844;
+  background: transparent;
+}
+.vault .filterbar:focus-within {
+  outline: 1px solid var(--green);
+}
+.vault .filterbar button {
+  padding: 0;
+}
+.vault .filterbar kbd {
+  font-size: 11px;
+  border: none;
+  background: none;
+  padding: 0;
+}
+.treehead {
+  padding: 6px 10px 6px 19px;
+  font-size: 12px;
+  color: #686673;
+  gap: 4px;
+}
+.vault .tree {
+  overflow: auto;
+  flex: 1;
+  padding: 0 8px 12px;
+}
+.vault .tree button {
+  width: 100%;
+  justify-content: flex-start;
+  font-size: 13px;
+  gap: 7px;
+  text-align: left;
+  margin: 1px 0;
+}
+.vault .tree svg,
+.vault .treehead svg,
+.vault .filterbar svg {
+  width: 15px;
+  height: 15px;
+}
+.vault .tree p {
+  font-size: 13px;
+  text-align: center;
+  margin: 20px 0;
+}
+.identity {
+  border-top: 1px solid var(--line);
+  padding: 8px 12px;
+}
+.identity button:first-child {
+  flex: 1;
+  justify-content: flex-start;
+}
+.vault .desk {
+  flex: 1;
+  position: relative;
+}
+.tabbar {
+  background: #f4f3f7;
+  min-height: 45px;
+  padding: 5px 10px 0;
+  gap: 3px;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+}
+.vault .tabbar button {
+  margin-bottom: 4px;
+}
+.vault .tabbar .tab {
+  padding: 9px 15px;
+  max-width: 240px;
+  gap: 8px;
+}
+.vault .tabbar .chosen {
+  background: white;
+  color: var(--green);
+  border-radius: 8px 8px 0 0;
+  align-self: stretch;
+  margin-bottom: -1px;
+  box-shadow: 0 -1px 3px #3431460c;
+}
+.tabbar .divider {
+  height: 18px;
+  border-left: 1px solid #d0cfd7;
+  margin: 0 10px;
+}
+.vault .full {
+  height: auto;
+  min-height: 0;
+  flex: 1;
+  border: none;
+  border-radius: 0;
+}
+.vault .veil {
+  display: none;
+}
+.vault .desk > .alert {
+  margin: 0;
+}
+@media (min-width: 801px) {
+  .vault .identity {
+    display: none;
+  }
+}
+@media (max-width: 1100px) {
+  .vault .veil.rightveil {
+    display: block;
+  }
+}
+@media (max-width: 800px) {
+  .vault .rail,
+  .vault .desktop,
+  .vault .tabbar .tab:not(.chosen) span {
+    display: none;
+  }
+  .vault .explorer {
+    position: fixed;
+    inset: 0 auto 0 0;
+    width: min(84vw, 320px);
+    z-index: 7;
+  }
+  .vault .veil.leftveil {
+    display: block;
+  }
+  .vault .tabbar .tab {
+    padding: 8px;
+    max-width: 32vw;
+  }
+  .vault .tabbar {
+    padding-left: 4px;
+    padding-right: 4px;
+  }
+}
+.vault .veil {
+  position: fixed;
+  inset: 0;
+  background: #24203542 !important;
+  z-index: 6;
+}

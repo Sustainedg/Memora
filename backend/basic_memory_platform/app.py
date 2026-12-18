@@ -79,6 +79,11 @@ def _validate_asset(asset_path: str) -> Path | None:
     return asset
 
 
+@app.get("/app/{page:path}", include_in_schema=False)
+@app.get("/admin/{page:path}", include_in_schema=False)
+@app.get("/app", include_in_schema=False)
+@app.get("/admin", include_in_schema=False)
+@app.get("/login", include_in_schema=False)
 @app.get("/", include_in_schema=False)
 async def frontend_index() -> Response:
     """Serve the separately built frontend when it is available."""

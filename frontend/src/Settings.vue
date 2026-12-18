@@ -138,7 +138,7 @@ async function submit(test = false) {
   try {
     if (test) {
       await send("setup/embedding/test", "POST", model());
-      toast("模型连接成功");
+      if (alive) toast("模型连接成功");
       return;
     }
     const changes = Object.fromEntries(
@@ -157,7 +157,7 @@ async function submit(test = false) {
     });
     if (!alive) return;
     await load();
-    toast("设置已写入工作区配置");
+    if (alive) toast("设置已写入工作区配置");
   } catch (e) {
     error.value = (e as Error).message;
   } finally {

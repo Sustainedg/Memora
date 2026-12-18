@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import Select, and_, or_, select, update
+from sqlalchemy import Select, and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from basic_memory_platform.application.projects import (
@@ -60,6 +60,21 @@ class AgentService:
     ) -> None:
         self.sessions = sessions
         self.projects = projects
+
+    async def credential_count(self, workspace: Workspace) -> int:
+        async with self.sessions() as session:
+            return int(
+                await session.scalar(
+                    select(func.count())
+                    .select_from(AgentCredential)
+                    .join(Agent)
+                    .where(
+                        Agent.workspace_id == workspace.id,
+                        AgentCredential.revoked_at.is_(None),
+                    )
+                )
+                or 0
+            )
 
     async def list_agents(self, workspace: Workspace) -> list[dict[str, object]]:
         async with self.sessions() as session:

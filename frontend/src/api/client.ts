@@ -9,6 +9,7 @@ export class ApiError extends Error {
 export async function api<T>(url: string, init: RequestInit = {}): Promise<T> {
   const token = sessionStorage.getItem("token");
   const response = await fetch("/api/" + url, {
+    cache: "no-store",
     ...init,
     headers: {
       ...(token ? { Authorization: "Bearer " + token } : {}),

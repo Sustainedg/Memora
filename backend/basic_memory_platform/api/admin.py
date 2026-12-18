@@ -48,8 +48,10 @@ async def local_version(_: User = Depends(authenticated_user)) -> dict[str, obje
 
 @router.get("/admin/overview")
 async def platform_overview(
+    response: Response,
     _: User = Depends(administrator),
 ) -> dict[str, object]:
+    response.headers["Cache-Control"] = "no-store"
     async with sessions() as session:
         user_count = await session.scalar(select(func.count()).select_from(User))
         workspaces = (await session.scalars(select(Workspace))).all()
@@ -91,6 +93,7 @@ async def platform_overview(
     return {
         "users": user_count,
         "workspaces": len(workspaces),
+        "projects": len(projects),
         "notes": sum(int(summary.get("notes", 0)) for summary in summaries),
         "storage_bytes": sum(
             int(summary.get("storage_bytes", 0)) for summary in summaries
