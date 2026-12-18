@@ -1,4 +1,4 @@
-"""Stateless Streamable HTTP MCP for one authenticated private Project."""
+"""Stateless Streamable HTTP MCP for authorized Projects."""
 
 import os
 from collections.abc import Awaitable, Callable
@@ -19,7 +19,8 @@ from starlette.types import Message, Receive, Scope, Send
 from basic_memory_platform.api.agent_memory import identity, memory_errors
 from basic_memory_platform.api.dependencies import agents
 from basic_memory_platform.application.agent_memory import AgentMemory
-from basic_memory_platform.domain.agents import ActorContext
+from basic_memory_platform.domain.agents import ActorContext, SearchMode
+from basic_memory_platform.schemas import ScopedSearch
 
 router = APIRouter(tags=["Agent MCP"])
 
@@ -35,8 +36,8 @@ class ProjectArgs(NoArguments):
 
 
 class SearchArgs(ProjectArgs):
-    q: str = Field(min_length=1, max_length=256)
-    mode: Literal["local", "indexed"] = "local"
+    q: str = Field(min_length=1, max_length=256, pattern=r"\S")
+    mode: SearchMode = "local"
 
 
 class NoteArgs(ProjectArgs):
@@ -62,14 +63,14 @@ class UpdateArgs(CreateArgs, DeleteArgs):
 @dataclass(frozen=True)
 class Tool:
     description: str
-    arguments: type[NoArguments]
+    arguments: type[BaseModel]
     execute: Callable[..., Awaitable[object]]
     action: Literal["read", "create", "update", "delete"] = "read"
 
 
 TOOLS = {
     "list_projects": Tool(
-        "Discover your private project. Call first to obtain project_id.",
+        "Discover authorized projects and access levels (read, write, delete include lower levels). Call first to obtain project_id.",
         NoArguments,
         AgentMemory.discover,
     ),
@@ -77,12 +78,17 @@ TOOLS = {
         "List Markdown paths, previews and revisions.", ProjectArgs, AgentMemory.notes
     ),
     "search_notes": Tool(
-        "Search private notes. Local search works offline. Indexed search requires synchronization.",
+        "Search project notes. Local search works offline. Indexed (keyword), vector (semantic) and hybrid require synchronized indexes.",
         SearchArgs,
         AgentMemory.search,
     ),
+    "search_projects": Tool(
+        "Search an explicit list of 1-32 authorized project_ids from list_projects in one ranking. Use indexed for keywords, vector for meaning or hybrid for both. Each hit includes project_id.",
+        ScopedSearch,
+        AgentMemory.search_projects,
+    ),
     "get_graph": Tool(
-        "List private Markdown nodes and wikilinks.", ProjectArgs, AgentMemory.graph
+        "List project Markdown nodes and wikilinks.", ProjectArgs, AgentMemory.graph
     ),
     "read_note": Tool(
         "Read Markdown and its current sha256.", NoteArgs, AgentMemory.read

@@ -1,7 +1,11 @@
-"""Capabilities of the phase-two Agent REST surface."""
+"""Capabilities of the Agent REST and MCP surfaces."""
 
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Literal
+
+IndexMode = Literal["indexed", "vector", "hybrid"]
+SearchMode = Literal["local", "indexed", "vector", "hybrid"]
 
 
 @dataclass(frozen=True)

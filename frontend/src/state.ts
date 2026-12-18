@@ -59,8 +59,7 @@ export async function refresh(preferred?: string) {
       preferred || current.value?.id || sessionStorage.getItem("projectId");
     const target =
       list.find((p) => p.id === id) ||
-      list.find((p) => p.is_default) ||
-      list[0];
+      (!preferred ? list.find((p) => p.is_default) || list[0] : undefined);
     if (!target) throw Error("没有可用项目，请检查项目同步状态");
     if (current.value?.id !== target.id) {
       graph.value = undefined;
@@ -83,6 +82,7 @@ export async function refresh(preferred?: string) {
       }),
     ]);
     for (const r of results) if (r.status === "rejected") throw r.reason;
+    return !signal.aborted;
   } catch (e) {
     if (!signal.aborted)
       problem.value = e instanceof Error ? e.message : "加载失败";
@@ -90,7 +90,7 @@ export async function refresh(preferred?: string) {
     if (!signal.aborted) busy.value = false;
   }
 }
-export async function choose(id: string) {
+export async function choose(id: string, path?: string) {
   if (!canLeave()) return;
   dirty.value = false;
   page.value = "overview";
@@ -100,5 +100,6 @@ export async function choose(id: string) {
     graph.value = undefined;
     summary.value = undefined;
   }
-  await refresh(id);
+  if ((await refresh(id)) && path && current.value?.id === id)
+    go("notes", path);
 }

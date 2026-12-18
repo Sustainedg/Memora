@@ -1,10 +1,12 @@
 """Thin HTTP routes for human-owned Project lifecycle operations."""
 
-from typing import NoReturn
+from typing import Literal, NoReturn
+from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
+from pydantic import BaseModel, ConfigDict, Field
 
-from basic_memory_platform.api.dependencies import project_payload
+from basic_memory_platform.api.dependencies import agents, project_payload
 from basic_memory_platform.api.dependencies import projects as project_service
 from basic_memory_platform.application.projects import (
     AgentActive,
@@ -15,9 +17,15 @@ from basic_memory_platform.application.projects import (
     ProjectRegistryUnavailable,
     ProjectStorageMissing,
 )
+from basic_memory_platform.application.search import (
+    IndexUnavailable,
+    SemanticUnavailable,
+    indexed_search,
+)
 from basic_memory_platform.auth import authenticated_user, user_workspace
+from basic_memory_platform.domain.agents import AgentConflict
 from basic_memory_platform.infrastructure.db.models import Project, User
-from basic_memory_platform.schemas import ProjectCreate, ProjectResponse
+from basic_memory_platform.schemas import ProjectCreate, ProjectResponse, ScopedSearch
 
 router = APIRouter(prefix="/api/workspace/projects", tags=["projects"])
 
@@ -65,6 +73,31 @@ async def list_projects(
         _raise_project_error(error)
 
 
+@router.post("/search")
+async def search_projects(
+    data: ScopedSearch, response: Response, user: User = Depends(authenticated_user)
+) -> list[dict[str, str]]:
+    workspace = await user_workspace(user)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        authorized = await project_service.owner_search_scope(
+            workspace, data.project_ids
+        )
+        return await indexed_search(
+            project_service, workspace, authorized, data.q, data.mode, scoped=True
+        )
+    except ProjectNotFound as error:
+        raise HTTPException(404, "所选项目已不可用，请刷新项目列表") from error
+    except ProjectRegistryUnavailable as error:
+        raise HTTPException(409, "请先在版本管理中同步所选项目") from error
+    except SemanticUnavailable as error:
+        raise HTTPException(
+            503, "语义检索不可用，请检查引擎、嵌入模型和向量索引"
+        ) from error
+    except (IndexUnavailable, ProjectPathViolation, OSError) as error:
+        raise HTTPException(503, "项目索引不可用，请检查引擎状态") from error
+
+
 @router.get("/archived", response_model=list[ProjectResponse])
 async def list_archived_projects(
     user: User = Depends(authenticated_user),
@@ -80,7 +113,9 @@ async def create_project(
     workspace = await user_workspace(user)
     try:
         return _response(
-            await project_service.create(workspace, data.name, data.request_id)
+            await project_service.create(
+                workspace, data.name, data.request_id, shared=data.shared
+            )
         )
     except ValueError as error:
         raise HTTPException(422, str(error)) from error
@@ -142,3 +177,40 @@ async def sync_registry(user: User = Depends(authenticated_user)) -> dict[str, b
         return {"synced": await project_service.synchronize(workspace)}
     except ProjectRegistryUnavailable as error:
         _raise_project_error(error)
+
+
+class MemberChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: int = Field(ge=0, strict=True)
+    access: Literal["none", "read", "write", "delete"]
+
+
+@router.get("/{project_id}/members")
+async def members(
+    project_id: UUID, user: User = Depends(authenticated_user)
+) -> dict[str, object]:
+    try:
+        return await agents.members(await user_workspace(user), str(project_id))
+    except ProjectNotFound as error:
+        _raise_project_error(error)
+
+
+@router.put("/{project_id}/members/{agent_id}", status_code=204)
+async def set_member(
+    project_id: UUID,
+    agent_id: UUID,
+    data: MemberChange,
+    user: User = Depends(authenticated_user),
+) -> None:
+    try:
+        await agents.set_member(
+            await user_workspace(user),
+            str(project_id),
+            str(agent_id),
+            data.access,
+            data.version,
+        )
+    except ProjectNotFound as error:
+        _raise_project_error(error)
+    except AgentConflict as error:
+        raise HTTPException(409, "成员权限已变化，请刷新后重试") from error

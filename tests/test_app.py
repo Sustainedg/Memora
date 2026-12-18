@@ -551,6 +551,184 @@ class PrivateAgentTests(unittest.TestCase):
         self.assertEqual(response.status_code, 201, response.text)
         return response.json()["sha256"]
 
+    def shared(self):
+        data = dict(name="Team", shared=True, request_id=str(uuid4()))
+        result = self.client.post(self.projects, headers=self.owner, json=data)
+        self.assertEqual(result.status_code, 201, result.text)
+        self.assertEqual(
+            self.client.post(self.projects, headers=self.owner, json=data).json(),
+            result.json(),
+        )
+        self.assertEqual(
+            self.client.post(
+                self.projects, headers=self.owner, json={**data, "shared": False}
+            ).status_code,
+            409,
+        )
+        return result.json()["id"]
+
+    def grant(self, pid, control, access, version, status=204):
+        url = f"{self.projects}/{pid}/members/" + control.split("/")[-1]
+        response = self.client.put(
+            url, headers=self.owner, json=dict(access=access, version=version)
+        )
+        self.assertEqual(response.status_code, status, response.text)
+
+    def test_search_requires_explicit_synchronized_scope(self):
+        _, pid, auth, _ = self.agent("Search")
+
+        def search(**body):
+            return self.client.post(self.discovery + "/search", headers=auth, json=body)
+
+        for data in [
+            dict(project_ids=[]),
+            dict(project_ids=[pid] * 33),
+            dict(project_ids=[pid], all_projects=True),
+            dict(project_ids=[pid], mode="local"),
+            dict(project_ids=[pid], workspace_id=str(uuid4())),
+        ]:
+            self.assertEqual(search(q="x", **data).status_code, 422)
+        self.assertEqual(search(q="x", project_ids=[pid, pid]).status_code, 404)
+        self.assertEqual(search(q="x", project_ids=[pid]).status_code, 409)
+        url = self.projects + "/search"
+        body = dict(q="test", project_ids=[pid])
+        self.assertEqual(
+            self.client.post(url, headers=auth, json=body).status_code, 401
+        )
+        self.assertEqual(
+            self.client.post(url, headers=self.owner, json=body).status_code, 409
+        )
+        shared = self.shared()
+        self.assertEqual(
+            self.client.delete(
+                self.projects + "/" + shared, headers=self.owner
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post(
+                url, headers=self.owner, json=dict(q="test", project_ids=[pid, shared])
+            ).status_code,
+            404,
+        )
+
+    def test_inflight_shared_write(self):
+        from basic_memory_platform.api.dependencies import agents
+        from basic_memory_platform.application.agent_memory import AgentMemory
+        from basic_memory_platform.application.projects import ProjectNotFound
+        from basic_memory_platform.domain.agents import AgentAction
+
+        control, _, headers, _ = self.agent("Writer")
+        pid = self.shared()
+        self.grant(pid, control, "write", 0)
+
+        async def exercise():
+            actor = await agents.authenticate(headers["Authorization"].split()[1])
+            memory = AgentMemory(agents, actor)
+            workspace, _ = await agents.authorize(actor, pid, AgentAction.UPDATE)
+            async with memory.scope(pid, AgentAction.UPDATE):
+                revoke = asyncio.create_task(
+                    agents.set_member(workspace, pid, actor.agent_id, "none", 1)
+                )
+                await asyncio.sleep(0)
+                self.assertFalse(revoke.done())
+            await asyncio.wait_for(revoke, 5)
+            with self.assertRaises(ProjectNotFound):
+                await memory.create(pid, "after.md", "blocked")
+
+        self.client.portal.call(exercise)
+
+    def test_shared_membership(self):
+        a, private, auth, _ = self.agent("Alice")
+        pid = self.shared()
+        b, _, reader, _ = self.agent("Bob")
+        c, _, foreign, _ = self.agent("Carol", self.other)
+        project = f"{self.projects}/{pid}"
+        base = f"{self.discovery}/{pid}"
+        note = base + "/notes/same.md"
+        self.grant(private, b, "read", 0, 404)
+        self.grant(pid, c, "write", 0, 404)
+        self.assertEqual(
+            self.client.get(project + "/members", headers=self.other).status_code, 404
+        )
+        self.grant(pid, a, "write", 0)
+        self.grant(pid, b, "read", 0, 409)
+        default = next(
+            p["id"]
+            for p in self.client.get(self.projects, headers=self.owner).json()
+            if p["is_default"]
+        )
+        for target in (pid, default):
+            self.assertEqual(
+                self.client.put(
+                    f"{self.projects}/{target}/default", headers=self.owner
+                ).status_code,
+                200,
+            )
+        sha = self.write(pid, auth, "sharedtext")
+        for headers in [reader, foreign]:
+            self.assertEqual(self.client.get(note, headers=headers).status_code, 404)
+            self.assertNotIn(pid, self.client.get(self.discovery, headers=headers).text)
+        self.grant(pid, b, "read", 1)
+        self.assertEqual(
+            self.client.get(base + "/search?q=sharedtext", headers=reader).json()[0][
+                "preview"
+            ],
+            "sharedtext",
+        )
+        self.assertEqual(
+            self.client.get(self.discovery, headers=reader).json()[1]["access"], "read"
+        )
+        edit = dict(content="updated", expected_sha256=sha)
+        self.assertEqual(
+            self.client.put(note, headers=reader, json=edit).status_code, 404
+        )
+        self.assertEqual(
+            self.client.delete(
+                note + "?expected_sha256=" + sha, headers=auth
+            ).status_code,
+            404,
+        )
+        self.grant(pid, b, "write", 2)
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(2) as pool:
+            results = list(
+                pool.map(
+                    lambda h: self.client.put(note, headers=h, json=edit).status_code,
+                    [reader, auth],
+                )
+            )
+        self.assertEqual(sorted(results), [200, 409])
+        self.grant(pid, b, "none", 3)
+        for suffix in [
+            "/notes",
+            "/notes/same.md",
+            "/search?q=sharedtext",
+            "/graph",
+            "/export?path=same.md",
+            "/search?mode=indexed&q=sharedtext",
+        ]:
+            self.assertEqual(
+                self.client.get(base + suffix, headers=reader).status_code, 404, suffix
+            )
+        self.assertNotIn(pid, self.client.get(self.discovery, headers=reader).text)
+        self.assertEqual(
+            self.client.delete(project, headers=self.owner).status_code, 200
+        )
+        self.assertEqual(
+            self.client.post(project + "/restore", headers=self.owner).status_code, 200
+        )
+        self.assertEqual(self.client.get(note, headers=auth).status_code, 404)
+        self.grant(pid, a, "delete", 5)
+        sha = self.client.get(note, headers=auth).json()["sha256"]
+        self.assertEqual(
+            self.client.delete(
+                note + "?expected_sha256=" + sha, headers=auth
+            ).status_code,
+            204,
+        )
+
     def test_private_contents_and_denials_before_io(self):
         control, a, auth, _ = self.agent("Alpha")
         _, b, other, _ = self.agent("Beta")
@@ -616,6 +794,22 @@ class PrivateAgentTests(unittest.TestCase):
             ) as upstream,
         ):
             for pid in (b, c, personal, "not-a-uuid", str(uuid4())):
+                if pid == c:
+                    self.assertEqual(
+                        self.client.post(
+                            self.projects + "/search",
+                            headers=self.owner,
+                            json=dict(project_ids=[a, c], mode="hybrid", q="x"),
+                        ).status_code,
+                        404,
+                    )
+                for mode in ("indexed", "vector", "hybrid"):
+                    response = self.client.post(
+                        self.discovery + "/search",
+                        headers=auth,
+                        json=dict(project_ids=[a, pid], mode=mode, q="test"),
+                    )
+                    self.assertEqual(response.status_code, 404)
                 base = f"{self.discovery}/{pid}"
                 for path in (
                     "/notes",
@@ -623,6 +817,8 @@ class PrivateAgentTests(unittest.TestCase):
                     "/graph",
                     "/search?q=test",
                     "/search?q=test&mode=indexed",
+                    "/search?q=test&mode=vector",
+                    "/search?q=test&mode=hybrid",
                     "/export?path=same.md",
                     "/attachments/file.pdf",
                 ):
@@ -902,10 +1098,38 @@ class PrivateAgentTests(unittest.TestCase):
         "Requires a temporary Basic Memory installation",
     )
     def test_live_indexed_search(self):
-        _, a, auth, _ = self.agent("Alpha")
+        control, a, auth, _ = self.agent("Alpha")
         _, b, second, _ = self.agent("Beta")
-        self.write(a, auth, "# Alpha\n\norchidonly")
-        self.write(b, second, "# Beta\n\nvioletonly")
+        self.write(
+            a,
+            auth,
+            "# Alpha\n\norchidonly. A veterinarian treats sick dogs and cats at the animal hospital.",
+        )
+        self.write(
+            b,
+            second,
+            "# Beta\n\nvioletonly. A veterinarian treats sick dogs and cats at the animal hospital.",
+        )
+        shared = self.shared()
+        self.grant(shared, control, "write", 0)
+        self.write(
+            shared,
+            auth,
+            "# Shared\n\nteamonly. A veterinarian treats sick dogs and cats at the animal hospital.",
+        )
+        # Seed the real model into this test Workspace for offline acceptance.
+        cache = Path(os.environ["BMP_TEST_RUNTIME_ROOT"]) / "fastembed_cache"
+        if cache.is_dir():
+            import shutil
+
+            with sqlite3.connect(_root / "platform.db") as db:
+                home = db.execute(
+                    "SELECT w.data_dir FROM workspace w JOIN project p ON p.workspace_id=w.id WHERE p.id=?",
+                    (a.replace("-", ""),),
+                ).fetchone()[0]
+            shutil.copytree(
+                cache, Path(home) / "config" / "fastembed_cache", dirs_exist_ok=True
+            )
         runtime = _root / "basic-memory-runtime"
         runtime.symlink_to(
             Path(os.environ["BMP_TEST_RUNTIME_ROOT"]).resolve()
@@ -928,6 +1152,7 @@ class PrivateAgentTests(unittest.TestCase):
             404,
         )
         for pid, headers, own, other in (
+            (shared, auth, "teamonly", "orchidonly"),
             (a, auth, "orchidonly", "violetonly"),
             (b, second, "violetonly", "orchidonly"),
         ):
@@ -940,6 +1165,80 @@ class PrivateAgentTests(unittest.TestCase):
                 time.sleep(0.5)
             self.assertIn(own, result.text)
             self.assertEqual(self.client.get(url + other, headers=headers).json(), [])
+
+        def combined(mode, q):
+            return self.client.post(
+                self.discovery + "/search",
+                headers=auth,
+                json=dict(project_ids=[a, shared], q=q, mode=mode),
+            )
+
+        for mode in ("indexed", "vector", "hybrid"):
+            query = "veterinarian" if mode == "indexed" else "veterinary care for pets"
+            for _ in range(30):
+                hits = combined(mode, query)
+                self.assertEqual(hits.status_code, 200, (mode, hits.text))
+                if len(hits.json()) == 2:
+                    break
+                time.sleep(0.5)
+            self.assertEqual(
+                {r["project_id"] for r in hits.json()}, {a, shared}, (mode, hits.text)
+            )
+            self.assertNotIn("violetonly", hits.text)
+            self.assertEqual(hits.headers["cache-control"], "no-store")
+            individual = self.client.get(
+                f"{self.discovery}/{shared}/search",
+                params=dict(mode=mode, q=query),
+                headers=auth,
+            )
+            self.assertIn("teamonly", individual.text)
+            owner_hits = self.client.post(
+                self.projects + "/search",
+                headers=self.owner,
+                json=dict(project_ids=[a, shared], mode=mode, q=query),
+            )
+            self.assertEqual(owner_hits.status_code, 200, owner_hits.text)
+            self.assertEqual(owner_hits.headers["cache-control"], "no-store")
+            self.assertEqual({h["project_id"] for h in owner_hits.json()}, {a, shared})
+            self.assertNotIn("violetonly", owner_hits.text)
+        mcp = self.client.post(
+            "/mcp/agent",
+            headers={
+                **auth,
+                "Host": "127.0.0.1:8000",
+                "Accept": "application/json, text/event-stream",
+            },
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_projects",
+                    "arguments": {
+                        "project_ids": [a, shared],
+                        "mode": "vector",
+                        "q": "veterinary care for pets",
+                    },
+                },
+            },
+        )
+        self.assertEqual(mcp.status_code, 200, mcp.text)
+        self.assertEqual(
+            {
+                row["project_id"]
+                for row in mcp.json()["result"]["structuredContent"]["result"]
+            },
+            {a, shared},
+        )
+        self.grant(shared, control, "none", 1)
+        self.assertEqual(combined("vector", "pets").status_code, 404)
+        self.assertEqual(
+            self.client.get(
+                f"{self.discovery}/{shared}/search?mode=indexed&q=teamonly",
+                headers=auth,
+            ).status_code,
+            404,
+        )
 
 
 class StreamableMCPTests(unittest.IsolatedAsyncioTestCase):
@@ -1028,6 +1327,38 @@ class StreamableMCPTests(unittest.IsolatedAsyncioTestCase):
             a, pid, control, bearer, key = await connect("A", owner)
             b, bid, _, _, _ = await connect("B", owner)
             _, foreign, _, _, _ = await connect("A", await register())
+            shared = (
+                await http.post(
+                    "/api/workspace/projects",
+                    headers=owner,
+                    json={"name": "Team", "shared": True},
+                )
+            ).json()["id"]
+            member_url = (
+                f"/api/workspace/projects/{shared}/members/" + control.split("/")[-1]
+            )
+            for version, access in enumerate(["write", "read", "none"]):
+                response = await http.put(
+                    member_url, headers=owner, json=dict(version=version, access=access)
+                )
+                self.assertEqual(response.status_code, 204)
+                listing = await a.call_tool("list_projects", {})
+                self.assertEqual(
+                    shared in [p["id"] for p in listing.structuredContent["result"]],
+                    access != "none",
+                )
+                shared_args = {
+                    "project_id": shared,
+                    "path": access + ".md",
+                    "content": "team",
+                }
+                self.assertEqual(
+                    (await a.call_tool("create_note", shared_args)).isError,
+                    access != "write",
+                )
+                self.assertTrue(
+                    (await b.call_tool("list_notes", {"project_id": shared})).isError
+                )
             tools = (await a.list_tools()).tools
             self.assertEqual(
                 {t.name for t in tools},
@@ -1036,6 +1367,7 @@ class StreamableMCPTests(unittest.IsolatedAsyncioTestCase):
                     "list_notes",
                     "read_note",
                     "search_notes",
+                    "search_projects",
                     "create_note",
                     "update_note",
                     "delete_note",
@@ -1088,6 +1420,11 @@ class StreamableMCPTests(unittest.IsolatedAsyncioTestCase):
                 ) as runtime,
             ):
                 for denied in [bid, foreign, personal, "invalid"]:
+                    mixed = await a.call_tool(
+                        "search_projects",
+                        dict(project_ids=[pid, denied], mode="hybrid", q="x"),
+                    )
+                    self.assertTrue(mixed.isError)
                     for tool, params in [
                         ("read_note", {"path": "same.md"}),
                         ("search_notes", {"q": "x", "mode": "indexed"}),

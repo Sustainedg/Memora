@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, watch, nextTick } from "vue";
+import { ref, onMounted, watch } from "vue";
 import {
   Layers,
   LayoutDashboard,
@@ -17,7 +17,6 @@ import {
   ChevronRight,
   Check,
   ArrowRight,
-  X,
 } from "@lucide/vue";
 import { api, send } from "./api/client";
 import {
@@ -39,6 +38,7 @@ import {
 } from "./state";
 import Landscape from "./Landscape.vue";
 import Overview from "./Overview.vue";
+import Finder from "./Finder.vue";
 import Notes from "./Notes.vue";
 import Projects from "./Projects.vue";
 import Settings from "./Settings.vue";
@@ -63,9 +63,7 @@ const boot = ref(!!sessionStorage.getItem("token")),
   err = ref(""),
   mobile = ref(false),
   popup = ref(false),
-  finder = ref<HTMLDialogElement>(),
-  query = ref(""),
-  searchBox = ref<HTMLInputElement>();
+  finder = ref<InstanceType<typeof Finder>>();
 async function start() {
   user.value = await api("me");
   if (sessionStorage.getItem("versionsFor") === user.value?.id)
@@ -103,9 +101,7 @@ function logout() {
   }
 }
 function find() {
-  query.value = "";
-  finder.value?.showModal();
-  nextTick(() => searchBox.value?.focus());
+  finder.value?.open();
 }
 watch(page, (next) => {
   mobile.value = false;
@@ -315,38 +311,7 @@ onMounted(async () => {
         <Versions v-if="page === 'versions'" />
       </div>
     </main>
-    <dialog ref="finder">
-      <div class="row">
-        <Search /><input
-          ref="searchBox"
-          v-model="query"
-          placeholder="搜索当前项目的标题或路径"
-        /><button @click="finder?.close()"><X /></button>
-      </div>
-      <div class="results">
-        <button
-          v-for="n in graph?.nodes.filter((n) =>
-            n.path.toLowerCase().includes(query.toLowerCase()),
-          )"
-          :key="n.id"
-          @click="
-            finder?.close();
-            go('notes', n.path);
-          "
-        >
-          {{ n.path }}
-        </button>
-        <p
-          v-if="
-            !graph?.nodes.some((n) =>
-              n.path.toLowerCase().includes(query.toLowerCase()),
-            )
-          "
-        >
-          没有匹配的笔记
-        </p>
-      </div>
-    </dialog>
+    <Finder ref="finder" :key="user.id" />
   </div>
   <div class="toast" role="status" v-if="notice">{{ notice }}</div>
 </template>

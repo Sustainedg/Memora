@@ -13,7 +13,10 @@ function change(path: string, prompt: string, method = "POST") {
 <template>
   <section class="block">
     <h2>Agent 私有记忆</h2>
-    <p>创建时会分配独立项目。签发凭证后，Agent 只能访问自己的项目。</p>
+    <p>
+      创建时会分配独立项目。签发凭证后，Agent
+      可访问自己的项目和明确授权的共享项目。
+    </p>
     <details class="panel setup">
       <summary>如何通过 MCP 连接独立知识库</summary>
       <ol>

@@ -164,79 +164,72 @@ async def workspace_summary(
 
 async def resolve_basic_memory_project_id(home: Path, project_root: Path) -> str | None:
     """Resolve a configured local path to Basic Memory's stable external UUID."""
-    config: dict[str, object]
+    bindings = await resolve_project_bindings(home, {project_root})
+    return bindings[project_root][0] if project_root in bindings else None
+
+
+def _match_projects(
+    rows: list[tuple[int, str, str]], roots: set[Path]
+) -> dict[Path, tuple[str, int]]:
+    expected = {root.resolve(): root for root in roots}
+    matches: dict[Path, tuple[str, int]] = {}
+    for internal, external, raw in rows:
+        try:
+            root = expected.get(Path(raw).resolve())
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if root is None:
+            continue
+        if root in matches or type(internal) is not int or internal <= 0:
+            return {}
+        matches[root] = (str(external), internal)
+    return matches
+
+
+def _sqlite_registry(database_path: Path) -> list[tuple[int, str, str]]:
+    if not database_path.is_file():
+        return []
+    try:
+        with closing(
+            sqlite3.connect(database_path.as_uri() + "?mode=ro", uri=True)
+        ) as connection:
+            return connection.execute(
+                "SELECT id,external_id,path FROM project"
+            ).fetchall()
+    except sqlite3.Error:
+        return []
+
+
+async def resolve_project_bindings(
+    home: Path, roots: set[Path]
+) -> dict[Path, tuple[str, int]]:
+    """Read routing metadata once per request, never note content."""
     try:
         config = await workspace_configs.read(home)
     except (OSError, ValueError):
-        return None
-    database_path = home / "config" / "memory.db"
-    if (
-        config.get("database_backend") == "postgres"
-        and isinstance(config.get("database_url"), str)
-        and config.get("database_url")
-    ):
+        return {}
+    if config.get("database_backend") == "postgres":
         import asyncpg
 
-        database_url = config["database_url"]
-        if not isinstance(database_url, str):
-            return None
-        connection = await asyncpg.connect(
-            database_url.replace("postgresql+asyncpg://", "postgresql://", 1)
-        )
+        url = config.get("database_url")
+        if not isinstance(url, str) or not url:
+            return {}
         try:
-            if not await connection.fetchval("SELECT to_regclass('public.project')"):
-                return None
-            records = await connection.fetch("SELECT external_id, path FROM project")
-            resolved_root = await asyncio.to_thread(project_root.resolve)
-            matches = []
-            for record in records:
-                if await asyncio.to_thread(
-                    _same_resolved_path, record["path"], resolved_root
-                ):
-                    matches.append(str(record["external_id"]))
-            return matches[0] if len(matches) == 1 else None
-        finally:
-            await connection.close()
-    return await asyncio.to_thread(
-        _resolve_sqlite_project_id, database_path, project_root
-    )
-
-
-def _same_resolved_path(raw: str, expected: Path) -> bool:
-    try:
-        return Path(raw).resolve() == expected
-    except (OSError, RuntimeError):
-        return False
-
-
-def _resolve_sqlite_project_id(database_path: Path, project_root: Path) -> str | None:
-    if not database_path.is_file():
-        return None
-    try:
-        with closing(
-            sqlite3.connect(f"file:{database_path.as_posix()}?mode=ro", uri=True)
-        ) as connection:
-            tables = {
-                row[0]
-                for row in connection.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
+            connection = await asyncpg.connect(
+                url.replace("postgresql+asyncpg://", "postgresql://", 1), timeout=10
+            )
+            try:
+                records = await connection.fetch(
+                    "SELECT id,external_id,path FROM project", timeout=10
                 )
-            }
-            if "project" not in tables:
-                return None
-            matches = []
-            for external_id, path in connection.execute(
-                "SELECT external_id, path FROM project"
-            ):
-                try:
-                    if Path(path).resolve() == project_root.resolve():
-                        matches.append(str(external_id))
-                except (OSError, RuntimeError):
-                    continue
-            return matches[0] if len(matches) == 1 else None
-    except sqlite3.Error:
-        return None
-    return None
+                rows = [(r["id"], str(r["external_id"]), r["path"]) for r in records]
+            finally:
+                await connection.close()
+        except (asyncpg.PostgresError, OSError):
+            return {}
+    else:
+        rows = await asyncio.to_thread(_sqlite_registry, home / "config" / "memory.db")
+    return await asyncio.to_thread(_match_projects, rows, roots)
 
 
 def _graph(notes_dir: Path) -> dict[str, list[dict[str, object]]]:

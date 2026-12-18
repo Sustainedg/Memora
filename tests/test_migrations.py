@@ -10,10 +10,11 @@ from basic_memory_platform.infrastructure.db.migrations import assert_current, u
 from basic_memory_platform.infrastructure.db.models import (
     Agent,
     Project,
+    ProjectAgentGrant,
     User,
     Workspace,
 )
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine, func, inspect, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -130,6 +131,7 @@ class AgentConstraintTests(unittest.IsolatedAsyncioTestCase):
                 await conn.execute(
                     Project.__table__.insert().values(
                         workspace_id=workspace,
+                        id=name,
                         name=name,
                         memory_project_name=name,
                         root_path=name,
@@ -138,15 +140,37 @@ class AgentConstraintTests(unittest.IsolatedAsyncioTestCase):
                     )
                 )
 
+                return name
+
             for workspace, owner, visibility in [
                 (second, agent, "agent_private"),
                 (first, None, "agent_private"),
                 (first, agent, "user_private"),
-                (first, None, "workspace_shared"),
+                (first, agent, "workspace_shared"),
+                (first, None, "public"),
             ]:
                 with self.assertRaises(IntegrityError):
                     async with conn.begin_nested():
                         await bind(workspace, owner, visibility)
+            shared = await bind(first, None, "workspace_shared")
+            foreign = await bind(second, None, "workspace_shared")
+            for workspace, pid, access in [
+                (first, foreign, "read"),
+                (second, foreign, "read"),
+                (first, shared, "admin"),
+            ]:
+                with self.assertRaises(IntegrityError):
+                    async with conn.begin_nested():
+                        await conn.execute(
+                            ProjectAgentGrant.__table__.insert().values(
+                                workspace_id=workspace,
+                                agent_id=agent,
+                                project_id=pid,
+                                access=access,
+                                granted_by_user_id=owner,
+                                created_at=func.now(),
+                            )
+                        )
             await bind(first, agent, "agent_private")
             with self.assertRaises(IntegrityError):
                 async with conn.begin_nested():

@@ -1,8 +1,7 @@
-"""Allowlisted private Project operations. No proxy or implicit default."""
+"""Allowlisted Project operations. No proxy or implicit default."""
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -10,16 +9,23 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from basic_memory_platform.api.dependencies import agents
 from basic_memory_platform.api.notes import _http_note_error
-from basic_memory_platform.application.agent_memory import AgentMemory, IndexUnavailable
+from basic_memory_platform.application.agent_memory import (
+    AgentMemory,
+)
 from basic_memory_platform.application.projects import (
     ProjectNotFound,
     ProjectPathViolation,
     ProjectRegistryUnavailable,
     ProjectStorageMissing,
 )
+from basic_memory_platform.application.search import (
+    IndexUnavailable,
+    SemanticUnavailable,
+)
 from basic_memory_platform.domain.agents import (
     ActorContext,
     InvalidCredential,
+    SearchMode,
 )
 from basic_memory_platform.infrastructure.notes.filesystem import (
     NoteAlreadyExists,
@@ -27,8 +33,9 @@ from basic_memory_platform.infrastructure.notes.filesystem import (
     NoteNotFound,
     NotePathInvalid,
 )
+from basic_memory_platform.schemas import ScopedSearch
 
-router = APIRouter(prefix="/api/agent/v1/projects", tags=["Agent private memory"])
+router = APIRouter(prefix="/api/agent/v1/projects", tags=["Agent memory"])
 agent_bearer = HTTPBearer(auto_error=False, scheme_name="AgentBearer")
 
 
@@ -78,6 +85,11 @@ async def memory_errors() -> AsyncIterator[None]:
         _http_note_error(error)
     except ProjectRegistryUnavailable as error:
         raise HTTPException(409, "Project mapping needs synchronization") from error
+    except SemanticUnavailable as error:
+        raise HTTPException(
+            503,
+            "Semantic search unavailable. Check runtime, embedding model and vector index.",
+        ) from error
     except IndexUnavailable as error:
         raise HTTPException(503, "Index unavailable") from error
     except (ProjectPathViolation, ProjectStorageMissing, OSError) as error:
@@ -101,11 +113,18 @@ async def notes(
     return await store.notes(project_id)
 
 
+@router.post("/search")
+async def search_projects(
+    data: ScopedSearch, store: AgentMemory = Depends(memory)
+) -> list[dict[str, str]]:
+    return await store.search_projects(data.project_ids, data.q, data.mode)
+
+
 @router.get("/{project_id}/search")
 async def search(
     project_id: str,
-    q: str = Query(min_length=1, max_length=256),
-    mode: Literal["local", "indexed"] = "local",
+    q: str = Query(min_length=1, max_length=256, pattern=r"\S"),
+    mode: SearchMode = "local",
     store: AgentMemory = Depends(memory),
 ) -> list[dict[str, str]]:
     return await store.search(project_id, q, mode)

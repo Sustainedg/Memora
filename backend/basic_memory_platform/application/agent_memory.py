@@ -1,26 +1,26 @@
-"""Shared private memory use cases for REST and MCP."""
+"""Project memory use cases for REST and MCP."""
 
 import asyncio
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Literal
-
-import httpx
 
 from basic_memory_platform.application.agents import AgentService
 from basic_memory_platform.application.projects import (
-    ProjectRegistryUnavailable,
     ProjectStorageMissing,
 )
-from basic_memory_platform.domain.agents import ActorContext, AgentAction
-from basic_memory_platform.infrastructure.notes.adapter import BasicMemoryAdapter
+from basic_memory_platform.application.search import indexed_search
+from basic_memory_platform.domain.agents import (
+    ActorContext,
+    AgentAction,
+    IndexMode,
+    SearchMode,
+)
+from basic_memory_platform.infrastructure.notes.adapter import (
+    BasicMemoryAdapter,
+)
 from basic_memory_platform.infrastructure.notes.filesystem import markdown_files
-
-
-class IndexUnavailable(Exception):
-    pass
 
 
 @dataclass(frozen=True)
@@ -29,61 +29,68 @@ class AgentMemory:
     actor: ActorContext
 
     async def discover(self) -> list[dict[str, str]]:
-        _, project = await self.agents.authorize(self.actor, None, AgentAction.LIST)
-        return [
-            {"id": project.id, "name": project.name, "visibility": project.visibility}
-        ]
+        return await self.agents.discover(self.actor)
 
     @asynccontextmanager
     async def scope(
         self, project_id: str, action: AgentAction
     ) -> AsyncIterator[BasicMemoryAdapter]:
-        workspace, project = await self.agents.authorize(self.actor, project_id, action)
-        root = await self.agents.projects.project_root(workspace, project)
-        if not await asyncio.to_thread(root.is_dir):
-            raise ProjectStorageMissing
-        result = "failed"
-        try:
-            yield BasicMemoryAdapter(
-                root, Path(workspace.data_dir) / "history" / project.id
+        writing = action in {AgentAction.CREATE, AgentAction.UPDATE, AgentAction.DELETE}
+        async with (
+            self.agents.projects.workspace_lock(self.actor.workspace_id)
+            if writing
+            else nullcontext()
+        ):
+            workspace, project = await self.agents.authorize(
+                self.actor, project_id, action
             )
-            result = "success"
-        finally:
-            if action in {AgentAction.CREATE, AgentAction.UPDATE, AgentAction.DELETE}:
-                await self.agents.audit(self.actor, project, action, result)
+            root = await self.agents.projects.project_root(workspace, project)
+            if not await asyncio.to_thread(root.is_dir):
+                raise ProjectStorageMissing
+            result = "failed"
+            try:
+                yield BasicMemoryAdapter(
+                    root, Path(workspace.data_dir) / "history" / project.id
+                )
+                result = "success"
+            finally:
+                if writing or project.visibility == "workspace_shared":
+                    await self.agents.audit(self.actor, project, action, result)
 
     async def notes(self, project_id: str) -> list[dict[str, str]]:
         async with self.scope(project_id, AgentAction.LIST) as store:
             return await asyncio.to_thread(store.previews)
 
     async def search(
-        self, project_id: str, q: str, mode: Literal["local", "indexed"] = "local"
+        self, project_id: str, q: str, mode: SearchMode = "local"
     ) -> list[dict[str, str]]:
         if mode == "local":
             async with self.scope(project_id, AgentAction.SEARCH) as store:
                 return await asyncio.to_thread(store.previews, q)
-        workspace, project = await self.agents.authorize(
-            self.actor, project_id, AgentAction.SEARCH
-        )
-        projects = self.agents.projects
-        root = await projects.project_root(workspace, project)
-        external = project.memory_project_id
-        if not external or external != await projects.resolve_memory_id(
-            workspace, project
-        ):
-            raise ProjectRegistryUnavailable
+        return await self._indexed([project_id], q, mode, scoped=False)
+
+    async def search_projects(
+        self, project_ids: list[str], q: str, mode: IndexMode = "indexed"
+    ) -> list[dict[str, str]]:
+        return await self._indexed(project_ids, q, mode, scoped=True)
+
+    async def _indexed(
+        self, ids: list[str], q: str, mode: IndexMode, *, scoped: bool
+    ) -> list[dict[str, str]]:
+        workspace, projects = await self.agents.search_scope(self.actor, ids)
+        result = "failed"
         try:
-            url = await projects.runtime_url(workspace)
-            return await BasicMemoryAdapter(
-                root, Path(workspace.data_dir) / "history" / project.id
-            ).indexed(url, external, q)
-        except (
-            ProjectRegistryUnavailable,
-            httpx.HTTPError,
-            ValueError,
-            OSError,
-        ) as error:
-            raise IndexUnavailable from error
+            matches = await indexed_search(
+                self.agents.projects, workspace, projects, q, mode, scoped=scoped
+            )
+            result = "success"
+            return matches
+        finally:
+            for project in projects:
+                if scoped or project.visibility == "workspace_shared":
+                    await self.agents.audit(
+                        self.actor, project, AgentAction.SEARCH, result
+                    )
 
     async def graph(self, project_id: str) -> dict[str, list[dict[str, object]]]:
         async with self.scope(project_id, AgentAction.GRAPH) as store:

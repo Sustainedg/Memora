@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>后端架构图 · Basic Memory Platform</title>
+    <title>后端架构图 · Memora</title>
     <style>
       * {
         box-sizing: border-box;
@@ -125,6 +125,68 @@
       }
       h3 {
         font-size: 16px;
+      }
+      .intro {
+        flex-wrap: wrap;
+      }
+      .lab {
+        padding: 20px;
+        margin-top: 14px;
+      }
+      .lab .flex {
+        flex-wrap: wrap;
+      }
+      .lab select {
+        font: inherit;
+        color: var(--ink);
+        border: 1px solid var(--line);
+        background: white;
+        border-radius: 8px;
+        padding: 7px;
+      }
+      .lab output {
+        display: block;
+        background: var(--mint);
+        color: var(--teal);
+        padding: 14px;
+        border-radius: 9px;
+        font-weight: 600;
+      }
+      .lab output.blocked {
+        background: #fff5e8;
+        color: #8b4714;
+      }
+      .lab label {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .lab .phases > div {
+        border-radius: 8px;
+        background: #f5f8f9;
+        border-color: var(--blue);
+      }
+      .lab .phases > div:last-child {
+        border-color: var(--purple);
+      }
+      .lab .phases > div:first-child {
+        border-color: var(--teal);
+      }
+      .lab strong {
+        display: block;
+        font-size: 18px;
+      }
+      .lab input {
+        accent-color: var(--teal);
+        width: 17px;
+        height: 17px;
+      }
+      .phases > div:nth-child(2) {
+        border-color: var(--blue);
+      }
+      .phases > div:nth-child(3) {
+        border-color: var(--purple);
       }
       .intro {
         padding: 30px 0 22px;
@@ -630,48 +692,587 @@
           margin-top: 15px;
         }
       }
+      section {
+        scroll-margin: 18px;
+      }
+      .jump,
+      #states,
+      .stats,
+      .proposedFlow {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+      .jump {
+        gap: 8px 24px;
+        border-block: 1px solid var(--line);
+        padding: 12px 0;
+      }
+      .jump a {
+        color: var(--teal);
+        text-decoration: none;
+        font-weight: 600;
+        font-size: 14px;
+      }
+      .jump a:hover {
+        text-decoration: underline;
+      }
+      #deployment {
+        margin-top: 22px;
+      }
+      .verdict {
+        background: #123546;
+        color: white;
+        border-radius: 16px;
+        padding: 25px 28px;
+        display: flex;
+        align-items: center;
+        gap: 24px;
+        justify-content: space-between;
+      }
+      .verdict p {
+        max-width: 630px;
+        margin-top: 8px;
+        color: #d4e7eb;
+      }
+      .verdict small,
+      .verdict p b {
+        color: #8ae2ce;
+      }
+      .verdict h2 {
+        margin: 4px 0;
+      }
+      .stats {
+        flex-wrap: nowrap;
+        color: #cce2e9;
+        text-align: center;
+        font-size: 13px;
+        gap: 0;
+      }
+      .stats div {
+        min-width: 103px;
+        padding: 0 10px;
+        border-left: 1px solid #ffffff38;
+      }
+      .stats b {
+        display: block;
+        color: white;
+        font-size: 30px;
+        line-height: 1.35;
+      }
+      .map,
+      .evidence {
+        padding: 22px;
+        margin-top: 15px;
+      }
+      .map .top,
+      #evolution .flex {
+        flex-wrap: wrap;
+      }
+      #states {
+        background: #edf2f4;
+        border-radius: 10px;
+        padding: 4px;
+        gap: 2px;
+      }
+      #states button {
+        padding: 6px 11px;
+        color: var(--sub);
+        font-size: 13px;
+      }
+      #states [aria-pressed="true"] {
+        background: white;
+        box-shadow: 0 1px 4px #1932401a;
+        color: var(--teal);
+      }
+      .platform,
+      .tenants {
+        display: grid;
+        gap: 16px;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      .platform {
+        margin-top: 20px;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        background: #edf3fa;
+        border: 1px solid #cfdfef;
+        border-radius: 12px;
+        padding: 17px;
+        color: var(--sub);
+        font-size: 13px;
+      }
+      .platform strong {
+        display: block;
+        font-size: 16px;
+        color: var(--ink);
+        margin: 2px 0;
+      }
+      .platform small {
+        color: var(--blue);
+        font-size: 12px;
+        font-weight: 600;
+      }
+      .fork {
+        position: relative;
+        text-align: center;
+        padding: 14px 0;
+        color: var(--sub);
+        font-size: 13px;
+      }
+      .fork:before {
+        content: "";
+        position: absolute;
+        inset: 50% 25% 0;
+        border: solid #b4c8d8;
+        border-width: 1px 1px 0;
+      }
+      .fork span {
+        position: relative;
+        background: white;
+        padding: 0 12px;
+      }
+      .tenants article {
+        padding: 16px;
+        border-radius: 12px;
+        border: 1px solid var(--line);
+      }
+      .route {
+        display: grid;
+        grid-template-columns: 78px 1fr;
+        align-items: center;
+        background: var(--mint);
+        color: var(--teal);
+        font-size: 14px;
+        padding: 10px 14px;
+        border-radius: 8px;
+        margin-top: 10px;
+      }
+      .route small,
+      .proposedFlow small,
+      .map > small {
+        display: block;
+        font-size: 12px;
+      }
+      .route em {
+        font-style: normal;
+      }
+      .engine {
+        background: #f4effb;
+        color: var(--purple);
+      }
+      .engine.paused {
+        background: #fff2df;
+        color: #8d4a00;
+      }
+      #impact {
+        display: block;
+        margin: 14px 0 6px;
+        font-weight: 600;
+        color: var(--teal);
+      }
+      .matrix {
+        overflow: auto;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        text-align: left;
+        font-size: 14px;
+      }
+      td,
+      th {
+        padding: 13px 18px;
+        border-bottom: 1px solid var(--line);
+        vertical-align: top;
+      }
+      thead {
+        background: #edf3fa;
+      }
+      td:first-of-type {
+        width: 26%;
+      }
+      th:first-child {
+        width: 18%;
+      }
+      td strong,
+      .proposal {
+        color: #974f09;
+        background: #fff1dc;
+        border-radius: 6px;
+        padding: 3px 7px;
+        font-weight: 600;
+        font-size: 13px;
+      }
+      .evidence summary {
+        cursor: pointer;
+        color: var(--teal);
+        font-weight: bold;
+      }
+      .evidence p,
+      .evidence li {
+        margin-top: 10px;
+        color: var(--sub);
+      }
+      .evidence ol {
+        padding-left: 22px;
+      }
+      .proposedFlow {
+        margin-top: 14px;
+        color: var(--purple);
+      }
+      .proposedFlow div {
+        background: #f5f1fc;
+        padding: 14px;
+        border-radius: 10px;
+        flex: 1;
+        text-align: center;
+        font-weight: 600;
+      }
+      .proposedFlow small {
+        font-weight: 400;
+      }
+      #requests .intro {
+        padding-top: 0;
+      }
+      @media (max-width: 990px) {
+        .verdict {
+          flex-direction: column;
+          align-items: flex-start;
+        }
+        .stats div:first-child {
+          border: 0;
+        }
+        .map .top {
+          gap: 12px;
+        }
+      }
+      @media (max-width: 760px) {
+        .platform,
+        .tenants {
+          grid-template-columns: 1fr;
+          gap: 10px;
+        }
+        .map,
+        .verdict,
+        .evidence {
+          padding: 15px;
+        }
+        .stats {
+          width: 100%;
+          justify-content: space-around;
+        }
+        .stats div {
+          min-width: 0;
+          flex: 1;
+          padding: 0 3px;
+          font-size: 11px;
+        }
+        .fork:before {
+          display: none;
+        }
+        #states {
+          width: 100%;
+          display: grid;
+          grid-template-columns: 1fr 1fr;
+        }
+        #states button {
+          justify-content: center;
+        }
+        .proposedFlow {
+          flex-direction: column;
+        }
+        .proposedFlow div {
+          width: 100%;
+        }
+        .proposedFlow span {
+          transform: rotate(90deg);
+        }
+        table,
+        tbody,
+        tr,
+        td,
+        th {
+          display: block;
+        }
+        thead {
+          display: none;
+        }
+        tr {
+          padding: 13px;
+          border-bottom: 1px solid var(--line);
+        }
+        td,
+        th,
+        td:first-of-type,
+        th:first-child {
+          padding: 3px 0;
+          width: auto;
+          border: 0;
+        }
+        td:first-of-type {
+          color: var(--teal);
+        }
+      }
+      @media print {
+        .jump,
+        #states {
+          display: none;
+        }
+        .map,
+        .verdict {
+          break-inside: avoid;
+        }
+        .evidence {
+          overflow-wrap: anywhere;
+        }
+      }
     </style>
   </head>
   <body>
     <header>
       <div class="flex">
-        <div class="brand">
-          <span class="logo" id="logo"></span>Basic Memory Platform
-        </div>
+        <div class="brand"><span class="logo" id="logo"></span>Memora</div>
         <button id="print">打印 / 保存 PDF</button>
       </div>
     </header>
     <main>
-      <div class="top intro">
-        <div>
-          <div class="flex">
-            <h1>后端架构图</h1>
-            <span class="tag">第一阶段</span>
-          </div>
-          <p>
-            每人一个工作区，里面可以有多个项目。平台管权限，项目存笔记，引擎按工作区运行。
-          </p>
+      <div class="intro">
+        <div class="flex">
+          <h1>Memora 后端架构</h1>
+          <span class="tag">当前实现 · 单实例</span>
         </div>
-        <nav aria-label="切换业务场景"></nav>
+        <p>先看部署边界，再沿着一次请求看身份、权限、文件与索引如何配合。</p>
       </div>
-      <div class="panel">
-        <div class="canvas">
-          <svg id="lines" aria-hidden="true"></svg>
-          <div class="label"><b>01</b>请求从哪里来</div>
-          <div class="label"><b>02</b>平台做什么</div>
-          <div class="label"><b>03</b>用到哪些资源</div>
-          <div id="entrance"></div>
+      <div class="jump" aria-label="页面目录">
+        <a href="#deployment">01　部署结构</a><a href="#choices">02　能换什么</a
+        ><a href="#requests">03　请求路径</a
+        ><a href="#isolation">04　数据隔离</a
+        ><a href="#evolution">05　多引擎设计</a>
+      </div>
+      <section id="deployment">
+        <div class="verdict">
+          <div>
+            <small>当前架构　/　记忆引擎</small>
+            <h2>一套 Basic Memory 安装，多个工作区进程</h2>
+            <p>
+              Basic Memory
+              可以独立安装和升级，<b>目前不支持插拔其他记忆引擎</b>。管理员选择一个全平台版本。工作区、项目和
+              Agent 都没有独立的引擎选择器。
+            </p>
+          </div>
+          <div class="stats">
+            <div><b>1</b>引擎类型</div>
+            <div><b>1</b>共用版本</div>
+            <div><b>0–1</b>进程 / 工作区</div>
+          </div>
         </div>
-        <div class="explain" aria-live="polite">
+        <div class="panel map">
           <div class="top">
-            <h3 id="caption"></h3>
-            <span id="endpoint"></span>
+            <h3>两位用户、四个项目，实际会启动几个进程？</h3>
+            <div id="states" role="group" aria-label="模拟运行状态">
+              <button data-state="normal" aria-pressed="true">正常运行</button
+              ><button data-state="restart" aria-pressed="false">
+                小林重启</button
+              ><button data-state="upgrade" aria-pressed="false">
+                平台升级</button
+              ><button data-state="absent" aria-pressed="false">未安装</button>
+            </div>
           </div>
-          <p id="summary"></p>
-          <ol id="steps"></ol>
+          <div class="platform">
+            <div>
+              <small>平台服务 · FastAPI</small><strong>Memora</strong>登录与凭证
+              · 项目授权 · 笔记读写 · 检索编排
+            </div>
+            <div>
+              <small>平台登记库 · 全局一份</small
+              ><strong>用户、项目、授权、审计</strong
+              >记录项目归属和引擎编号，正文保存在文件中
+            </div>
+            <div>
+              <small>安装环境 · 管理员维护</small
+              ><strong id="installState">Basic Memory · 同一版本</strong
+              ><code>basic-memory-runtime/</code>
+            </div>
+          </div>
+          <div class="fork"><span>按登录身份或 Agent 凭证定位工作区</span></div>
+          <div class="tenants">
+            <article>
+              <div class="top">
+                <h3>小林 · 工作区 A</h3>
+                <small>独立配置 A</small>
+              </div>
+              <div class="route">
+                <b>本地读写</b
+                ><span
+                  >工作 A1　/　生活 A2<small
+                    >每个项目有自己的 Markdown 目录和历史</small
+                  ></span
+                >
+              </div>
+              <div class="route engine">
+                <b>索引检索</b
+                ><span
+                  ><em id="procA">进程 A 运行中</em
+                  ><small>Basic Memory API → 索引库 A</small></span
+                >
+              </div>
+            </article>
+            <article>
+              <div class="top">
+                <h3>小周 · 工作区 B</h3>
+                <small>独立配置 B</small>
+              </div>
+              <div class="route">
+                <b>本地读写</b
+                ><span
+                  >工作 B1　/　学习 B2<small
+                    >即使文件同名，也只在对应项目目录读写</small
+                  ></span
+                >
+              </div>
+              <div class="route engine">
+                <b>索引检索</b
+                ><span
+                  ><em id="procB">进程 B 运行中</em
+                  ><small>Basic Memory API → 索引库 B</small></span
+                >
+              </div>
+            </article>
+          </div>
+          <output id="impact" aria-live="polite"></output>
+          <small
+            >状态模拟，不会调用服务。图中只统计工作区的 Basic Memory API
+            子进程。各进程只监听本机回环地址，客户端通过 Memora 访问。</small
+          >
         </div>
-      </div>
-      <section>
+      </section>
+      <section id="choices">
+        <h2>哪些东西可以换？谁来换？</h2>
+        <p>
+          例如，编剧和导演可以使用不同的私有项目，也能共同搜索剧本。但同一套
+          Memora 里，不能让编剧用 Basic Memory、导演用另一款记忆引擎。
+        </p>
+        <div class="panel matrix">
+          <table>
+            <thead>
+              <tr>
+                <th>想改变的对象</th>
+                <th>当前支持范围</th>
+                <th>谁决定，变化会影响谁</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th>记忆引擎产品</th>
+                <td><strong>固定</strong> Basic Memory</td>
+                <td>
+                  由后端代码指定。没有引擎注册表、插件加载器或按项目路由的接口。
+                </td>
+              </tr>
+              <tr>
+                <th>引擎版本</th>
+                <td>全平台一个版本</td>
+                <td>
+                  管理员在版本管理中安装或升级。不能让 A、B
+                  同时使用两个版本。升级前需核对索引兼容性，没有自动回滚。
+                </td>
+              </tr>
+              <tr>
+                <th>工作区进程</th>
+                <td>按需启动，可独立重启</td>
+                <td>
+                  用户可重启自己的进程。新建一个项目或 Agent 不会新增一套安装。
+                </td>
+              </tr>
+              <tr>
+                <th>数据库</th>
+                <td>SQLite 或 PostgreSQL</td>
+                <td>
+                  部署者通过 BMP_DATABASE_URL
+                  选择。平台登记库和工作区索引库用途不同。切换数据库需要单独迁移数据。
+                </td>
+              </tr>
+              <tr>
+                <th>嵌入模型</th>
+                <td>按工作区配置</td>
+                <td>
+                  用户配置把文本转换成向量的模型。更换模型或维度需重建匹配的索引。同一工作区内的项目沿用该配置。
+                </td>
+              </tr>
+              <tr>
+                <th>检索方式</th>
+                <td>每次查询可选</td>
+                <td>
+                  用户或 Agent 选择全文、语义或混合检索。三种方式都由 Basic
+                  Memory 执行。网页当前项目的标题查找可离线使用。
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <details class="panel evidence">
+          <summary>为什么有 BasicMemoryAdapter，仍不能直接换引擎？</summary>
+          <p>
+            这个类封装了部分文件预览、图谱和单项目搜索。联合检索还会直接查询引擎数据库，安装、启动、配置和同步也各自依赖
+            Basic Memory 的约定。只替换这一个类，其他环节仍会调用原引擎。
+          </p>
+          <ol>
+            <li>
+              <b>安装与启动</b>　<code>infrastructure/runtime/packages.py</code>
+              安装 <code>basic-memory=={version}</code>。<code
+                >runtime_server.py</code
+              >
+              启动 <code>basic_memory.api.app:app</code>。<code
+                >manager.py</code
+              >
+              按工作区目录管理进程。
+            </li>
+            <li>
+              <b>登记与同步</b>　<code>infrastructure/config.py</code>
+              写入项目清单，<code>application/projects.py</code> 调用
+              <code>POST /v2/projects/config/sync</code
+              >。项目表保存上游项目编号，没有引擎类型字段。
+            </li>
+            <li>
+              <b>查询与校验</b>　<code>infrastructure/notes/views.py</code>
+              从引擎 project 表匹配目录、外部 UUID 和内部编号。<code
+                >application/search.py</code
+              >
+              核对映射，<code>infrastructure/notes/adapter.py</code> 调用
+              <code>QUERY /v2/search/</code>，再从授权目录读取预览。
+            </li>
+          </ol>
+          <small
+            >以上路径均相对于 backend/basic_memory_platform/。安装范围见
+            ADR-0002，成员与检索规则见 ADR-0004、ADR-0005。</small
+          >
+        </details>
+      </section>
+      <section id="requests">
+        <div class="top intro">
+          <h2>一次请求经过哪些模块？</h2>
+          <nav aria-label="切换业务场景"></nav>
+        </div>
+        <div class="panel">
+          <div class="canvas">
+            <svg id="lines" aria-hidden="true"></svg>
+            <div class="label"><b>01</b>请求从哪里来</div>
+            <div class="label"><b>02</b>平台做什么</div>
+            <div class="label"><b>03</b>用到哪些资源</div>
+            <div id="entrance"></div>
+          </div>
+          <div class="explain" aria-live="polite">
+            <div class="top">
+              <h3 id="caption"></h3>
+              <span id="endpoint"></span>
+            </div>
+            <p id="summary"></p>
+            <ol id="steps"></ol>
+          </div>
+        </div>
+      </section>
+      <section id="isolation">
         <h2>两个用户，能看到彼此的笔记吗？</h2>
         <p>
           以小林和小周为例。即使两人都有一篇「工作 /
@@ -718,32 +1319,138 @@
         </div>
       </section>
       <section>
-        <h2>现在做到哪一步了？</h2>
+        <h2>编剧和导演可以共用哪些记忆？</h2>
+        <p>
+          小林创建了两个 Agent
+          和一个共享项目。试着切换身份、调整导演权限，观察同一条搜索请求会发生什么。
+        </p>
+        <div class="panel lab">
+          <div class="flex">
+            <label
+              >查看身份<select id="actor">
+                <option value="director">导演 Agent</option>
+                <option value="writer">编剧 Agent</option>
+                <option value="user">小林本人</option>
+              </select></label
+            >
+            <label
+              >导演的共享权限<select id="grant">
+                <option value="1">只读</option>
+                <option value="2">读写</option>
+                <option value="3">读写和删除</option>
+                <option value="0">撤销授权</option>
+              </select></label
+            >
+          </div>
+          <div class="phases">
+            <div>
+              <small>D1 · 导演私有</small>
+              <h3>镜头设计</h3>
+              <strong id="d1"></strong>
+            </div>
+            <div>
+              <small>W1 · 编剧私有</small>
+              <h3>人物小传</h3>
+              <strong id="w1"></strong>
+            </div>
+            <div>
+              <small>S1 · 显式共享</small>
+              <h3>剧本资料</h3>
+              <strong id="s1"></strong>
+            </div>
+          </div>
+          <label
+            ><input
+              id="withShared"
+              type="checkbox"
+              checked
+            />查询自己的项目时，一并检索「剧本资料」</label
+          >
+          <output id="decision" aria-live="polite"></output>
+          <small
+            >演示中编剧拥有共享读写权。真实项目只对明确授权的 Agent
+            可见，归档会撤销全部成员授权。用户可管理本工作区的所有项目。</small
+          >
+        </div>
+      </section>
+      <section id="evolution">
+        <div class="flex">
+          <h2>如果以后要接入第二种引擎</h2>
+          <span class="proposal">设计建议 · 尚未实现</span>
+        </div>
+        <p>
+          先决定在哪一层做选择。选择范围越细，同时查询多个项目时需要协调的引擎就越多。
+        </p>
         <div class="phases">
           <div class="panel">
-            <h3>01　用户与项目 · 已实现</h3>
+            <h3>全平台选择</h3>
             <p>
-              用户管理自己的项目。登录凭证代表整个人类账户，不能用它把 Agent
-              限制在单个项目内。
+              部署时选一种引擎，所有用户一起切换。实现最简单，但不同用户无法同时使用不同产品。
             </p>
           </div>
           <div class="panel">
-            <h3>02　Agent 独立项目 · 规划中</h3>
+            <h3>工作区选择 · 建议先做</h3>
             <p>
-              每个启用的 Agent
-              有独立身份和一个专属私有项目。即使在同一工作区，也不能互读。
+              小林用引擎甲，小周用引擎乙。沿用现有工作区配置与进程边界，工作区内部仍由同一个引擎统一排序。
             </p>
           </div>
           <div class="panel">
-            <h3>03　项目共享 · 待设计</h3>
+            <h3>项目级选择</h3>
             <p>
-              将来再明确谁可以访问哪些项目、能读还是能写，以及如何撤销权限。
+              同一工作区的剧本和素材可分配给不同引擎。联合查询要按引擎拆分、合并排名，并处理某个引擎超时的情况。
             </p>
           </div>
         </div>
+        <div class="panel evidence">
+          <h3>建议保留平台职责，把引擎差异收进适配器</h3>
+          <div class="proposedFlow">
+            <div>客户端<small>网页 · REST · MCP</small></div>
+            <span>→</span>
+            <div>Memora 授权<small>先确定可访问项目</small></div>
+            <span>→</span>
+            <div>按工作区选择引擎<small>读取绑定与能力清单</small></div>
+            <span>→</span>
+            <div>对应适配器<small>Basic Memory 或其他实现</small></div>
+          </div>
+          <ol>
+            <li>
+              <b>统一接口。</b
+              >每个适配器负责安装或连接、健康检查、同步、检索、重建索引。明确声明能否限定项目范围、支持哪些检索模式。
+            </li>
+            <li>
+              <b>保持隔离。</b
+              >适配器只接收已授权项目。无法在检索前限定范围的引擎，不开放联合检索。Agent
+              不能自行传入引擎地址或扩大范围。
+            </li>
+            <li>
+              <b>安全切换。</b>保留平台项目 ID、Markdown
+              原文和授权。为新引擎单独建映射和索引，校验同名文件、撤权和检索结果后再切换。保留旧映射以便回退。
+            </li>
+          </ol>
+          <p>
+            此方案假设 Markdown
+            仍是原始记录。如果新引擎还会自主提取事实、合并记忆或改写正文，需先定义这些内容由谁保存、如何删除及如何同步权限。
+          </p>
+        </div>
       </section>
+      <div class="panel space">
+        <h3>检索验收 · Basic Memory 1.1.0</h3>
+        <p>
+          SQLite 和 PostgreSQL 16.8 + pgvector 0.8.0
+          均通过两组中文近义查询。向量与混合检索都将「宠物看病」匹配到动物医院笔记，将「西红柿怎么栽培」匹配到番茄种植笔记，且排除未选项目。
+        </p>
+        <p>
+          使用 BAAI/bge-small-zh-v1.5，512 维，相似度阈值 0.35。默认 0.55 在
+          SQLite
+          测试中漏掉了第二条。样例用于回归验证，实际效果随模型和语料变化。
+        </p>
+        <p>
+          验证代码见 <code>tests/test_chinese_search.py</code> 和
+          <code>tests/test_app.py</code>。
+        </p>
+      </div>
       <footer>
-        第一阶段实现快照 · 单实例部署 ·
+        第三阶段实现快照 · 多引擎方案尚未实现 ·
         示意数据，页面不连接服务。图中按职责归类，省略响应回程和部分内部调用。
       </footer>
     </main>
@@ -762,6 +1469,9 @@
       const symbols = {
         layers: "M12 2 2 7l10 5 10-5z M2 12l10 5 10-5 M2 17l10 5 10-5",
         print: "M6 9V3h12v6 M6 17H3V9h18v8h-3 M6 14h12v7H6z M17 11.5h1",
+        search: "M18 10a8 8 0 1 1-16 0 8 8 0 1 1 16 0 M16 16l6 6",
+        grant:
+          "M15 8a5 5 0 1 1-10 0 5 5 0 1 1 10 0 M2 21q0-6 8-6 M18 14v8 M14 18h8",
         grid: "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
         api: "M2 4h20v13H2z M8 21h8 M12 17v4 M6 8l3 2.5L6 13 M12 13h5",
         auth: "M12 2l9 4v6q-1 7-9 10-8-3-9-10V6z M8 12l3 3 5-6",
@@ -795,24 +1505,103 @@
       $("#logo").append(icon("layers"));
       $("#print").prepend(icon("print"));
       $("#print").onclick = () => window.print();
+      const scenarios = {
+        normal: [
+          "Basic Memory · 同一版本",
+          "运行中",
+          "运行中",
+          "2 个进程。两个工作区都在用引擎，四个项目只需要两个进程。如新增项目 A3，它继续使用进程 A。",
+        ],
+        restart: [
+          "Basic Memory · 同一版本",
+          "正在重启",
+          "运行中",
+          "重启期间，A 的索引查询可能短暂失败。B 继续运行，两个工作区都能读写本地笔记。",
+        ],
+        upgrade: [
+          "正在更新共用安装",
+          "已停止",
+          "已停止",
+          "0 个进程。管理员升级会停止全部工作区进程，索引查询和项目同步暂不可用。升级成功后，各工作区按需启动新版本。",
+        ],
+        absent: [
+          "尚未安装",
+          "未启动",
+          "未启动",
+          "0 个进程。项目管理、Markdown 读写、本地图谱仍可用。索引检索需要安装引擎、同步项目并等待索引建立。",
+        ],
+      };
+      function showState(key) {
+        const [install, a, b, impact] = scenarios[key];
+        $("#installState").textContent = install;
+        $("#impact").textContent = impact;
+        for (const [name, status] of [
+          ["A", a],
+          ["B", b],
+        ]) {
+          const proc = $("#proc" + name);
+          proc.textContent = "进程 " + name + " " + status;
+          proc
+            .closest(".route")
+            .classList.toggle("paused", status !== "运行中");
+        }
+        document
+          .querySelectorAll("#states button")
+          .forEach((button) =>
+            button.setAttribute("aria-pressed", button.dataset.state === key),
+          );
+      }
+      document
+        .querySelectorAll("#states button")
+        .forEach(
+          (button) => (button.onclick = () => showState(button.dataset.state)),
+        );
+      showState("normal");
+      function simulate() {
+        const actor = $("#actor").value,
+          level = Number($("#grant").value);
+        const rights = ["不可见", "只读", "读写", "读写和删除"];
+        const shared = actor === "user" ? 3 : actor === "writer" ? 2 : level;
+        $("#d1").textContent = rights[actor === "writer" ? 0 : 3];
+        $("#w1").textContent = rights[actor === "director" ? 0 : 3];
+        $("#s1").textContent = rights[shared];
+        const scope =
+          actor === "user" ? ["D1", "W1"] : [actor === "writer" ? "W1" : "D1"];
+        const include = $("#withShared").checked;
+        if (include) scope.push("S1");
+        const denied = include && !shared;
+        $("#decision").classList.toggle("blocked", denied);
+        $("#decision").textContent =
+          scope.join(" + ") +
+          (denied
+            ? "　→　404 · 共享权限已撤销，整次查询停止，不访问引擎。"
+            : "　→　已授权 · 引擎在所选项目中统一排序，结果附带项目编号。");
+      }
+      $(".lab").addEventListener("change", simulate);
+      simulate();
       const items = [
         [
           "api",
           "平台入口 · FastAPI",
-          "接收网页发来的 API 请求",
-          "浏览器负责显示页面。用户每点一次打开、保存或安装，网页就把相应请求交给平台，再由路由找到处理函数。",
+          "网页、Agent REST 和 MCP",
+          "网页使用用户 JWT。Agent 用独立 Bearer 凭证调用 /api/agent/v1 或 /mcp/agent。两种 Agent 入口共用 AgentMemory。",
           "平台还在启动时检查数据库迁移、恢复待发布的项目配置，并检查上次安装是否中断。",
-          ["app.py", "api/notes.py · api/projects.py · api/admin.py"],
+          [
+            "app.py",
+            "api/agent_mcp.py · api/agent_memory.py",
+            "application/agent_memory.py",
+          ],
         ],
         [
           "auth",
           "身份与权限",
-          "确认是谁，能操作什么",
-          "登录时平台签发令牌（JWT）。后续请求携带令牌，后端验证后查找账户。需要工作区时，由后端根据账户查找所属工作区。",
+          "用户 JWT · Agent 凭证",
+          "登录时平台签发令牌（JWT）。后续请求携带令牌，后端验证后查找账户。Agent 凭证只证明身份。后端每次核对状态、凭证有效期和数据库授权，客户端不能指定工作区。",
           "登录凭证缺失或失效返回 401。普通用户提交管理员安装请求返回 403。项目内容另有归属检查。",
           [
             "auth.py · authenticated_user / administrator / user_workspace",
             "api/dependencies.py · owner_access",
+            "application/agents.py · authenticate / authorize / search_scope",
           ],
         ],
         [
@@ -823,6 +1612,7 @@
           "显式指定的项目无效时，平台会停止请求。仅旧版兼容入口可以省略项目编号并选用默认项目。",
           [
             "api/dependencies.py · owner_access",
+            "application/agents.py · authenticate / authorize / search_scope",
             "application/projects.py · get_active",
             "domain/projects.py",
           ],
@@ -830,9 +1620,9 @@
         [
           "db",
           "平台数据库",
-          "登记用户、工作区和项目关系",
+          "项目、凭证、成员与审计",
           "平台用 SQLAlchemy 访问 SQLite 或 PostgreSQL，保存所有账户和项目登记信息，包括哪个项目是默认项目，以及项目对应的引擎编号。",
-          "它像一本目录册。项目登记在这里，笔记正文则保存在项目文件夹中。数据库结构由 Alembic 迁移管理。",
+          "ProjectAgentGrant 记录成员权限，permission_version 防止旧页面覆盖新授权。AuditEvent 记录操作主体和结果，不保存笔记正文。",
           [
             "infrastructure/db/models.py",
             "infrastructure/db/session.py",
@@ -864,13 +1654,15 @@
         ],
         [
           "sync",
-          "项目同步",
-          "把项目清单交给工作区引擎",
+          "项目同步与检索",
+          "核验映射，限定检索范围",
           "平台项目编号和引擎内部编号可以不同。显式同步会发布工作区配置，请求引擎重新登记项目，核实对应关系后写回平台数据库。",
           "这是登记项目的过程，不会把不同项目的笔记合并。工作区引擎未能运行时，同步可能返回 synced 为 false。",
           [
             "api/projects.py · sync_registry",
             "application/projects.py · synchronize",
+            "application/search.py · indexed_search",
+            "infrastructure/notes/adapter.py · scoped_search",
           ],
         ],
         [
@@ -931,6 +1723,46 @@
             ["查项目", "核对 A1 属于小林且处于活动状态。"],
             ["读取文件", "只在 A1 的目录内寻找周报.md。"],
             ["返回正文", "同时返回内容摘要，供下次保存时检查冲突。"],
+          ],
+        ],
+        [
+          "grant",
+          "共享授权",
+          [0],
+          "导演可以修改剧本吗？",
+          "项目创建时成员为空。用户可把导演从只读升级为读写。删除笔记还要额外授予删除权限。",
+          "PUT /api/workspace/projects/{id}/members/{agent_id}",
+          [
+            ["核对身份", "只有工作区用户能管理授权。"],
+            ["检查范围", "共享项目和目标 Agent 必须同属一个工作区。"],
+            ["提交授权", "检查版本，更新成员、版本与审计。旧版本返回 409。"],
+            [
+              "再次访问",
+              "新请求重新查库。已授权读取可完成，进行中的写入先释放锁。",
+            ],
+          ],
+        ],
+        [
+          "search",
+          "联合搜索",
+          [0, 1, 2],
+          "一次查找多个项目中的记忆",
+          "网页调用此接口。Agent 调用 POST /api/agent/v1/projects/search 或 MCP search_projects。三个入口共用检索逻辑。",
+          "POST /api/workspace/projects/search",
+          [
+            [
+              "检查项目",
+              "显式选择 1 至 32 个项目。任一无权访问，整次返回 404。",
+            ],
+            ["核对映射", "校验根目录和引擎编号。未同步返回 409。"],
+            [
+              "统一排序",
+              "Basic Memory 在指定范围执行全文、向量或混合查询。引擎不可用返回 503。",
+            ],
+            [
+              "读取预览",
+              "核对结果归属，按项目和路径去重，从文件读取前 240 个字符。",
+            ],
           ],
         ],
         [

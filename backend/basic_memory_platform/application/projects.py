@@ -7,7 +7,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import httpx
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -17,6 +17,7 @@ from basic_memory_platform.infrastructure.db.models import (
     Agent,
     AuditEvent,
     Project,
+    ProjectAgentGrant,
     Workspace,
 )
 from basic_memory_platform.infrastructure.project_storage import project_directory
@@ -50,6 +51,16 @@ class ProjectRegistryUnavailable(Exception):
     """Basic Memory's project registry could not be synchronized."""
 
 
+def search_ids(project_ids: list[str]) -> set[str]:
+    try:
+        ids = {str(UUID(value)) for value in project_ids}
+    except ValueError as error:
+        raise ProjectNotFound from error
+    if not 1 <= len(ids) <= 32 or len(ids) != len(project_ids):
+        raise ProjectNotFound
+    return ids
+
+
 class ProjectService:
     """Coordinate platform Project records and Basic Memory's per-Workspace map."""
 
@@ -66,7 +77,10 @@ class ProjectService:
         self._locks: dict[str, asyncio.Lock] = {}
 
     def lock(self, workspace: Workspace) -> asyncio.Lock:
-        return self._locks.setdefault(workspace.id, asyncio.Lock())
+        return self.workspace_lock(workspace.id)
+
+    def workspace_lock(self, workspace_id: str) -> asyncio.Lock:
+        return self._locks.setdefault(workspace_id, asyncio.Lock())
 
     @staticmethod
     def _visible(workspace: Workspace):
@@ -74,8 +88,24 @@ class ProjectService:
         return select(Project).where(
             Project.workspace_id == workspace.id,
             Project.state == "active",
-            Project.visibility.in_(("user_private", "agent_private")),
+            Project.visibility.in_(
+                ("user_private", "agent_private", "workspace_shared")
+            ),
         )
+
+    async def owner_search_scope(
+        self, workspace: Workspace, project_ids: list[str]
+    ) -> list[Project]:
+        ids = search_ids(project_ids)
+        async with self._sessions() as session:
+            projects = list(
+                await session.scalars(
+                    self._visible(workspace).where(Project.id.in_(ids))
+                )
+            )
+            if len(projects) != len(ids):
+                raise ProjectNotFound
+            return projects
 
     async def list_active(self, workspace: Workspace) -> list[Project]:
         async with self._sessions() as session:
@@ -129,6 +159,7 @@ class ProjectService:
         raw_name: str,
         request_id: str | None = None,
         *,
+        shared: bool = False,
         agent_request: str | None = None,
     ) -> Project:
         async with self.lock(workspace):
@@ -159,7 +190,11 @@ class ProjectService:
             elif request_id:
                 for item in existing:
                     if item.request_id == request_id:
-                        if item.name != name or item.state != "active":
+                        if (
+                            shared != (item.visibility == "workspace_shared")
+                            or item.name != name
+                            or item.state != "active"
+                        ):
                             raise ProjectNameConflict
                         return item
             if any(item.name.casefold() == name.casefold() for item in existing):
@@ -186,7 +221,11 @@ class ProjectService:
                 owner_agent_id=agent.id if agent else None,
                 is_default=agent is None
                 and not any(item.state == "active" for item in existing),
-                visibility="agent_private" if agent else "user_private",
+                visibility="agent_private"
+                if agent
+                else "workspace_shared"
+                if shared
+                else "user_private",
                 state="active",
                 request_id=request_id,
             )
@@ -202,6 +241,17 @@ class ProjectService:
                                 actor_type="user",
                                 project_id=project.id,
                                 action="agent.create",
+                                result="success",
+                            )
+                        )
+                    if shared:
+                        session.add(
+                            AuditEvent(
+                                workspace_id=workspace.id,
+                                actor_id=workspace.owner_id,
+                                actor_type="user",
+                                project_id=project.id,
+                                action="share",
                                 result="success",
                             )
                         )
@@ -261,6 +311,26 @@ class ProjectService:
             if project.is_default:
                 raise DefaultProjectConflict
             async with self._sessions() as session:
+                if project.visibility == "workspace_shared":
+                    await session.execute(
+                        update(ProjectAgentGrant)
+                        .where(
+                            ProjectAgentGrant.workspace_id == workspace.id,
+                            ProjectAgentGrant.project_id == project.id,
+                            ProjectAgentGrant.revoked_at.is_(None),
+                        )
+                        .values(revoked_at=func.now())
+                    )
+                    session.add(
+                        AuditEvent(
+                            workspace_id=workspace.id,
+                            actor_id=workspace.owner_id,
+                            actor_type="user",
+                            project_id=project.id,
+                            action="unshare",
+                            result="success",
+                        )
+                    )
                 await session.execute(
                     Project.__table__.update()
                     .where(
@@ -268,7 +338,11 @@ class ProjectService:
                         Project.workspace_id == workspace.id,
                         Project.state == "active",
                     )
-                    .values(state="deleted", memory_project_id=None)
+                    .values(
+                        permission_version=Project.permission_version + 1,
+                        state="deleted",
+                        memory_project_id=None,
+                    )
                 )
                 await self._commit(session, workspace)
             await self._publish(workspace)

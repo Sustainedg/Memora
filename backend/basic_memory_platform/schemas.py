@@ -1,6 +1,10 @@
 """Validated HTTP request and response schemas."""
 
-from pydantic import BaseModel, EmailStr, Field
+from typing import Annotated
+
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
+
+from basic_memory_platform.domain.agents import IndexMode
 
 
 class Credentials(BaseModel):
@@ -28,6 +32,7 @@ class EmbeddingSettings(BaseModel):
 
 
 class ProjectCreate(BaseModel):
+    shared: bool = Field(False, strict=True)
     request_id: str | None = Field(default=None, pattern="^[a-f0-9-]{36}$")
     name: str = Field(min_length=1, max_length=64)
 
@@ -47,3 +52,12 @@ class SettingsUpdate(BaseModel):
     reranker_api_base: str | None = Field(None, max_length=1000)
     reranker_api_key: str | None = Field(None, max_length=2000)
     clear_reranker_key: bool = False
+
+
+class ScopedSearch(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    project_ids: list[Annotated[str, Field(min_length=1, max_length=36)]] = Field(
+        min_length=1, max_length=32
+    )
+    q: str = Field(min_length=1, max_length=256, pattern=r"\S")
+    mode: IndexMode = "indexed"

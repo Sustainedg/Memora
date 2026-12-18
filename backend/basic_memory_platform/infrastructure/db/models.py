@@ -57,6 +57,7 @@ class Workspace(Base):
 
 class Project(Base):
     __tablename__ = "project"
+    permission_version: Mapped[int] = mapped_column(server_default="0")
     owner_agent_id: Mapped[str | None] = mapped_column(Uuid(as_uuid=False))
     request_id: Mapped[str | None] = mapped_column(String(36))
     __table_args__ = (
@@ -73,7 +74,7 @@ class Project(Base):
             name="fk_project_agent",
         ),
         CheckConstraint(
-            "(visibility='user_private' AND owner_agent_id IS NULL) OR "
+            "(visibility IN ('user_private','workspace_shared') AND owner_agent_id IS NULL) OR "
             "(visibility='agent_private' AND owner_agent_id IS NOT NULL)",
             name="ck_project_visibility",
         ),
@@ -159,7 +160,28 @@ class AuditEvent(Record, Base):
     __tablename__ = "audit_event"
     workspace_id: Mapped[str] = mapped_column(Uuid(as_uuid=False))
     actor_id: Mapped[str] = mapped_column(Uuid(as_uuid=False))
+    target_agent_id: Mapped[str | None] = mapped_column(Uuid(as_uuid=False))
     actor_type: Mapped[str] = mapped_column(String(16))
     project_id: Mapped[str] = mapped_column(Uuid(as_uuid=False))
     action: Mapped[str] = mapped_column(String(32))
     result: Mapped[str] = mapped_column(String(16))
+
+
+class ProjectAgentGrant(Base):
+    __tablename__ = "project_agent_grant"
+    __table_args__ = (
+        CheckConstraint("access IN ('read','write','delete')", name="ck_grant_access"),
+        ForeignKeyConstraint(
+            ["workspace_id", "project_id"], ["project.workspace_id", "project.id"]
+        ),
+        ForeignKeyConstraint(
+            ["workspace_id", "agent_id"], ["agent.workspace_id", "agent.id"]
+        ),
+    )
+    workspace_id: Mapped[str] = mapped_column(Uuid(as_uuid=False))
+    project_id: Mapped[str] = mapped_column(Uuid(as_uuid=False), primary_key=True)
+    agent_id: Mapped[str] = mapped_column(Uuid(as_uuid=False), primary_key=True)
+    access: Mapped[str] = mapped_column(String(8))
+    granted_by_user_id: Mapped[str] = mapped_column(Uuid(as_uuid=False))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

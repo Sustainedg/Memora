@@ -57,6 +57,24 @@
 
 ---
 
+## 多 Agent 共享记忆
+
+备份并执行 `basic-memory-platform db upgrade` 升级到 `0006_sharing`。在「项目管理」选择「共享项目（初始无成员）」并创建，展开「管理成员」，逐个选择只读、读写或读写和删除。选择「无权限」立即撤销该成员的访问。已创建和未来新建的 Agent 都不会自动加入。归档撤销全部授权，恢复项目后需重新授权。禁用 Agent 暂停访问，重新启用会恢复仍然有效的授权。
+
+Agent 调用 `list_projects` 或 `GET /api/agent/v1/projects` 获取可用项目与权限等级。单项目操作传入明确的项目 ID，联合搜索传入明确的项目列表。详见 [ADR-0004](docs/decisions/0004-shared-projects.md)。
+
+### 网页跨项目搜索
+
+点击顶部「搜索笔记」或按 Ctrl/⌘ + K。默认离线查找当前项目的标题和路径。切到「跨项目搜索」，勾选项目，选择全文、语义或混合检索。点击一条结果会切换到对应项目并打开笔记。同名文件按项目区分。使用索引前请先在「版本管理」同步项目。
+
+中文验收使用 FastEmbed 的 `BAAI/bge-small-zh-v1.5`（512 维）和 0.35 相似度阈值。这个配置只用于测试，未更改工作区默认值。模型或维度变化后需重新建立匹配的向量索引。参见[交互式后端架构图](docs/backend-architecture.html)。
+
+### Agent 联合搜索与语义检索
+
+在项目同步完成后，Agent 可通过 MCP `search_projects` 或 `POST /api/agent/v1/projects/search` 提交 1–32 个不同的平台项目 ID。Basic Memory 在这个范围内统一检索排序。任一项目不可访问时整次拒绝。每个结果带有所属平台项目 ID，可用它和相对路径继续读取。
+
+单项目 `search_notes` 和 `GET /api/agent/v1/projects/{project_id}/search` 仍默认使用离线的 `local`。两类接口都支持 `indexed` 全文、`vector` 语义和 `hybrid` 混合检索。语义和混合模式要求工作区已配置可用的嵌入模型并完成向量索引。已验证 Basic Memory 1.1.0。参见 [Agent MCP 使用示例](docs/agent-mcp.md#联合检索) 和 [ADR-0005](docs/decisions/0005-agent-search.md)。
+
 ## Agent 私有记忆
 
 **[MCP 接入指南 · 为每个智能体配置独立知识库](docs/agent-mcp.md)** 包含 Codex、VS Code 示例和双 Agent 验证。每个智能体分别创建 Agent 并签发凭证，共用 Streamable HTTP 地址 `/mcp/agent`。同一 Agent 的不同凭证访问同一知识库。
@@ -79,7 +97,7 @@
 | 图谱 | GET /graph | 项目内 Markdown 链接 |
 | 下载 | GET /export?path=demo.md 或 GET /attachments/{path} | 单篇笔记或不超过 16 MiB 的 PNG、JPEG、GIF、WebP、PDF |
 
-用户管理接口位于 `/api/workspace/agents`，创建时提交 name 和 UUID request_id。签发和轮换可提交含时区的 expires_at。网页签发默认长期有效。操作详情见 `/docs` 与 [ADR-0003](docs/decisions/0003-agent-private-projects.md)。本阶段提供 REST 和 MCP，未开放共享。新建笔记通过同目录硬链接原子发布，笔记卷需支持硬链接。
+用户管理接口位于 `/api/workspace/agents`，创建时提交 name 和 UUID request_id。签发和轮换可提交含时区的 expires_at。网页签发默认长期有效。操作详情见 `/docs` 与 [ADR-0003](docs/decisions/0003-agent-private-projects.md)。REST 和 MCP 共用项目授权。新建笔记通过同目录硬链接原子发布，笔记卷需支持硬链接。
 
 ## ⚀ 快速开始
 

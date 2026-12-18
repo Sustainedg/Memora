@@ -7,13 +7,14 @@ from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import Select, select, update
+from sqlalchemy import Select, and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from basic_memory_platform.application.projects import (
     ProjectNotFound,
     ProjectPathViolation,
     ProjectService,
+    search_ids,
 )
 from basic_memory_platform.domain.agents import (
     ActorContext,
@@ -28,6 +29,7 @@ from basic_memory_platform.infrastructure.db.models import (
     Project,
     Workspace,
 )
+from basic_memory_platform.infrastructure.db.models import ProjectAgentGrant as Grant
 
 Operation = Literal["enable", "disable", "issue", "rotate", "revoke"]
 
@@ -207,28 +209,192 @@ class AgentService:
             await session.commit()
             return ActorContext(agent.workspace_id, agent.id)
 
-    async def authorize(
-        self, actor: ActorContext, project_id: str | None, action: AgentAction
-    ) -> tuple[Workspace, Project]:
-        query = (
-            _binding(actor.workspace_id)
-            .add_columns(Workspace)
-            .join(Workspace, Workspace.id == Agent.workspace_id)
+    async def members(self, workspace: Workspace, project_id: str) -> dict[str, object]:
+        async with self.projects.lock(workspace), self.sessions() as session:
+            project = await self.projects.get_active(workspace, project_id)
+            if project.visibility != "workspace_shared":
+                raise ProjectNotFound
+            rows = await session.execute(
+                select(Agent, Grant.access)
+                .outerjoin(
+                    Grant,
+                    and_(
+                        Grant.workspace_id == workspace.id,
+                        Grant.project_id == project.id,
+                        Grant.agent_id == Agent.id,
+                        Grant.revoked_at.is_(None),
+                    ),
+                )
+                .where(Agent.workspace_id == workspace.id)
+                .order_by(Agent.name, Agent.id)
+            )
+            return dict(
+                version=project.permission_version,
+                members=[
+                    dict(id=a.id, name=a.name, status=a.status, access=access or "none")
+                    for a, access in rows
+                ],
+            )
+
+    async def set_member(
+        self,
+        workspace: Workspace,
+        project_id: str,
+        agent_id: str,
+        access: Literal["none", "read", "write", "delete"],
+        version: int,
+    ) -> None:
+        async with self.projects.lock(workspace), self.sessions.begin() as session:
+            project = await session.scalar(
+                select(Project)
+                .where(
+                    Project.workspace_id == workspace.id,
+                    Project.id == project_id,
+                    Project.state == "active",
+                    Project.visibility == "workspace_shared",
+                )
+                .with_for_update()
+            )
+            agent = await session.scalar(
+                select(Agent).where(
+                    Agent.workspace_id == workspace.id, Agent.id == agent_id
+                )
+            )
+            if (
+                not project
+                or not agent
+                or (agent.status != "active" and access != "none")
+            ):
+                raise ProjectNotFound
+            if project.permission_version != version:
+                raise AgentConflict
+            grant = await session.scalar(
+                select(Grant).where(
+                    Grant.workspace_id == workspace.id,
+                    Grant.project_id == project.id,
+                    Grant.agent_id == agent.id,
+                )
+            )
+            now = datetime.now(UTC)
+            if access == "none":
+                if not grant or grant.revoked_at:
+                    return
+                grant.revoked_at = now
+            else:
+                if not grant:
+                    grant = Grant(
+                        workspace_id=workspace.id,
+                        project_id=project.id,
+                        agent_id=agent.id,
+                    )
+                    session.add(grant)
+                grant.access = access
+                grant.granted_by_user_id = workspace.owner_id
+                grant.created_at = now
+                grant.revoked_at = None
+            project.permission_version += 1
+            session.add(
+                AuditEvent(
+                    workspace_id=workspace.id,
+                    actor_id=workspace.owner_id,
+                    actor_type="user",
+                    project_id=project.id,
+                    action="revoke" if access == "none" else "grant." + access,
+                    result="success",
+                    target_agent_id=agent.id,
+                )
+            )
+
+    @staticmethod
+    def _visible(
+        actor: ActorContext, action: AgentAction
+    ) -> Select[tuple[Workspace, Project, str | None]]:
+        levels: tuple[str, ...] = ("read", "write", "delete")
+        if action == AgentAction.DELETE:
+            levels = ("delete",)
+        elif action in {AgentAction.CREATE, AgentAction.UPDATE}:
+            levels = ("write", "delete")
+        elif action not in {
+            AgentAction.READ,
+            AgentAction.LIST,
+            AgentAction.SEARCH,
+            AgentAction.GRAPH,
+            AgentAction.EXPORT,
+            AgentAction.ATTACHMENT,
+        }:
+            raise ProjectNotFound
+        return (
+            select(Workspace, Project, Grant.access)
+            .select_from(Workspace)
+            .join(Agent, Agent.workspace_id == Workspace.id)
+            .join(Project, Project.workspace_id == Workspace.id)
+            .outerjoin(
+                Grant,
+                and_(
+                    Grant.workspace_id == Workspace.id,
+                    Grant.project_id == Project.id,
+                    Grant.agent_id == Agent.id,
+                    Grant.revoked_at.is_(None),
+                ),
+            )
             .where(
-                Agent.status == "active",
+                Workspace.id == actor.workspace_id,
                 Agent.id == actor.agent_id,
+                Agent.status == "active",
                 Project.state == "active",
+                or_(
+                    and_(
+                        Project.visibility == "agent_private",
+                        Project.owner_agent_id == Agent.id,
+                    ),
+                    and_(
+                        Project.visibility == "workspace_shared",
+                        Grant.access.in_(levels),
+                    ),
+                ),
             )
         )
-        if not isinstance(action, AgentAction) or (
-            project_id is None and action != AgentAction.LIST
-        ):
-            raise ProjectNotFound
-        if project_id is not None:
-            try:
-                query = query.where(Project.id == str(UUID(project_id)))
-            except ValueError as error:
-                raise ProjectNotFound from error
+
+    async def discover(self, actor: ActorContext) -> list[dict[str, str]]:
+        async with self.sessions() as session:
+            rows = await session.execute(
+                self._visible(actor, AgentAction.LIST).order_by(
+                    Project.visibility, Project.id
+                )
+            )
+            return [
+                dict(
+                    id=p.id,
+                    name=p.name,
+                    visibility=p.visibility,
+                    access=access or "delete",
+                )
+                for _, p, access in rows
+            ]
+
+    async def search_scope(
+        self, actor: ActorContext, project_ids: list[str]
+    ) -> tuple[Workspace, list[Project]]:
+        ids = search_ids(project_ids)
+        async with self.sessions() as session:
+            rows = (
+                await session.execute(
+                    self._visible(actor, AgentAction.SEARCH).where(Project.id.in_(ids))
+                )
+            ).all()
+            if len(rows) != len(ids):
+                raise ProjectNotFound
+            return rows[0].Workspace, [row.Project for row in rows]
+
+    async def authorize(
+        self, actor: ActorContext, project_id: str, action: AgentAction
+    ) -> tuple[Workspace, Project]:
+        try:
+            query = self._visible(actor, action).where(
+                Project.id == str(UUID(project_id))
+            )
+        except ValueError as error:
+            raise ProjectNotFound from error
         async with self.sessions() as session:
             row = (await session.execute(query)).one_or_none()
             if not row:

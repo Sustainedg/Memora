@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import Members from "./Members.vue";
 import Agents from "./Agents.vue";
 import { ref, onMounted, onBeforeUnmount } from "vue";
 import {
@@ -13,6 +14,7 @@ import type { Project } from "./api/contracts";
 import { api, send, projectsUrl } from "./api/client";
 import { projects, current, choose, refresh, toast } from "./state";
 const archived = ref<Project[]>([]),
+  shared = ref(false),
   name = ref(""),
   pending = ref(false),
   show = ref(false),
@@ -38,24 +40,29 @@ async function act(
   if (
     action === "archive" &&
     !confirm(
-      "归档「" + p?.name + "」？文件和版本历史将保留，可从归档列表恢复。",
+      "归档「" +
+        p?.name +
+        "」？文件和版本历史将保留，共享项目的成员授权将全部撤销。",
     )
   )
     return;
   pending.value = true;
   try {
     if (action === "create") {
-      if (last !== name.value) {
-        last = name.value;
+      const signature = JSON.stringify([name.value, shared.value]);
+      if (last !== signature) {
+        last = signature;
         key = Array.from(crypto.getRandomValues(new Uint8Array(18)), (b) =>
           b.toString(16).padStart(2, "0"),
         ).join("");
       }
       const created = await send<Project>(projectsUrl, "POST", {
         name: name.value,
+        shared: shared.value,
         request_id: key,
       });
       if (!alive) return;
+      shared.value = false;
       name.value = "";
       last = "";
       toast("已创建项目");
@@ -92,7 +99,10 @@ async function act(
       maxlength="64"
       required
       placeholder="输入新项目名称"
-    /><button class="primary" :disabled="pending || !name">
+    /><select v-model="shared" aria-label="项目类型" :disabled="pending">
+      <option :value="false">个人私有</option>
+      <option :value="true">共享项目（初始无成员）</option></select
+    ><button class="primary" :disabled="pending || !name">
       <Plus />创建项目
     </button>
   </form>
@@ -116,7 +126,8 @@ async function act(
       <div class="truncate">
         <b>{{ p.name }}</b>
         <small v-if="p.visibility === 'agent_private'">Agent 私有</small>
-        <small v-if="p.is_default">默认</small>
+        <small v-if="p.visibility === 'workspace_shared'">共享项目</small
+        ><small v-if="p.is_default">默认</small>
         <p>
           {{ new Date(p.created_at).toLocaleDateString() }} 创建
           {{ current?.id === p.id ? " · 当前项目" : "" }}
@@ -142,6 +153,10 @@ async function act(
         ><button class="outline" @click="choose(p.id)">
           打开<ArrowUpRight /></button
       ></template>
+      <Members
+        v-if="!show && p.visibility === 'workspace_shared'"
+        :project-id="p.id"
+      />
     </div>
     <div class="empty" v-if="show && !archived.length">
       <Archive />暂无归档项目

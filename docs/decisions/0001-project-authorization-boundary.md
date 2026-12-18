@@ -1,6 +1,6 @@
 # ADR-0001：以 Project 作为记忆访问控制边界
 
-- 已接受 Workspace 和 Project 的边界划分。阶段一已实现用户侧主要流程，验收缺口见[核查记录](../phase-one-review.md)。阶段二每个可用 Agent 独占一个私有 Project。第 6 条是阶段三待确认的共享范围提案，不适用于阶段二。
+- 已接受 Workspace 和 Project 的边界划分。阶段一已实现用户侧主要流程，验收缺口见[核查记录](../phase-one-review.md)。阶段二每个可用 Agent 独占一个私有 Project。第 6 条的原提案已由 [ADR-0004](0004-shared-projects.md) 取代。
 - 日期：2026-12-17。
 
 ## 背景
