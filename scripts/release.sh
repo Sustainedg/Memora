@@ -59,8 +59,7 @@ if [ -z "$WHEEL" ]; then
   exit 1
 fi
 ASSET="$(basename "$WHEEL")"
-cp "$WHEEL" "$STAGE/$ASSET"
-SHA256="$(sha256sum "$STAGE/$ASSET" | cut -d' ' -f1)"
+SHA256="$(sha256sum "$WHEEL" | cut -d' ' -f1)"
 echo "→ 产物：$ASSET"
 echo "→ sha256: $SHA256"
 
