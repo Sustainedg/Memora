@@ -102,6 +102,11 @@ export const router = createRouter({
           name: "versions",
           component: () => import("./admin/Engine.vue"),
         },
+        {
+          path: "update",
+          name: "updates",
+          component: () => import("./admin/Update.vue"),
+        },
       ],
     },
     {
@@ -125,7 +130,8 @@ export type Page =
   | "sync"
   | "admin"
   | "engineSettings"
-  | "versions";
+  | "versions"
+  | "updates";
 export function destination(name: Page, id?: string, path?: string) {
   const scoped = ["notes", "graph"].includes(name);
   if (scoped && !id) throw Error("请选择项目");

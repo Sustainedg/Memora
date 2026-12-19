@@ -7,7 +7,34 @@ from pathlib import Path
 
 import uvicorn
 
+from basic_memory_platform import __version__
 from basic_memory_platform.infrastructure.deployment import configure
+
+
+def activate_release(root: Path) -> None:
+    """Run the release the pointer records instead of the installed copy.
+
+    A platform that was upgraded in place keeps the new release in the data
+    directory. Starting the platform activates that release, so a container
+    that is recreated runs the version the administrator installed.
+
+    Only a newer release is activated. A container image that is rebuilt with
+    a newer platform must not be downgraded to the version the data directory
+    happens to remember.
+    """
+    if os.getenv("BMP_RELEASE_BOOT") == "1":
+        return
+    from basic_memory_platform.infrastructure.runtime import releases
+
+    pointer = releases.read_pointer(root)
+    if pointer is None:
+        return
+    target = Path(pointer.path)
+    if not (target / releases.PACKAGE / "__init__.py").is_file():
+        return
+    if not releases.version_gt(pointer.version, __version__):
+        return
+    releases.exec_release(target)
 
 
 def main() -> None:
@@ -22,6 +49,8 @@ def main() -> None:
     root = Path(os.getenv("BMP_DATA_DIR", "./platform-data")).resolve()
     host = os.getenv("BMP_HOST", "127.0.0.1")
     port = int(os.getenv("BMP_PORT", "8787"))
+    if args.command != "db":
+        activate_release(root)
     if not configure(root):
         if args.command == "db":
             parser.error(
@@ -58,3 +87,7 @@ def main() -> None:
         host=host,
         port=port,
     )
+
+
+if __name__ == "__main__":
+    main()

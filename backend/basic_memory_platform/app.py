@@ -17,6 +17,7 @@ from basic_memory_platform.api.frontend import router as frontend_router
 from basic_memory_platform.api.notes import router as notes_router
 from basic_memory_platform.api.projects import router as projects_router
 from basic_memory_platform.api.settings import router as settings_router
+from basic_memory_platform.api.updates import router as updates_router
 from basic_memory_platform.api.workspace import router as workspace_router
 from basic_memory_platform.infrastructure.db.session import (
     DATA_ROOT,
@@ -36,11 +37,15 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     await projects.recover()
     from basic_memory_platform.application.indexing import IndexService
     from basic_memory_platform.application.installations import InstallationService
+    from basic_memory_platform.application.updates import UpdateService
     from basic_memory_platform.manager import stop_workspace_apis
 
     installs = InstallationService(DATA_ROOT)
     await installs.recover()
+    updates = UpdateService(DATA_ROOT)
+    await updates.recover()
     application.state.installations = installs
+    application.state.updates = updates
     application.state.indexing = IndexService(DATA_ROOT, projects)
     try:
         application.state.agent_mcp = agent_mcp.manager()
@@ -49,6 +54,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     finally:
         await application.state.indexing.close()
         await installs.close()
+        await updates.close()
         await stop_workspace_apis()
         await engine.dispose()
 
@@ -76,6 +82,7 @@ for router in (
     projects_router,
     notes_router,
     workspace_router,
+    updates_router,
     frontend_router,
 ):
     app.include_router(router)

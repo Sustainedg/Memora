@@ -3,8 +3,10 @@ import { onMounted, onBeforeUnmount } from "vue";
 import { dirty, notice, user, sessionError, clear } from "./state";
 import { router } from "./navigation";
 import { monitorInstallation } from "./installation";
+import { monitorUpdates } from "./updates";
 
 monitorInstallation();
+monitorUpdates();
 function expire() {
   clear();
   sessionError.value = "登录已过期，请重新登录";

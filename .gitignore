@@ -3,7 +3,7 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .ruff_cache/
-platform-data/
+platform-data*/
 .verification/
 /platform-server*.log
 
@@ -12,6 +12,8 @@ frontend/dist/
 frontend/tsconfig.tsbuildinfo
 
 .env
+.env*
+!.env.example
 .python/
 
 # 本机 Basic Memory 配置（含绝对路径与本机专属标识）

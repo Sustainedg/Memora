@@ -8,6 +8,7 @@ import {
   ArrowLeft,
   LogOut,
   Menu,
+  Download,
 } from "@lucide/vue";
 import { user, page, go, logout } from "../state";
 const mobile = ref(false);
@@ -34,6 +35,9 @@ const mobile = ref(false);
           @click="go('engineSettings')"
         >
           <SlidersHorizontal />共享引擎设置
+        </button>
+        <button :class="{ active: page === 'updates' }" @click="go('updates')">
+          <Download />平台升级
         </button>
       </nav>
       <button class="status" @click="go('home')">

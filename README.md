@@ -5,7 +5,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Python-3.12%2B-blue" alt="Python 3.12+">
   <img src="https://img.shields.io/badge/FastAPI-0.115%2B-blue" alt="FastAPI 0.115+">
-  <img src="https://img.shields.io/badge/version-0.1.0-blue" alt="版本 0.1.0">
+  <img src="https://img.shields.io/badge/version-0.0.1-blue" alt="版本 0.0.1">
 </p>
 
 > **设计边界**  
@@ -40,6 +40,7 @@
 - [编码规范](docs/coding-standards.md)：后端、前端、授权、存储、测试和提交约定。
   - 在仓库根目录使用独立 Python 虚拟环境、Node.js 24 和 pnpm 11.25.0。首次执行 `python scripts/check.py --install` 安装依赖并检查，日常执行 `python scripts/check.py`。检查会重新构建前端。
 - [ADR-0001：Project 授权边界](docs/decisions/0001-project-authorization-boundary.md)：采用 Project 作为首要记忆访问控制边界的决定。
+- [ADR-0011：平台后台原地升级](docs/decisions/0011-platform-self-upgrade.md)：在系统管理后台完成平台自身的检查、升级、回滚与原地重启。
 
 ## ✦ 功能速览
 
@@ -53,6 +54,7 @@
 - **设置中心**（`/app/settings`）可从左下角的齿轮或头像打开。个人资料支持昵称、简介、上传或移除头像。登录邮箱只读。空间统计、项目管理、Agent、凭据、工作区设置和同步均在此处。
 - **升级** 请先备份平台数据库，再运行 `basic-memory-platform db upgrade` 到 `0007_profile`。这次迁移新增个人资料表，旧账号在首次保存前使用默认资料，原笔记和权限保持不变。
 - **系统管理后台**（`/admin`）由管理员直接访问独立地址，用户网站不提供跳转。平台概览与引擎管理独立加载。反向代理需将 `/login`、`/app`、`/admin` 和后两者的子路径转发到平台服务，以支持刷新和直接访问。
+- **平台升级**（`/admin/update`）仅管理员可用：在系统管理后台检查更新、升级、回滚或原地重启，升级包经 SHA256 校验后落到数据目录，失败时保留原版本。详见「[平台升级](#️-平台升级)」与 [ADR-0011](docs/decisions/0011-platform-self-upgrade.md)。
 - **独立模式的工作区设置**支持检索、嵌入、重排序、索引、笔记和环境参数。可搜索参数名、测试嵌入连接和批量保存。平台建议值只作参考，未写入的参数由实际安装的引擎决定。
 - **笔记版本**保留平台编辑器最近 30 次修改前的快照。旧版本先载入编辑器，确认保存才会覆盖当前正文。直接修改文件或调用上游 API 不产生平台快照。备份时包含工作区内的 `history/`。
 - **后台 → 引擎管理**提供版本检测、管理员安装与切换。独立模式下个人空间「知识库与索引」提供当前工作区引擎重启、项目同步和向量维护。所有用户共用安装环境。切换版本会停止已运行的进程，包降级无法回滚引擎数据库，操作前需另行备份。
@@ -145,6 +147,23 @@ python -m venv .venv
 | `BMP_DATABASE_URL` | SQLite 默认路径 | 部署级的数据库设置，同时用于平台元数据与 Basic Memory 后端；详见下文。 |
 | `BMP_HOST` | `127.0.0.1` | 服务监听地址。 |
 | `BMP_PORT` | `8787` | 服务监听端口。 |
+| `BMP_UPDATE_REPO` | `Sustainedg/Memora` | 后台升级读取的发布仓库（`owner/repo`）。私有部署指向自己的仓库。 |
+| `BMP_UPDATE_GITHUB_API` | `https://api.github.com` | GitHub API 根地址，GitHub Enterprise 部署改写此项。 |
+| `BMP_UPDATE_PROXY` | 空 | 升级下载使用的代理地址；`HTTPS_PROXY` 仍然生效。 |
+| `BMP_UPDATE_GITHUB_TOKEN` | 空 | 访问私有发布仓库或提高 API 限额用的令牌。 |
+
+---
+
+## 🔄 平台升级
+
+平台自身以 wheel 发布，一个 wheel 内含已构建的前端，因此单个文件就是一份完整的平台版本。管理员在**系统管理后台 → 平台升级**完成全部操作，普通账号看不到该入口。
+
+1. **检查更新**：读取发布仓库的最新 Release，比较当前运行版本与最新版本。
+2. **升级**：下载更新包 → 校验 SHA256 → 解压到数据目录 → 校验内容并在独立解释器中验证导入 → 用新代码执行 `db upgrade` → 切换版本指针 → 原地重启。任一步失败都保留原版本，服务继续运行。
+3. **回滚**：指针切回仍然安装的旧版本并重启。服务器保留最近三个版本，另加当前运行的一份。
+4. **重启**：单独触发一次原地重启，不改变版本。
+
+升级包以 `sha256:` 行写在 Release 正文里，发布脚本见 `scripts/release.sh`（版本号取自 `pyproject.toml`，要求工作区干净）。升级只替换数据目录里的运行代码，镜像内的安装副本保持不变，容器重建后仍运行管理员安装过的版本。升级前请备份数据目录和平台数据库。详见 [ADR-0011](docs/decisions/0011-platform-self-upgrade.md)。
 
 ---
 
