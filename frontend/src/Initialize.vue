@@ -20,6 +20,9 @@ const postgres = reactive({
 });
 const model = ref<WizardData["model"]>("zh");
 const key = ref("");
+const base = ref("");
+const embeddingModel = ref("");
+const dimensions = ref<number | undefined>(undefined);
 const rerank = ref(false);
 const warning = ref("");
 const { state, busy, error, submit } = useInitialization(() =>
@@ -45,7 +48,17 @@ function next() {
       password: password.value,
       postgres: database.value === "postgres" ? { ...postgres } : null,
       model: model.value,
-      api_key: model.value === "openai" ? key.value : undefined,
+      api_key:
+        model.value === "openai" || model.value === "custom"
+          ? key.value
+          : undefined,
+      api_base:
+        model.value === "openai" || model.value === "custom"
+          ? base.value || undefined
+          : undefined,
+      embedding_model:
+        model.value === "custom" ? embeddingModel.value : undefined,
+      dimensions: model.value === "custom" ? dimensions.value : undefined,
       rerank: rerank.value,
     },
     code.value,
@@ -217,11 +230,38 @@ function next() {
                   <option value="openai">
                     OpenAI · text-embedding-3-small
                   </option>
+                  <option value="custom">自定义 API 地址 · OpenAI 兼容</option>
                 </select></label
               >
-              <template v-if="model === 'openai'">
+              <template v-if="model === 'openai' || model === 'custom'">
                 <label
-                  >OpenAI API 密钥<input
+                  >API 地址<input
+                    v-model.trim="base"
+                    type="url"
+                    :required="model === 'custom'"
+                    maxlength="1000"
+                    placeholder="https://api.openai.com/v1"
+                /></label>
+                <template v-if="model === 'custom'">
+                  <label
+                    >模型名称<input
+                      v-model.trim="embeddingModel"
+                      maxlength="200"
+                      placeholder="BAAI/bge-m3"
+                      required
+                  /></label>
+                  <label
+                    >向量维度<input
+                      v-model.number="dimensions"
+                      type="number"
+                      min="1"
+                      max="65536"
+                      placeholder="1024"
+                      required
+                  /></label>
+                </template>
+                <label
+                  >API 密钥<input
                     v-model.trim="key"
                     type="password"
                     autocomplete="off"
@@ -229,8 +269,7 @@ function next() {
                     required
                 /></label>
                 <p>
-                  生成向量时，所有工作区的笔记内容和检索词会发送给
-                  OpenAI，可能产生费用。
+                  生成向量时，所有工作区的笔记内容和检索词会发送给该服务，可能产生费用。
                 </p>
               </template>
               <p v-else>首次使用会下载本地模型。笔记和检索词在服务器内处理。</p>

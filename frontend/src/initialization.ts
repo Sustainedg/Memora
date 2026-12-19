@@ -11,8 +11,11 @@ export type WizardData = {
     username: string;
     password: string;
   };
-  model: "zh" | "en" | "openai";
+  model: "zh" | "en" | "openai" | "custom";
   api_key?: string;
+  api_base?: string;
+  embedding_model?: string;
+  dimensions?: number;
   rerank: boolean;
 };
 type Status = {

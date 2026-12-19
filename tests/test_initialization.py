@@ -243,3 +243,57 @@ class InitializationTests(unittest.TestCase):
         )
         self.assertEqual(self.finish(retry)["status"], "starting")
         self.assertEqual(committed.read_bytes(), before)
+
+    def test_custom_embedding_endpoint_is_configured(self) -> None:
+        client = self.server()
+        data = DATA | {
+            "model": "custom",
+            "api_key": "{{SECRET_lk3pmn9q}}",
+            "api_base": "https://relay.example.com/v1",
+            "embedding_model": "BAAI/bge-m3",
+            "dimensions": 1024,
+        }
+        result = client.post("/api/bootstrap", headers=self.headers, json=data)
+        self.assertEqual(result.status_code, 202)
+        state = self.finish(client)
+        self.assertEqual(state["status"], "starting")
+        self.assertNotIn(data["api_key"], json.dumps(state))
+        config = json.loads(
+            (self.root / "shared-engine/config/config.json").read_text("utf8")
+        )
+        self.assertEqual(config["semantic_embedding_provider"], "openai")
+        self.assertEqual(config["semantic_embedding_api_base"], data["api_base"])
+        self.assertEqual(config["semantic_embedding_model"], "BAAI/bge-m3")
+        self.assertEqual(config["semantic_embedding_dimensions"], 1024)
+        self.assertEqual(config["semantic_embedding_api_key"], data["api_key"])
+
+    def test_custom_endpoint_requires_address_model_and_dimensions(self) -> None:
+        client = self.server()
+        base = {
+            "model": "custom",
+            "api_key": "{{SECRET_lk3pmn9q}}",
+            "api_base": "https://relay.example.com/v1",
+            "embedding_model": "BAAI/bge-m3",
+            "dimensions": 1024,
+        }
+        for changes in (
+            {"api_base": None},
+            {"embedding_model": None},
+            {"dimensions": None},
+            {"api_key": None},
+            {"api_base": "relay.example.com/v1"},
+            {"api_base": "ftp://relay.example.com"},
+            {"api_base": "https://relay.example.com/v1 space"},
+        ):
+            result = client.post(
+                "/api/bootstrap", headers=self.headers, json=base | changes
+            )
+            self.assertEqual(result.status_code, 422, changes)
+            self.assertNotIn(base["api_key"], result.text)
+        result = client.post(
+            "/api/bootstrap",
+            headers=self.headers,
+            json=DATA | {"model": "zh", "api_key": "{{SECRET_lk3pmn9q}}"},
+        )
+        self.assertEqual(result.status_code, 422)
+        self.assertFalse((self.root / "platform.db").exists())

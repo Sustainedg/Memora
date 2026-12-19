@@ -14,6 +14,7 @@ from basic_memory_platform.api.frontend import frontend_asset, frontend_index
 from basic_memory_platform.application.initialization import (
     InitializationService,
     InitialSettings,
+    engine_requirement,
 )
 
 LOCAL = {"127.0.0.1", "::1", "localhost"}
@@ -77,10 +78,9 @@ def bootstrap_app(root: Path, host: str, shutdown: Callable[[], None]) -> FastAP
             raise HTTPException(
                 403, "安装码不正确，请查看服务器数据目录中的 setup.code。"
             )
-        if (data.model == "openai") != bool(
-            data.api_key and data.api_key.get_secret_value().strip()
-        ):
-            raise HTTPException(422, "请选择本地模型或填写 OpenAI API 密钥。")
+        problem = engine_requirement(data)
+        if problem:
+            raise HTTPException(422, problem)
         try:
             job = await service.start(data)
         except OSError as error:
