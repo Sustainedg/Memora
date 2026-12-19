@@ -77,6 +77,13 @@ NOTES="$(mktemp)"
 if gh release view "$TAG" >/dev/null 2>&1; then
   echo "→ Release $TAG 已存在，追加 / 覆盖产物"
   gh release upload "$TAG" "$STAGE/$ASSET" --clobber
+  gh release edit "$TAG" --notes-file "$NOTES"
+elif git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+  echo "→ 远端已有 tag $TAG，直接挂到该 tag 上"
+  gh release create "$TAG" "$STAGE/$ASSET" \
+    --title "$APP_VERSION" \
+    --notes-file "$NOTES" \
+    --verify-tag
 else
   gh release create "$TAG" "$STAGE/$ASSET" \
     --title "$APP_VERSION" \
