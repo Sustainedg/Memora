@@ -52,7 +52,7 @@ const mobile = ref(false);
       <header>
         <button class="hamburger" aria-label="菜单" @click="mobile = true">
           <Menu /></button
-        ><b>Basic Memory　/　系统管理</b>
+        ><b>Memora　/　系统管理</b>
       </header>
       <div class="canvas"><RouterView /></div>
     </main>

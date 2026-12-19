@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from basic_memory_platform.workspace import workspace_summary
+from memora.workspace import workspace_summary
 
 
 class WorkspaceSummaryTests(unittest.IsolatedAsyncioTestCase):

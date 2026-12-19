@@ -4,14 +4,14 @@
 
 ## 1. 准备平台
 
-已有安装先备份并升级前后端，见 [README 快速开始](../README.md#-快速开始)。升级 Python 包以安装 MCP SDK，执行 `basic-memory-platform db upgrade` 后重启。已经迁移到 `0005_agents` 的数据库无需额外迁移。移动设备或远程智能体不能用自己的 localhost 访问另一台机器。
+已有安装先备份并升级前后端，见 [README 三分钟上手](../README.md#-三分钟上手)。升级 Python 包以安装 MCP SDK，执行 `memora db upgrade` 后重启。已经迁移到 `0005_agents` 的数据库无需额外迁移。移动设备或远程智能体不能用自己的 localhost 访问另一台机器。
 
 | 场景 | Streamable HTTP 地址 | 平台配置 |
 | --- | --- | --- |
 | 本机测试 | `http://127.0.0.1:8787/mcp/agent` | 按实际端口调整。默认允许回环 Host，原生客户端一般不发送 Origin |
-| 远程或容器 | `https://memory.example.com/mcp/agent` | 换成实际域名。设置 `BMP_MCP_ORIGIN=https://memory.example.com` 并重启 |
+| 远程或容器 | `https://memory.example.com/mcp/agent` | 换成实际域名。设置 `MEMORA_MCP_ORIGIN=https://memory.example.com` 并重启 |
 
-远程部署由反向代理提供 HTTPS，保留原始 Host 和 Authorization，允许对 `/mcp/agent` 的 POST 请求，传递 Accept、Content-Type 和 MCP-Protocol-Version，关闭缓存和请求正文日志。非标准端口需要出现在地址、Host 和 BMP_MCP_ORIGIN 中。使用 Compose 时在平台的 .env 配置该变量，重新创建平台容器。该变量只设置允许的 Host 和 Origin，不会自动申请证书或开启外网访问。
+远程部署由反向代理提供 HTTPS，保留原始 Host 和 Authorization，允许对 `/mcp/agent` 的 POST 请求，传递 Accept、Content-Type 和 MCP-Protocol-Version，关闭缓存和请求正文日志。非标准端口需要出现在地址、Host 和 MEMORA_MCP_ORIGIN 中。使用 Compose 时在平台的 .env 配置该变量，重新创建平台容器。该变量只设置允许的 Host 和 Origin，不会自动申请证书或开启外网访问。
 
 仅把平台地址提供给客户端。不要向智能体暴露 Basic Memory 的监听端口、用户目录或平台密钥。若智能体可执行任意命令，使用独立运行环境，隔离宿主机文件、回环服务和其他智能体的凭证。MCP 的项目授权只覆盖经平台访问的内容。
 

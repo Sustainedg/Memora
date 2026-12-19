@@ -6,8 +6,8 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from basic_memory_platform.infrastructure.db.migrations import assert_current, upgrade
-from basic_memory_platform.infrastructure.db.models import (
+from memora.infrastructure.db.migrations import assert_current, upgrade
+from memora.infrastructure.db.models import (
     Agent,
     Project,
     ProjectAgentGrant,
@@ -90,10 +90,11 @@ class AgentConstraintTests(unittest.IsolatedAsyncioTestCase):
         await self.verify_constraints("sqlite+aiosqlite:///:memory:")
 
     @unittest.skipUnless(
-        os.getenv("BMP_TEST_POSTGRES_URL"), "Requires a disposable PostgreSQL database"
+        os.getenv("MEMORA_TEST_POSTGRES_URL"),
+        "Requires a disposable PostgreSQL database",
     )
     async def test_postgres_agent_constraints(self):
-        await self.verify_constraints(os.environ["BMP_TEST_POSTGRES_URL"])
+        await self.verify_constraints(os.environ["MEMORA_TEST_POSTGRES_URL"])
 
     async def verify_constraints(self, url: str):
         engine = create_async_engine(url)

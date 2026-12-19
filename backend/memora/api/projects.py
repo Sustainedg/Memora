@@ -1,0 +1,216 @@
+"""Thin HTTP routes for human-owned Project lifecycle operations."""
+
+from typing import Literal, NoReturn
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Response
+from pydantic import BaseModel, ConfigDict, Field
+
+from memora.api.dependencies import agents, project_payload
+from memora.api.dependencies import projects as project_service
+from memora.application.projects import (
+    AgentActive,
+    DefaultProjectConflict,
+    ProjectNameConflict,
+    ProjectNotFound,
+    ProjectPathViolation,
+    ProjectRegistryUnavailable,
+    ProjectStorageMissing,
+)
+from memora.application.search import (
+    IndexUnavailable,
+    SemanticUnavailable,
+    indexed_search,
+)
+from memora.auth import authenticated_user, user_workspace
+from memora.domain.agents import AgentConflict
+from memora.infrastructure.db.models import Project, User
+from memora.schemas import ProjectCreate, ProjectResponse, ScopedSearch
+
+router = APIRouter(prefix="/api/workspace/projects", tags=["projects"])
+
+
+def _response(project: Project) -> ProjectResponse:
+    return ProjectResponse.model_validate(project_payload(project))
+
+
+def _raise_project_error(
+    error: ProjectNotFound
+    | ProjectNameConflict
+    | DefaultProjectConflict
+    | ProjectPathViolation
+    | ProjectRegistryUnavailable,
+) -> NoReturn:
+    if isinstance(error, ProjectNotFound):
+        raise HTTPException(404, "Project not found") from error
+    if isinstance(error, ProjectNameConflict):
+        raise HTTPException(409, "同名项目已存在") from error
+    if isinstance(error, DefaultProjectConflict):
+        raise HTTPException(
+            409, "请先将其他项目设为默认项目，再删除当前项目"
+        ) from error
+    if isinstance(error, ProjectPathViolation):
+        raise HTTPException(
+            500, "Project storage is outside its owning workspace"
+        ) from error
+    if isinstance(error, ProjectRegistryUnavailable):
+        raise HTTPException(
+            503, "Could not synchronize the Basic Memory project registry"
+        ) from error
+    raise error
+
+
+@router.get("", response_model=list[ProjectResponse])
+async def list_projects(
+    user: User = Depends(authenticated_user),
+) -> list[ProjectResponse]:
+    workspace = await user_workspace(user)
+    try:
+        return [
+            _response(item) for item in await project_service.list_active(workspace)
+        ]
+    except (ProjectPathViolation, ProjectRegistryUnavailable) as error:
+        _raise_project_error(error)
+
+
+@router.post("/search")
+async def search_projects(
+    data: ScopedSearch, response: Response, user: User = Depends(authenticated_user)
+) -> list[dict[str, str]]:
+    workspace = await user_workspace(user)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        authorized = await project_service.owner_search_scope(
+            workspace, data.project_ids
+        )
+        return await indexed_search(
+            project_service, workspace, authorized, data.q, data.mode, scoped=True
+        )
+    except ProjectNotFound as error:
+        raise HTTPException(404, "所选项目已不可用，请刷新项目列表") from error
+    except ProjectRegistryUnavailable as error:
+        raise HTTPException(409, "请先在版本管理中同步所选项目") from error
+    except SemanticUnavailable as error:
+        raise HTTPException(
+            503, "语义检索不可用，请检查引擎、嵌入模型和向量索引"
+        ) from error
+    except (IndexUnavailable, ProjectPathViolation, OSError) as error:
+        raise HTTPException(503, "项目索引不可用，请检查引擎状态") from error
+
+
+@router.get("/archived", response_model=list[ProjectResponse])
+async def list_archived_projects(
+    user: User = Depends(authenticated_user),
+) -> list[ProjectResponse]:
+    workspace = await user_workspace(user)
+    return [_response(item) for item in await project_service.list_archived(workspace)]
+
+
+@router.post("", response_model=ProjectResponse, status_code=201)
+async def create_project(
+    data: ProjectCreate, user: User = Depends(authenticated_user)
+) -> ProjectResponse:
+    workspace = await user_workspace(user)
+    try:
+        return _response(
+            await project_service.create(
+                workspace, data.name, data.request_id, shared=data.shared
+            )
+        )
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    except (
+        ProjectNameConflict,
+        ProjectPathViolation,
+        ProjectRegistryUnavailable,
+    ) as error:
+        _raise_project_error(error)
+
+
+@router.put("/{project_id}/default", response_model=ProjectResponse)
+async def set_default_project(
+    project_id: str, user: User = Depends(authenticated_user)
+) -> ProjectResponse:
+    workspace = await user_workspace(user)
+    try:
+        return _response(await project_service.set_default(workspace, project_id))
+    except (ProjectNotFound, ProjectPathViolation, ProjectRegistryUnavailable) as error:
+        _raise_project_error(error)
+
+
+@router.delete("/{project_id}")
+async def delete_project(
+    project_id: str, user: User = Depends(authenticated_user)
+) -> dict[str, str]:
+    workspace = await user_workspace(user)
+    try:
+        await project_service.delete(workspace, project_id)
+    except AgentActive as error:
+        raise HTTPException(409, "请先禁用所属 Agent 再归档项目") from error
+    except (
+        ProjectNotFound,
+        DefaultProjectConflict,
+        ProjectPathViolation,
+        ProjectRegistryUnavailable,
+    ) as error:
+        _raise_project_error(error)
+    return {"status": "deleted", "files": "preserved"}
+
+
+@router.post("/{project_id}/restore", response_model=ProjectResponse)
+async def restore_project(
+    project_id: str, user: User = Depends(authenticated_user)
+) -> ProjectResponse:
+    workspace = await user_workspace(user)
+    try:
+        return _response(await project_service.restore(workspace, project_id))
+    except ProjectStorageMissing as error:
+        raise HTTPException(409, "Original project directory is missing") from error
+    except (ProjectNotFound, ProjectPathViolation, ProjectRegistryUnavailable) as error:
+        _raise_project_error(error)
+
+
+@router.post("/sync")
+async def sync_registry(user: User = Depends(authenticated_user)) -> dict[str, bool]:
+    workspace = await user_workspace(user)
+    try:
+        return {"synced": await project_service.synchronize(workspace)}
+    except ProjectRegistryUnavailable as error:
+        _raise_project_error(error)
+
+
+class MemberChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: int = Field(ge=0, strict=True)
+    access: Literal["none", "read", "write", "delete"]
+
+
+@router.get("/{project_id}/members")
+async def members(
+    project_id: UUID, user: User = Depends(authenticated_user)
+) -> dict[str, object]:
+    try:
+        return await agents.members(await user_workspace(user), str(project_id))
+    except ProjectNotFound as error:
+        _raise_project_error(error)
+
+
+@router.put("/{project_id}/members/{agent_id}", status_code=204)
+async def set_member(
+    project_id: UUID,
+    agent_id: UUID,
+    data: MemberChange,
+    user: User = Depends(authenticated_user),
+) -> None:
+    try:
+        await agents.set_member(
+            await user_workspace(user),
+            str(project_id),
+            str(agent_id),
+            data.access,
+            data.version,
+        )
+    except ProjectNotFound as error:
+        _raise_project_error(error)
+    except AgentConflict as error:
+        raise HTTPException(409, "成员权限已变化，请刷新后重试") from error

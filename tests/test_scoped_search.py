@@ -7,7 +7,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import httpx
-from basic_memory_platform.infrastructure.notes.adapter import (
+from memora.infrastructure.notes.adapter import (
     BasicMemoryAdapter,
     SearchTarget,
     scoped_search,

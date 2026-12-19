@@ -1,0 +1,1715 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>前后端架构总览 · Memora</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      :root {
+        --ink: #142e40;
+        --sub: #536878;
+        --line: #d8e2e6;
+        --teal: #087567;
+        --mint: #e4f6f0;
+        --blue: #345fbb;
+        --purple: #7251ad;
+        --ochre: #a05912;
+        --sand: #fff5e8;
+      }
+      body {
+        margin: 0;
+        background: #f5f8f9;
+        color: var(--ink);
+        font:
+          15px/1.65 "Segoe UI",
+          "Microsoft YaHei",
+          sans-serif;
+      }
+      main,
+      header > div {
+        max-width: 1232px;
+        margin: auto;
+        padding: 0 36px;
+      }
+      header {
+        background: white;
+        border-bottom: 1px solid var(--line);
+      }
+      .flex,
+      nav,
+      button,
+      .label,
+      .brand,
+      .top,
+      .n,
+      .tag,
+      .chip {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      header > div,
+      .top {
+        justify-content: space-between;
+      }
+      header > div {
+        height: 64px;
+      }
+      .brand {
+        font-size: 17px;
+        font-weight: 700;
+        letter-spacing: -0.4px;
+      }
+      .logo {
+        display: grid;
+        place-items: center;
+        border-radius: 10px;
+        width: 36px;
+        height: 36px;
+        flex: none;
+        background: var(--ink);
+        color: white;
+      }
+      svg {
+        width: 21px;
+        height: 21px;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 1.7;
+        stroke-linejoin: round;
+        stroke-linecap: round;
+      }
+      button {
+        cursor: pointer;
+        border: none;
+        background: transparent;
+        color: inherit;
+        font: inherit;
+        border-radius: 8px;
+        padding: 7px 13px;
+        font-weight: 600;
+      }
+      button:hover {
+        background: #edf3f6;
+      }
+      button:focus-visible {
+        outline: 3px solid #008cbe;
+        outline-offset: 3px;
+      }
+      #print {
+        font-size: 13px;
+        color: var(--sub);
+        border: 1px solid var(--line);
+      }
+      #print svg {
+        width: 16px;
+        height: 16px;
+      }
+      h1,
+      h2,
+      h3,
+      h4,
+      p {
+        margin: 0;
+      }
+      h1 {
+        font-size: clamp(28px, 3vw, 38px);
+        letter-spacing: -1.2px;
+        line-height: 1.3;
+      }
+      h2 {
+        font-size: 23px;
+        letter-spacing: -0.6px;
+        margin: 6px 0 4px;
+      }
+      h3 {
+        font-size: 16px;
+      }
+      .intro {
+        flex-wrap: wrap;
+        padding: 30px 0 22px;
+      }
+      .intro p,
+      .hint,
+      small,
+      footer {
+        color: var(--sub);
+      }
+      .intro p {
+        margin-top: 7px;
+      }
+      .tag {
+        padding: 3px 10px;
+        font-size: 12px;
+        font-weight: 600;
+        border-radius: 6px;
+        background: var(--mint);
+        color: var(--teal);
+      }
+      .tag:before {
+        content: "";
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: currentColor;
+      }
+      nav {
+        background: #e6edf0;
+        border-radius: 11px;
+        padding: 4px;
+        gap: 2px;
+        font-size: 14px;
+        flex-wrap: wrap;
+      }
+      nav a {
+        color: var(--sub);
+        text-decoration: none;
+        white-space: nowrap;
+        padding: 7px 13px;
+        border-radius: 8px;
+        font-weight: 600;
+      }
+      nav a:hover {
+        background: #ffffff8c;
+        color: var(--ink);
+      }
+      nav a:focus-visible {
+        outline: 3px solid #008cbe;
+        outline-offset: 3px;
+      }
+      section {
+        margin: 44px 0 0;
+        scroll-margin-top: 20px;
+      }
+      section > small {
+        letter-spacing: 0.4px;
+        font-weight: 600;
+      }
+      .panel {
+        background: white;
+        border: 1px solid var(--line);
+        border-radius: 18px;
+        box-shadow: 0 5px 16px #17385305;
+        overflow: hidden;
+      }
+      .pad {
+        padding: 22px 24px;
+      }
+      .grid {
+        display: grid;
+        gap: 14px;
+        grid-template-columns: repeat(auto-fit, minmax(268px, 1fr));
+        padding: 22px 24px;
+      }
+      .grid > article {
+        border: 1px solid var(--line);
+        border-radius: 13px;
+        padding: 16px 18px;
+        background: #fbfcfd;
+      }
+      .grid > article > small {
+        display: block;
+        margin-bottom: 5px;
+        font-weight: 600;
+      }
+      .grid > article p {
+        color: var(--sub);
+        font-size: 14px;
+        margin-top: 6px;
+      }
+      .grid > article b {
+        display: block;
+        font-size: 16px;
+        margin-bottom: 3px;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 14px;
+      }
+      th,
+      td {
+        text-align: left;
+        vertical-align: top;
+        padding: 10px 14px;
+        border-bottom: 1px solid #eaf0f2;
+      }
+      thead th {
+        background: #f7fafb;
+        color: var(--sub);
+        font-size: 12.5px;
+        letter-spacing: 0.3px;
+        font-weight: 700;
+        border-bottom: 1px solid var(--line);
+        white-space: nowrap;
+      }
+      tbody tr:last-child td {
+        border-bottom: none;
+      }
+      code,
+      .mono {
+        font:
+          600 12.5px/1.5 Consolas,
+          "Cascadia Mono",
+          monospace;
+        color: #2f5d7a;
+      }
+      code {
+        background: #eef3f6;
+        padding: 1px 5px;
+        border-radius: 5px;
+        white-space: nowrap;
+      }
+      td code {
+        white-space: normal;
+      }
+      .lv {
+        display: inline-block;
+        min-width: 82px;
+        text-align: center;
+        padding: 2px 8px;
+        border-radius: 6px;
+        font-size: 12px;
+        font-weight: 700;
+      }
+      .lv-fe {
+        background: #e8eefb;
+        color: var(--blue);
+      }
+      .lv-api {
+        background: var(--mint);
+        color: var(--teal);
+      }
+      .lv-app {
+        background: #f0eafb;
+        color: var(--purple);
+      }
+      .lv-dom {
+        background: #fdf0e0;
+        color: var(--ochre);
+      }
+      .lv-inf {
+        background: #e9eef1;
+        color: #4d6371;
+      }
+      .chain {
+        display: grid;
+        gap: 10px;
+        padding: 20px 24px 24px;
+        background:
+          radial-gradient(#dce5e9 0.8px, transparent 0.9px) 0 0/16px 16px,
+          #fbfcfd;
+      }
+      .step {
+        display: flex;
+        gap: 14px;
+        align-items: flex-start;
+        background: white;
+        border: 1px solid #d5e0e5;
+        border-radius: 12px;
+        padding: 13px 16px;
+        box-shadow: 0 2px 4px #18384b08;
+      }
+      .step .no {
+        flex: none;
+        width: 26px;
+        height: 26px;
+        border-radius: 50%;
+        display: grid;
+        place-items: center;
+        font-size: 12px;
+        font-weight: 700;
+        color: white;
+        background: var(--teal);
+      }
+      .step .no.b {
+        background: var(--blue);
+      }
+      .step .no.p {
+        background: var(--purple);
+      }
+      .step .no.o {
+        background: var(--ochre);
+      }
+      .step strong {
+        display: block;
+        font-size: 15px;
+      }
+      .step small {
+        display: block;
+        margin-top: 2px;
+      }
+      .step .body {
+        min-width: 0;
+      }
+      .rule {
+        border-left: 4px solid var(--teal);
+        background: white;
+        border-radius: 0 13px 13px 0;
+        border-top: 1px solid var(--line);
+        border-right: 1px solid var(--line);
+        border-bottom: 1px solid var(--line);
+        padding: 16px 20px;
+      }
+      .rule.b {
+        border-left-color: var(--blue);
+      }
+      .rule.p {
+        border-left-color: var(--purple);
+      }
+      .rule.o {
+        border-left-color: var(--ochre);
+      }
+      .rule h3 {
+        display: flex;
+        align-items: baseline;
+        gap: 9px;
+        flex-wrap: wrap;
+      }
+      .rule h3 em {
+        font-style: normal;
+        font-size: 12px;
+        font-weight: 700;
+        color: var(--sub);
+        letter-spacing: 0.3px;
+      }
+      .rule dl {
+        margin: 10px 0 0;
+        display: grid;
+        grid-template-columns: max-content 1fr;
+        gap: 4px 14px;
+        font-size: 14px;
+      }
+      .rule dt {
+        color: var(--sub);
+        font-weight: 600;
+        white-space: nowrap;
+      }
+      .rule dd {
+        margin: 0;
+      }
+      .stack {
+        display: grid;
+        gap: 14px;
+        padding: 22px 24px;
+      }
+      .layer {
+        border: 1px solid var(--line);
+        border-radius: 13px;
+        padding: 15px 18px;
+        background: white;
+      }
+      .layer .head {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        flex-wrap: wrap;
+        margin-bottom: 8px;
+      }
+      .layer .head b {
+        font-size: 16px;
+      }
+      .layer ul {
+        margin: 0;
+        padding-left: 18px;
+        color: #3c5566;
+        font-size: 14px;
+      }
+      .layer li {
+        margin: 2px 0;
+      }
+      .callout {
+        background: var(--mint);
+        color: #0b5c52;
+        border-radius: 11px;
+        padding: 13px 17px;
+        font-size: 14px;
+      }
+      .callout.warn {
+        background: var(--sand);
+        color: #8b4714;
+      }
+      .callout.neutral {
+        background: #eef3f6;
+        color: #3c5566;
+      }
+      .callout b {
+        font-weight: 700;
+      }
+      footer {
+        margin-top: 56px;
+        padding: 26px 0 40px;
+        border-top: 1px solid var(--line);
+        font-size: 13.5px;
+      }
+      @media print {
+        body {
+          background: white;
+        }
+        nav,
+        #print {
+          display: none;
+        }
+        .panel,
+        .rule,
+        .layer {
+          break-inside: avoid;
+        }
+        section {
+          break-inside: avoid-page;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="flex">
+        <div class="brand">
+          <span class="logo"
+            ><svg viewBox="0 0 24 24">
+              <path
+                d="M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"
+              /></svg></span
+          >Memora
+        </div>
+        <div class="chip">
+          <a href="backend-architecture.html">后端 ↗</a>
+          <a href="frontend-architecture.html">前端 ↗</a>
+          <button id="print">
+            <svg viewBox="0 0 24 24">
+              <path d="M6 9V3h12v6M6 18H4v-6h16v6h-2M8 14h8v7H8z" />
+            </svg>
+            打印 / 保存 PDF
+          </button>
+        </div>
+      </div>
+    </header>
+    <main>
+      <div class="intro">
+        <div class="flex">
+          <h1>Memora 前后端架构总览</h1>
+          <small>Vue 3　/　FastAPI　/　SQLAlchemy</small>
+        </div>
+        <p>
+          有哪些模块、模块怎么交互、每个功能用到哪些模块、模块之间的约束靠什么落地。
+        </p>
+      </div>
+      <nav>
+        <a href="#map">01　全景</a><a href="#modules">02　模块清单</a
+        ><a href="#flow">03　交互链路</a><a href="#features">04　功能矩阵</a
+        ><a href="#rules">05　约束机制</a><a href="#extend">06　扩展指引</a>
+      </nav>
+
+      <!-- ============================ 01 全景 ============================ -->
+      <section id="map">
+        <small>01 · 全景</small>
+        <h2>一次请求穿过哪些层</h2>
+        <p class="hint">
+          Memora 是控制台，真正的记忆引擎是上游 Basic Memory。前后端之间只有一条
+          HTTP 通道，后端与引擎之间只有一条本机回环通道，中间夹着平台自己的授权层。
+        </p>
+        <div class="panel">
+          <div class="stack">
+            <div class="layer">
+              <div class="head">
+                <span class="lv lv-fe">前端</span><b>浏览器内的 Vue 3 单页应用</b>
+              </div>
+              <ul>
+                <li>
+                  <code>frontend/src/*.vue</code> 视图层；
+                  <code>state.ts</code> 模块级响应式状态（没有 Pinia / Vuex，也没有事件总线）
+                </li>
+                <li>
+                  <code>api/client.ts</code> 是<b>唯一</b>的 <code>fetch</code>
+                  出口，其余代码一律禁止直接发起网络请求
+                </li>
+                <li>前端不知道数据库、文件路径和上游引擎的存在，只认 JSON 契约</li>
+              </ul>
+            </div>
+            <div class="layer">
+              <div class="head">
+                <span class="lv lv-api">HTTP</span><b>FastAPI 路由层 · <code>backend/memora/api/</code></b>
+              </div>
+              <ul>
+                <li>13 个模块：只做「解析请求 → 调用用例 → 序列化响应」，不含业务分支</li>
+                <li>
+                  <code>dependencies.py</code> 集中提供授权依赖：
+                  <code>owner_access()</code> 决定「谁能对哪个项目做什么」
+                </li>
+                <li>
+                  <code>frontend.py</code> 负责 SPA 兜底与静态资源；<code>bootstrap.py</code>
+                  是未初始化时的独立应用
+                </li>
+              </ul>
+            </div>
+            <div class="layer">
+              <div class="head">
+                <span class="lv lv-app">用例</span><b>应用编排层 · <code>backend/memora/application/</code></b>
+              </div>
+              <ul>
+                <li>13 个用例模块：账号、项目、Agent、笔记、搜索、索引、安装、升级、概览</li>
+                <li>负责事务边界、进程调用、重试与状态机，不碰 HTTP 对象</li>
+                <li>被静态规则禁止 <code>import fastapi</code>，也禁止反向依赖 <code>api/</code></li>
+              </ul>
+            </div>
+            <div class="layer">
+              <div class="head">
+                <span class="lv lv-dom">规则</span><b>领域规则层 · <code>backend/memora/domain/</code></b>
+              </div>
+              <ul>
+                <li>只有 2 个文件：<code>projects.py</code>（项目名校验）、<code>agents.py</code>（访问模式枚举）</li>
+                <li>纯函数，零依赖：不许出现 <code>fastapi</code>、<code>sqlalchemy</code>、<code>httpx</code>、<code>pathlib</code></li>
+                <li>换掉数据库或 Web 框架时，这一层不需要任何改动</li>
+              </ul>
+            </div>
+            <div class="layer">
+              <div class="head">
+                <span class="lv lv-inf">适配</span><b>基础设施层 · <code>backend/memora/infrastructure/</code></b>
+              </div>
+              <ul>
+                <li><code>db/</code> 平台自有数据库（与 Basic Memory 的库完全分开）</li>
+                <li><code>notes/</code> 受限于项目目录的 Markdown 读写与只读视图</li>
+                <li>
+                  <code>runtime/</code> 引擎包环境、项目注册协议、平台版本发布；根目录另有
+                  <code>config.py</code>、<code>environment.py</code>、<code>index_jobs.py</code>、<code>project_storage.py</code>
+                </li>
+              </ul>
+            </div>
+            <div class="layer">
+              <div class="head">
+                <span class="lv lv-inf">外部</span><b>上游 Basic Memory 引擎进程</b>
+              </div>
+              <ul>
+                <li>独立进程、只监听 <code>127.0.0.1</code>，入口 <code>memora/runtime_server.py</code></li>
+                <li>平台通过 <code>infrastructure/runtime/registry.py</code> 用协议注册项目、查询笔记与图谱</li>
+                <li>Agent 不得直连引擎，浏览器不得直连引擎</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel" style="margin-top: 14px">
+          <table>
+            <thead>
+              <tr>
+                <th>进程</th>
+                <th>谁启动</th>
+                <th>职责</th>
+                <th>与其它进程的关系</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><b>平台进程</b></td>
+                <td><code>memora</code> CLI → uvicorn <code>memora.app:app</code>（默认 127.0.0.1:8787）</td>
+                <td>承载全部 <code>/api</code> 路由、平台数据库、授权判断</td>
+                <td><b>全平台只允许一个</b>，单进程假设是并发约束的前提</td>
+              </tr>
+              <tr>
+                <td><b>引擎进程</b></td>
+                <td>平台 <code>manager.ensure_api_server()</code> 拉起</td>
+                <td>跑上游 Basic Memory，负责索引、语义检索、图谱计算</td>
+                <td>只听回环地址；被平台停止/重启，不与浏览器直接通信</td>
+              </tr>
+              <tr>
+                <td><b>一次性 worker</b></td>
+                <td>平台用工作区独立解释器执行 <code>memora/worker.py</code></td>
+                <td>执行 <code>bm reindex</code>，或探测嵌入模型维度与连通性</td>
+                <td>退出即销毁；维度不符时以退出码 <code>42</code> 报告</td>
+              </tr>
+              <tr>
+                <td><b>引导进程</b></td>
+                <td>未初始化时 <code>api/bootstrap.py</code> 单独提供应用</td>
+                <td>首启向导：写数据目录、建库、装引擎</td>
+                <td>与正式平台进程互斥，不会同时运行</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- ============================ 02 模块清单 ============================ -->
+      <section id="modules">
+        <small>02 · 模块清单</small>
+        <h2>有哪些模块</h2>
+
+        <h3 style="margin: 22px 0 10px">前端 · <code>frontend/src/</code></h3>
+        <div class="panel">
+          <table>
+            <thead>
+              <tr>
+                <th>分组</th>
+                <th>模块</th>
+                <th>职责</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td rowspan="5"><b>框架与路由</b></td>
+                <td><code>main.ts</code></td>
+                <td>入口：识别 <code>/initialize</code> 走独立向导，其余挂载主应用</td>
+              </tr>
+              <tr>
+                <td><code>App.vue</code></td>
+                <td>
+                  应用外壳：监听 <code>session-expired</code> 事件跳登录、
+                  脏数据离开确认、全局提示条、后台任务监控
+                </td>
+              </tr>
+              <tr>
+                <td><code>router.ts</code></td>
+                <td>
+                  全局前置守卫：会话恢复、登录/管理员/共享引擎分流、脏数据确认、
+                  <code>#file=</code> 哈希净化
+                </td>
+              </tr>
+              <tr>
+                <td><code>navigation.ts</code></td>
+                <td>路由表与 <code>Page</code> 联合类型、<code>destination()</code> 目标计算</td>
+              </tr>
+              <tr>
+                <td><code>state.ts</code></td>
+                <td>
+                  模块级响应式状态（用户、项目、当前项目、笔记、脏标记、通知），
+                  以及 <code>identify / go / choose / refresh / logout</code>
+                </td>
+              </tr>
+              <tr>
+                <td rowspan="3"><b>数据出口</b></td>
+                <td><code>api/client.ts</code></td>
+                <td>唯一 <code>fetch</code> 出口：自动附加 Bearer、401 广播会话过期、统一错误消息</td>
+              </tr>
+              <tr>
+                <td><code>api/contracts.ts</code></td>
+                <td>前后端共享的 TypeScript 契约镜像（Graph / Project / Agent / Settings…）</td>
+              </tr>
+              <tr>
+                <td><code>api/resource.ts</code></td>
+                <td><code>useResource()</code> 只读数据组合式：加载中/错误/取消，全站仅 3 处使用</td>
+              </tr>
+              <tr>
+                <td rowspan="6"><b>工作区页面</b></td>
+                <td><code>workspace/WorkspaceLayout.vue</code></td>
+                <td>工作区外壳：导航、用户资料注入、搜索框（Finder）</td>
+              </tr>
+              <tr>
+                <td><code>workspace/OpenVault.vue</code> · <code>workspace/Home.vue</code></td>
+                <td>首页概览与空间设置</td>
+              </tr>
+              <tr>
+                <td><code>workspace/Explorer.vue</code></td>
+                <td>左侧项目 / 笔记树</td>
+              </tr>
+              <tr>
+                <td><code>workspace/SettingsCenter.vue</code></td>
+                <td>设置中心外壳（子路由：资料 / 项目 / Agent / 凭据 / 偏好 / 同步 / 空间）</td>
+              </tr>
+              <tr>
+                <td><code>workspace/Profile.vue</code> · <code>workspace/Avatar.vue</code></td>
+                <td>个人资料与头像裁剪</td>
+              </tr>
+              <tr>
+                <td><code>workspace/Sync.vue</code> · <code>workspace/McpGuide.vue</code></td>
+                <td>同步状态与 MCP 接入指引</td>
+              </tr>
+              <tr>
+                <td rowspan="6"><b>业务页面</b></td>
+                <td><code>Login.vue</code> · <code>Initialize.vue</code></td>
+                <td>登录 / 注册；首启初始化向导</td>
+              </tr>
+              <tr>
+                <td><code>Notes.vue</code> · <code>workspace/NoteLinks.vue</code></td>
+                <td>笔记阅读与编辑、双链面板</td>
+              </tr>
+              <tr>
+                <td><code>Graph.vue</code></td>
+                <td>D3 力导向图谱</td>
+              </tr>
+              <tr>
+                <td><code>Projects.vue</code> · <code>Members.vue</code></td>
+                <td>项目管理与成员授权</td>
+              </tr>
+              <tr>
+                <td><code>Agents.vue</code></td>
+                <td>Agent 创建、停用、凭据签发 / 轮换 / 撤销</td>
+              </tr>
+              <tr>
+                <td><code>Settings.vue</code> · <code>Landscape.vue</code></td>
+                <td>嵌入模型与工作区偏好</td>
+              </tr>
+              <tr>
+                <td rowspan="4"><b>管理台</b></td>
+                <td><code>admin/AdminLayout.vue</code> · <code>admin/Platform.vue</code></td>
+                <td>管理台外壳与平台概览</td>
+              </tr>
+              <tr>
+                <td><code>admin/Engine.vue</code></td>
+                <td>引擎版本、安装 / 升级</td>
+              </tr>
+              <tr>
+                <td><code>admin/SharedMaintenance.vue</code></td>
+                <td>共享引擎模式的维护任务</td>
+              </tr>
+              <tr>
+                <td><code>admin/Update.vue</code></td>
+                <td>平台自身升级与回滚</td>
+              </tr>
+              <tr>
+                <td rowspan="7"><b>前端领域模块</b></td>
+                <td><code>agents.ts</code></td>
+                <td>Agent 列表与凭据操作，<code>mcpConfig()</code> 生成接入配置</td>
+              </tr>
+              <tr>
+                <td><code>membership.ts</code></td>
+                <td>成员访问级别（none / read / write / delete）</td>
+              </tr>
+              <tr>
+                <td><code>search.ts</code></td>
+                <td>搜索模式（indexed / vector / hybrid）与结果预览</td>
+              </tr>
+              <tr>
+                <td><code>initialization.ts</code> · <code>installation.ts</code></td>
+                <td>首启向导状态机、引擎安装任务轮询</td>
+              </tr>
+              <tr>
+                <td><code>updates.ts</code> · <code>vectorJob.ts</code></td>
+                <td>平台升级任务轮询、向量索引任务进度</td>
+              </tr>
+              <tr>
+                <td><code>markdown.ts</code></td>
+                <td><code>marked</code> 解析 + <code>DOMPurify</code> 净化 + <code>[[双链]]</code> 改写</td>
+              </tr>
+              <tr>
+                <td><code>workspace/tree.ts</code> · <code>reading.ts</code> · <code>profile.ts</code></td>
+                <td>目录树可见性、阅读位置记忆、资料类型与头像裁剪</td>
+              </tr>
+              <tr>
+                <td><b>测试</b></td>
+                <td><code>frontend/tests/*.test.ts</code></td>
+                <td>9 个 vitest 用例，覆盖路由、搜索、Agent、成员、任务轮询等</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3 style="margin: 26px 0 10px">后端 · <code>backend/memora/</code></h3>
+        <div class="panel">
+          <table>
+            <thead>
+              <tr>
+                <th>层</th>
+                <th>模块</th>
+                <th>职责</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td rowspan="3"><span class="lv lv-api">api</span></td>
+                <td><code>auth.py</code></td>
+                <td>注册、登录、当前用户、个人资料（<code>/api/register</code>、<code>/api/login</code>、<code>/api/me…</code>）</td>
+              </tr>
+              <tr>
+                <td><code>workspace.py</code></td>
+                <td>概览、仪表盘、图谱、向量任务、运行时重启</td>
+              </tr>
+              <tr>
+                <td><code>projects.py</code></td>
+                <td>项目增删改查、归档 / 恢复、默认项目、成员授权、跨项目搜索、同步</td>
+              </tr>
+              <tr>
+                <td rowspan="3"><span class="lv lv-api">api</span></td>
+                <td><code>notes.py</code></td>
+                <td>笔记读写与历史（项目作用域 + 无项目作用域兼容入口）</td>
+              </tr>
+              <tr>
+                <td><code>agents.py</code></td>
+                <td>Agent 创建 / 启停、凭据签发 / 轮换 / 撤销、Agent 操作入口</td>
+              </tr>
+              <tr>
+                <td><code>agent_memory.py</code> · <code>agent_mcp.py</code></td>
+                <td>Agent 记忆 REST（<code>/api/agent/v1</code>）与 MCP 通道（<code>/mcp/agent</code>）</td>
+              </tr>
+              <tr>
+                <td rowspan="3"><span class="lv lv-api">api</span></td>
+                <td><code>admin.py</code> · <code>updates.py</code></td>
+                <td>平台管理与平台自身升级（安装、检查、回滚、重启）</td>
+              </tr>
+              <tr>
+                <td><code>settings.py</code></td>
+                <td>嵌入模型与引擎配置；路由前缀随「共享引擎」模式在 <code>/api/setup</code> 与 <code>/api/admin/engine/setup</code> 间切换</td>
+              </tr>
+              <tr>
+                <td><code>frontend.py</code> · <code>bootstrap.py</code></td>
+                <td>静态资源与 SPA 兜底；未初始化时的首启应用</td>
+              </tr>
+              <tr>
+                <td><span class="lv lv-api">api</span></td>
+                <td><code>dependencies.py</code></td>
+                <td><b>授权中枢</b>：<code>owner_access()</code>、<code>active_project()</code>、<code>project_root()</code></td>
+              </tr>
+              <tr>
+                <td rowspan="7"><span class="lv lv-app">application</span></td>
+                <td><code>accounts.py</code></td>
+                <td>账号创建、Argon2 密码哈希、登录</td>
+              </tr>
+              <tr>
+                <td><code>projects.py</code></td>
+                <td>项目生命周期、注册表映射、根目录校验</td>
+              </tr>
+              <tr>
+                <td><code>provisioning.py</code></td>
+                <td>新用户首次进入：初始化工作区与私有项目</td>
+              </tr>
+              <tr>
+                <td><code>agents.py</code> · <code>agent_memory.py</code></td>
+                <td>Agent 控制面与每请求身份；项目记忆读写搜图导出</td>
+              </tr>
+              <tr>
+                <td><code>search.py</code></td>
+                <td>按调用者身份策略筛选可检索项目</td>
+              </tr>
+              <tr>
+                <td><code>indexing.py</code> · <code>embedding.py</code></td>
+                <td>单实例索引维护任务、嵌入模型连通性与维度校验</td>
+              </tr>
+              <tr>
+                <td><code>installations.py</code> · <code>initialization.py</code></td>
+                <td>全平台唯一安装任务；新平台的首次安装</td>
+              </tr>
+              <tr>
+                <td rowspan="4"><span class="lv lv-app">application</span></td>
+                <td><code>updates.py</code></td>
+                <td>平台自升级：检测、安装、回滚、原地重启</td>
+              </tr>
+              <tr>
+                <td><code>overview.py</code></td>
+                <td>知识首页的只读汇总模型</td>
+              </tr>
+              <tr>
+                <td><code>workspace_settings.py</code></td>
+                <td>工作区配置的默认值与校验规则</td>
+              </tr>
+              <tr>
+                <td><code>__init__.py</code></td>
+                <td>用例层包声明：「应用用例与编排」</td>
+              </tr>
+              <tr>
+                <td rowspan="3"><span class="lv lv-dom">domain</span></td>
+                <td><code>projects.py</code></td>
+                <td>项目名正则 <code>^[\w][\w .-]{0,63}$</code> 与校验函数</td>
+              </tr>
+              <tr>
+                <td><code>agents.py</code></td>
+                <td><code>IndexMode</code> / <code>SearchMode</code>、<code>ActorContext</code>、<code>AgentAction</code> 与冲突异常</td>
+              </tr>
+              <tr>
+                <td><code>__init__.py</code></td>
+                <td>规则层包声明，导入边界由此被静态测试锁死</td>
+              </tr>
+              <tr>
+                <td rowspan="4"><span class="lv lv-inf">infra</span></td>
+                <td><code>infrastructure/db/</code></td>
+                <td><code>models.py</code> 平台元数据模型、<code>session.py</code> 连接与生命周期、<code>migrations.py</code> 版本迁移、<code>initialization.py</code> 只建空库并恢复中断发布</td>
+              </tr>
+              <tr>
+                <td><code>infrastructure/notes/</code></td>
+                <td><code>filesystem.py</code> 受限 Markdown 存储、<code>adapter.py</code> 上游读取适配、<code>views.py</code> 项目作用域只读视图</td>
+              </tr>
+              <tr>
+                <td><code>infrastructure/runtime/</code></td>
+                <td><code>layout.py</code> 部署级引擎选择、<code>packages.py</code> 包元数据、<code>registry.py</code> 项目注册协议、<code>releases.py</code> 平台版本发布</td>
+              </tr>
+              <tr>
+                <td><code>infrastructure/</code> 根</td>
+                <td><code>config.py</code> 配置读写、<code>environment.py</code> 环境变量、<code>deployment.py</code> 数据目录、<code>index_jobs.py</code> 任务快照、<code>project_storage.py</code> 目录规则</td>
+              </tr>
+              <tr>
+                <td rowspan="6"><span class="lv lv-inf">顶层</span></td>
+                <td><code>app.py</code></td>
+                <td>应用装配：12 个路由注册、生命周期恢复、422 统一错误、<code>RequestValidationError</code> 脱敏</td>
+              </tr>
+              <tr>
+                <td><code>auth.py</code></td>
+                <td>人类认证：Bearer 解析、12 小时 HS256 令牌、管理员与工作区依赖</td>
+              </tr>
+              <tr>
+                <td><code>cli.py</code> · <code>settings.py</code> · <code>schemas.py</code></td>
+                <td>命令行入口与数据库升级、全局配置与密钥、HTTP 请求响应模型</td>
+              </tr>
+              <tr>
+                <td><code>manager.py</code></td>
+                <td>引擎进程与互斥：安装 / 索引任务抢占、拉起与重启引擎、数据库供应</td>
+              </tr>
+              <tr>
+                <td><code>worker.py</code> · <code>runtime_server.py</code></td>
+                <td>一次性索引 / 嵌入探测；上游引擎进程入口</td>
+              </tr>
+              <tr>
+                <td><code>workspace.py</code></td>
+                <td>项目作用域工作区视图的兼容导出</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="callout neutral" style="margin-top: 14px">
+          <b>配套包</b>：仓库根目录的 <code>compat/basic_memory_platform/</code>
+          是旧包名的兼容垫片，随 wheel 一同发布；它只是转发入口，不含业务逻辑。
+        </div>
+      </section>
+
+      <!-- ============================ 03 交互链路 ============================ -->
+      <section id="flow">
+        <small>03 · 交互链路</small>
+        <h2>模块之间怎么交互</h2>
+        <p class="hint">
+          下面四条链路覆盖了日常使用的全部路径。每一步都标出了承担该步的模块，
+          括号内是它所属的层。
+        </p>
+
+        <div class="panel" style="margin-top: 14px">
+          <div class="pad" style="padding-bottom: 4px">
+            <h3>链路 A　网页打开一篇笔记</h3>
+          </div>
+          <div class="chain">
+            <div class="step">
+              <span class="no">1</span>
+              <div class="body">
+                <strong>路由解析与项目选择</strong>
+                <small
+                  ><code>navigation.ts</code>（前端）→ <code>state.ts</code>（前端）→
+                  <code>Notes.vue</code>（前端）</small
+                >
+              </div>
+            </div>
+            <div class="step">
+              <span class="no">2</span>
+              <div class="body">
+                <strong>带上项目 ID 请求</strong>
+                <small
+                  ><code>api/client.ts</code> 统一拼 <code>/api/</code> 前缀、附加
+                  <code>Authorization: Bearer</code>、<code>cache: no-store</code></small
+                >
+              </div>
+            </div>
+            <div class="step">
+              <span class="no b">3</span>
+              <div class="body">
+                <strong>路由层校验身份与项目归属</strong>
+                <small
+                  ><code>api/notes.py</code>（api）→ <code>api/dependencies.py</code>（api）的
+                  <code>owner_access()</code>：工作区归属 + 项目归属，任一不成立返回
+                  <code>404</code></small
+                >
+              </div>
+            </div>
+            <div class="step">
+              <span class="no p">4</span>
+              <div class="body">
+                <strong>用例层取数</strong>
+                <small
+                  ><code>application/agent_memory.py</code>（用例）→
+                  <code>infrastructure/notes/filesystem.py</code>（适配）在项目根内读文件，
+                  或 <code>views.py</code> 走上游引擎</small
+                >
+              </div>
+            </div>
+            <div class="step">
+              <span class="no">5</span>
+              <div class="body">
+                <strong>渲染与双链改写</strong>
+                <small
+                  ><code>markdown.ts</code>（前端）用 marked 解析 → DOMPurify 净化 →
+                  把 <code>[[双链]]</code> 换成可点击锚点 → <code>Notes.vue</code> 展示</small
+                >
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel" style="margin-top: 14px">
+          <div class="pad" style="padding-bottom: 4px">
+            <h3>链路 B　跨项目搜索</h3>
+          </div>
+          <div class="chain">
+            <div class="step">
+              <span class="no">1</span>
+              <div class="body">
+                <strong>选择搜索模式与项目集合</strong>
+                <small
+                  ><code>search.ts</code>（前端）：<code>indexed</code> / <code>vector</code> /
+                  <code>hybrid</code>，1–32 个不重复项目 ID</small
+                >
+              </div>
+            </div>
+            <div class="step">
+              <span class="no b">2</span>
+              <div class="body">
+                <strong>路由层收口</strong>
+                <small
+                  ><code>api/projects.py</code> 的 <code>POST /search</code>（api），
+                  按 <code>Action.SEARCH</code> 校验每个项目的访问权</small
+                >
+              </div>
+            </div>
+            <div class="step">
+              <span class="no p">3</span>
+              <div class="body">
+                <strong>用例层做「身份策略」筛选</strong>
+                <small
+                  ><code>application/search.py</code>（用例）只保留调用者有权访问的项目，
+                  未授权项目被静默剔除而不是报错</small
+                >
+              </div>
+            </div>
+            <div class="step">
+              <span class="no">4</span>
+              <div class="body">
+                <strong>适配层查上游引擎</strong>
+                <small
+                  ><code>infrastructure/notes/adapter.py</code>（适配）通过
+                  <code>runtime/registry.py</code> 调用 127.0.0.1 上的引擎进程</small
+                >
+              </div>
+            </div>
+            <div class="step">
+              <span class="no">5</span>
+              <div class="body">
+                <strong>前端呈现结果</strong>
+                <small
+                  ><code>search.ts</code> 的 <code>searchPreview()</code> 生成摘要，
+                  <code>Finder.vue</code> 渲染；点击结果走 <code>state.choose()</code> 切项目</small
+                >
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel" style="margin-top: 14px">
+          <div class="pad" style="padding-bottom: 4px">
+            <h3>链路 C　AI 智能体通过 MCP 写入记忆</h3>
+          </div>
+          <div class="chain">
+            <div class="step">
+              <span class="no">1</span>
+              <div class="body">
+                <strong>凭据与私有项目</strong>
+                <small
+                  >用户在 <code>Agents.vue</code>（前端）签发凭据 →
+                  <code>api/agents.py</code>（api）→ <code>application/agents.py</code>（用例）；
+                  令牌 = 随机前缀 + 256 位密钥，库中<b>只存 SHA-256 摘要</b></small
+                >
+              </div>
+            </div>
+            <div class="step">
+              <span class="no b">2</span>
+              <div class="body">
+                <strong>MCP 端点校验来源与凭据</strong>
+                <small
+                  ><code>api/agent_mcp.py</code>（api）的 <code>POST /mcp/agent</code>：
+                  校验 Host / Origin、解析令牌、定位 Agent 绑定的私有项目</small
+                >
+              </div>
+            </div>
+            <div class="step">
+              <span class="no p">3</span>
+              <div class="body">
+                <strong>用例层按身份上下文执行</strong>
+                <small
+                  ><code>application/agent_memory.py</code>（用例）构造
+                  <code>ActorContext(workspace_id, agent_id)</code>，
+                  动作受 <code>domain/agents.py</code> 的 <code>AgentAction</code> 限制</small
+                >
+              </div>
+            </div>
+            <div class="step">
+              <span class="no">4</span>
+              <div class="body">
+                <strong>落到项目目录</strong>
+                <small
+                  ><code>infrastructure/notes/filesystem.py</code>（适配）在该 Agent
+                  私有项目的根目录内写 Markdown；共享项目还需成员访问级别为
+                  <code>write</code> / <code>delete</code></small
+                >
+              </div>
+            </div>
+            <div class="step">
+              <span class="no">5</span>
+              <div class="body">
+                <strong>REST 侧的等价能力</strong>
+                <small
+                  >同一套用例也服务于 <code>api/agent_memory.py</code> 的
+                  <code>/api/agent/v1/projects/*</code>，读写搜索图谱导出行为一致</small
+                >
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel" style="margin-top: 14px">
+          <div class="pad" style="padding-bottom: 4px">
+            <h3>链路 D　安装 / 升级记忆引擎</h3>
+          </div>
+          <div class="chain">
+            <div class="step">
+              <span class="no">1</span>
+              <div class="body">
+                <strong>管理员提交任务</strong>
+                <small
+                  ><code>admin/Engine.vue</code>（前端）→ <code>installation.ts</code> 轮询 →
+                  <code>api/admin.py</code>（api）的 <code>POST /installation/{action}</code>，
+                  返回 <code>202</code> + 任务 ID</small
+                >
+              </div>
+            </div>
+            <div class="step">
+              <span class="no b">2</span>
+              <div class="body">
+                <strong>抢占任务槽</strong>
+                <small
+                  ><code>application/installations.py</code>（用例）通过
+                  <code>manager.claim_install()</code> 抢占全平台唯一安装槽；并发提交返回
+                  <code>409</code></small
+                >
+              </div>
+            </div>
+            <div class="step">
+              <span class="no p">3</span>
+              <strong>受控执行安装</strong>
+              <small
+                ><code>manager.install_or_upgrade()</code> 在工作区<b>独立解释器</b>内操作，
+                <code>infrastructure/runtime/packages.py</code> 只回流安全事件</small
+              >
+            </div>
+            <div class="step">
+              <span class="no">4</span>
+              <div class="body">
+                <strong>重启引擎进程</strong>
+                <small
+                  ><code>manager.ensure_api_server()</code> 拉起或重启
+                  <code>basic_memory.api.app:app</code>（<code>runtime_server.py</code>），
+                  Windows 下隐藏控制台窗口</small
+                >
+              </div>
+            </div>
+            <div class="step">
+              <span class="no">5</span>
+              <div class="body">
+                <strong>前端进度条</strong>
+                <small
+                  ><code>InstallProgress.vue</code>（前端）按 <code>GET /api/installation/job</code>
+                  推进阶段提示</small
+                >
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel" style="margin-top: 14px">
+          <div class="pad" style="padding-bottom: 4px">
+            <h3>链路 E　平台自身升级（与引擎升级是两回事）</h3>
+          </div>
+          <div class="chain">
+            <div class="step">
+              <span class="no">1</span>
+              <div class="body">
+                <strong>检查版本</strong>
+                <small
+                  ><code>admin/Update.vue</code>（前端）→
+                  <code>GET /api/admin/update/check</code>（api）→
+                  <code>application/updates.py</code>（用例）</small
+                >
+              </div>
+            </div>
+            <div class="step">
+              <span class="no b">2</span>
+              <div class="body">
+                <strong>下载并校验</strong>
+                <small
+                  ><code>infrastructure/runtime/releases.py</code>（适配）下载 wheel，
+                  校验 <b>sha256</b>，解压时做<b>路径穿越安全检查</b></small
+                >
+              </div>
+            </div>
+            <div class="step">
+              <span class="no p">3</span>
+              <div class="body">
+                <strong>在隔离解释器中导入</strong>
+                <small
+                  >新版本在独立解释器内导入并做自检，避免新代码污染当前进程</small
+                >
+              </div>
+            </div>
+            <div class="step">
+              <span class="no">4</span>
+              <div class="body">
+                <strong>切换指针并重启</strong>
+                <small
+                  >写 <code>releases/current.json</code> 指针（保留 3 个旧版本），
+                  <code>POST /api/admin/update/restart</code> 原地重启</small
+                >
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="callout" style="margin-top: 14px">
+          <b>注意</b>：链路 D 与链路 E 的方向相反 —— D 是平台去装<b>引擎</b>，
+          E 是用<b>平台</b>去替换自己。两者各自有独立的任务槽与状态机，互不占用。
+        </div>
+      </section>
+
+      <!-- ============================ 04 功能矩阵 ============================ -->
+      <section id="features">
+        <small>04 · 功能矩阵</small>
+        <h2>每个功能用到哪些模块</h2>
+        <div class="panel">
+          <table>
+            <thead>
+              <tr>
+                <th>功能</th>
+                <th>前端模块</th>
+                <th>后端路由</th>
+                <th>后端用例 / 领域</th>
+                <th>落点</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><b>注册 / 登录 / 退出</b></td>
+                <td><code>Login.vue</code>、<code>state.ts</code></td>
+                <td><code>api/auth.py</code><br /><code>/api/register</code>、<code>/api/login</code></td>
+                <td><code>application/accounts.py</code>（Argon2 哈希）</td>
+                <td>平台数据库</td>
+              </tr>
+              <tr>
+                <td><b>当前用户与个人资料</b></td>
+                <td><code>WorkspaceLayout.vue</code>、<code>workspace/Profile.vue</code></td>
+                <td><code>api/auth.py</code><br /><code>/api/me</code>、<code>/api/me/profile</code></td>
+                <td><code>api/dependencies.py</code>、<code>api/auth.py</code>（12 小时令牌）</td>
+                <td>平台数据库</td>
+              </tr>
+              <tr>
+                <td><b>首次初始化向导</b></td>
+                <td><code>Initialize.vue</code>、<code>initialization.ts</code></td>
+                <td><code>api/bootstrap.py</code><br /><code>/api/bootstrap</code></td>
+                <td><code>application/initialization.py</code></td>
+                <td>数据目录 + 平台库 + 引擎</td>
+              </tr>
+              <tr>
+                <td><b>项目增删改查 / 归档恢复 / 默认项目</b></td>
+                <td><code>Projects.vue</code>、<code>workspace/SettingsCenter.vue</code></td>
+                <td><code>api/projects.py</code><br /><code>/api/workspace/projects…</code></td>
+                <td><code>application/projects.py</code>、<code>domain/projects.py</code></td>
+                <td>平台数据库 + 项目目录</td>
+              </tr>
+              <tr>
+                <td><b>项目成员授权</b></td>
+                <td><code>Members.vue</code>、<code>membership.ts</code></td>
+                <td><code>api/projects.py</code><br /><code>GET /members</code>、<code>PUT /members/{agent_id}</code></td>
+                <td><code>application/projects.py</code></td>
+                <td>平台数据库（none / read / write / delete）</td>
+              </tr>
+              <tr>
+                <td><b>读 / 写 / 改笔记</b></td>
+                <td><code>Notes.vue</code>、<code>markdown.ts</code>、<code>workspace/NoteLinks.vue</code></td>
+                <td><code>api/notes.py</code><br /><code>/api/workspace/projects/{id}/notes…</code></td>
+                <td><code>application/agent_memory.py</code></td>
+                <td>项目目录内的 Markdown</td>
+              </tr>
+              <tr>
+                <td><b>笔记历史</b></td>
+                <td><code>Notes.vue</code></td>
+                <td><code>api/notes.py</code><br /><code>GET …/history</code></td>
+                <td><code>application/agent_memory.py</code></td>
+                <td>上游引擎历史接口</td>
+              </tr>
+              <tr>
+                <td><b>跨项目搜索</b></td>
+                <td><code>search.ts</code>、<code>Finder.vue</code></td>
+                <td><code>api/projects.py</code><br /><code>POST /search</code></td>
+                <td><code>application/search.py</code></td>
+                <td>引擎进程</td>
+              </tr>
+              <tr>
+                <td><b>知识图谱</b></td>
+                <td><code>Graph.vue</code></td>
+                <td><code>api/workspace.py</code><br /><code>/api/workspace/graph</code></td>
+                <td><code>application/overview.py</code>、<code>notes/views.py</code></td>
+                <td>引擎进程</td>
+              </tr>
+              <tr>
+                <td><b>概览 / 仪表盘</b></td>
+                <td><code>workspace/Home.vue</code>、<code>workspace/OpenVault.vue</code></td>
+                <td><code>api/workspace.py</code><br /><code>/api/workspace/overview</code>、<code>/api/dashboard</code></td>
+                <td><code>application/overview.py</code></td>
+                <td>引擎进程 + 平台库</td>
+              </tr>
+              <tr>
+                <td><b>Agent 创建 / 停用</b></td>
+                <td><code>Agents.vue</code>、<code>agents.ts</code></td>
+                <td><code>api/agents.py</code><br /><code>/api/workspace/agents…</code></td>
+                <td><code>application/agents.py</code>、<code>domain/agents.py</code></td>
+                <td>平台数据库 + 私有项目</td>
+              </tr>
+              <tr>
+                <td><b>Agent 凭据签发 / 轮换 / 撤销</b></td>
+                <td><code>Agents.vue</code>、<code>workspace/McpGuide.vue</code></td>
+                <td><code>api/agents.py</code><br /><code>…/credentials…</code></td>
+                <td><code>application/agents.py</code></td>
+                <td>平台数据库（只存 SHA-256 摘要）</td>
+              </tr>
+              <tr>
+                <td><b>MCP 接入</b></td>
+                <td><code>workspace/McpGuide.vue</code>、<code>agents.ts</code> 的 <code>mcpConfig()</code></td>
+                <td><code>api/agent_mcp.py</code><br /><code>POST /mcp/agent</code></td>
+                <td><code>application/agent_memory.py</code></td>
+                <td>项目目录</td>
+              </tr>
+              <tr>
+                <td><b>Agent 记忆 REST 接口</b></td>
+                <td>（外部客户端调用）</td>
+                <td><code>api/agent_memory.py</code><br /><code>/api/agent/v1/projects/*</code></td>
+                <td><code>application/agent_memory.py</code>、<code>application/search.py</code></td>
+                <td>项目目录 / 引擎进程</td>
+              </tr>
+              <tr>
+                <td><b>向量索引任务</b></td>
+                <td><code>vectorJob.ts</code>、<code>admin/SharedMaintenance.vue</code></td>
+                <td><code>api/workspace.py</code>、<code>api/admin.py</code><br /><code>…/vector-job</code></td>
+                <td><code>application/indexing.py</code>、<code>application/embedding.py</code></td>
+                <td>引擎进程 + <code>worker.py</code></td>
+              </tr>
+              <tr>
+                <td><b>嵌入模型配置与连通性测试</b></td>
+                <td><code>Settings.vue</code></td>
+                <td><code>api/settings.py</code><br /><code>/api/setup/embedding*</code>（或 <code>/api/admin/engine/setup/…</code>）</td>
+                <td><code>application/embedding.py</code></td>
+                <td>引擎配置文件（密钥只回显「是否已配置」）</td>
+              </tr>
+              <tr>
+                <td><b>引擎安装 / 升级</b></td>
+                <td><code>admin/Engine.vue</code>、<code>installation.ts</code></td>
+                <td><code>api/admin.py</code><br /><code>/api/installation…</code></td>
+                <td><code>application/installations.py</code></td>
+                <td>引擎进程</td>
+              </tr>
+              <tr>
+                <td><b>平台自身升级 / 回滚</b></td>
+                <td><code>admin/Update.vue</code>、<code>updates.ts</code></td>
+                <td><code>api/updates.py</code><br /><code>/api/admin/update…</code></td>
+                <td><code>application/updates.py</code></td>
+                <td><code>releases/current.json</code> 指针</td>
+              </tr>
+              <tr>
+                <td><b>引擎重启</b></td>
+                <td><code>admin/Platform.vue</code></td>
+                <td><code>api/workspace.py</code>、<code>api/admin.py</code><br /><code>…/restart</code></td>
+                <td><code>manager.restart_workspace()</code></td>
+                <td>引擎进程</td>
+              </tr>
+              <tr>
+                <td><b>工作区偏好</b></td>
+                <td><code>Settings.vue</code>、<code>workspace/SettingsCenter.vue</code></td>
+                <td><code>api/settings.py</code><br /><code>PUT /api/setup/settings</code></td>
+                <td><code>application/workspace_settings.py</code></td>
+                <td>引擎配置文件</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- ============================ 05 约束机制 ============================ -->
+      <section id="rules">
+        <small>05 · 约束机制</small>
+        <h2>模块之间的约束是怎么做的</h2>
+        <p class="hint">
+          约束分成两类：<b>编译期</b>用静态检查挡住（改动写不进去），
+          <b>运行期</b>用授权与状态机挡住（改动跑不起来）。每条都给出代码位置与违反后的表现。
+        </p>
+
+        <div class="stack" style="padding: 0; margin-top: 16px">
+          <div class="rule">
+            <h3>① 分层依赖约束<em>编译期 · 静态测试</em></h3>
+            <dl>
+              <dt>规则</dt>
+              <dd>
+                <code>domain</code> 不得依赖任何其它层，也不得出现
+                <code>fastapi</code> / <code>sqlalchemy</code> / <code>httpx</code> /
+                <code>basic_memory</code> / <code>os</code> / <code>pathlib</code> 等；
+                <code>application</code> 不得依赖 <code>fastapi</code>，
+                也不得反向依赖 <code>api</code> / <code>app</code>
+              </dd>
+              <dt>落地</dt>
+              <dd>
+                <code>tests/test_architecture.py</code> 用 AST 解析每个文件的
+                <code>import</code>，包括<b>相对导入</b>、<b>函数内导入</b>与
+                <b>别名导入</b>（测试用例 <code>test_guard_detects_aliases_and_nested_imports</code>
+                专门证明这一点）
+              </dd>
+              <dt>违反</dt>
+              <dd>该测试直接失败，CI 变红；无法靠「代码能跑」蒙混过关</dd>
+            </dl>
+          </div>
+
+          <div class="rule b">
+            <h3>② 授权边界约束<em>运行期 · 项目即边界</em></h3>
+            <dl>
+              <dt>规则</dt>
+              <dd>
+                任何一次笔记读写、搜索、图谱、导出、代理转发都必须绑定一个<b>已授权的
+                Project</b>；上游 API 与本地文件路径都不能替代平台 ACL（ADR-0001）
+              </dd>
+              <dt>落地</dt>
+              <dd>
+                <code>api/dependencies.py</code> 的 <code>owner_access(user, project_id, action)</code>：
+                先定位工作区 → 再定位 <code>active_project</code> → 再解析
+                <code>project_root</code>；<code>Action</code> 枚举区分
+                READ / WRITE / HISTORY / GRAPH / SUMMARY / PROXY
+              </dd>
+              <dt>违反</dt>
+              <dd>
+                越权访问返回 <code>404</code> 而不是 <code>403</code> —— 用「不存在」
+                掩盖「存在但无权」，避免泄露资源是否存在
+              </dd>
+            </dl>
+          </div>
+
+          <div class="rule p">
+            <h3>③ 前端数据出口约束<em>编译期 · ESLint</em></h3>
+            <dl>
+              <dt>规则</dt>
+              <dd>
+                全项目只有 <code>api/client.ts</code> 允许出现 <code>fetch</code>；
+                禁止 <code>innerHTML</code>、<code>v-html</code>、直接修改 props、
+                显式 <code>any</code> 与 <code>ts-ignore</code>
+              </dd>
+              <dt>落地</dt>
+              <dd>
+                <code>frontend/eslint.config.mjs</code>：
+                <code>no-restricted-globals: fetch</code> +
+                <code>no-restricted-syntax</code>（拦 <code>member.fetch</code> 写法，
+                唯一豁免 <code>src/api/client.ts</code>）、<code>no-restricted-properties:
+                innerHTML</code>、<code>vue/no-v-html</code>、<code>vue/no-mutating-props</code>
+              </dd>
+              <dt>违反</dt>
+              <dd>lint 报错，提交被钩子拦下；杜绝「绕过统一出口」造成的鉴权与缓存不一致</dd>
+            </dl>
+          </div>
+
+          <div class="rule o">
+            <h3>④ 渲染与脚本安全约束<em>编译期 + 运行期</em></h3>
+            <dl>
+              <dt>规则</dt>
+              <dd>笔记内容是用户可控的 Markdown，渲染时必须先净化再插入 DOM</dd>
+              <dt>落地</dt>
+              <dd>
+                <code>frontend/src/markdown.ts</code>：<code>marked.parse()</code> 之后
+                立刻 <code>DOMPurify.sanitize()</code>，并用
+                <code>RETURN_DOM_FRAGMENT</code> 拿到安全片段；
+                双链改写只操作文本节点，不拼接 HTML 字符串
+              </dd>
+              <dt>违反</dt>
+              <dd>任意 <code>v-html</code> 或 <code>innerHTML</code> 都会被 ESLint 直接拦下</dd>
+            </dl>
+          </div>
+
+          <div class="rule">
+            <h3>⑤ 路径与存储边界约束<em>运行期 · 不信任外部路径</em></h3>
+            <dl>
+              <dt>规则</dt>
+              <dd>
+                请求里出现的任何路径都不被直接采信：项目根目录由平台计算，笔记路径必须落在项目根内，
+                静态资源路径必须落在资源目录内
+              </dd>
+              <dt>落地</dt>
+              <dd>
+                <code>infrastructure/project_storage.py</code> 决定目录规则；
+                <code>infrastructure/notes/filesystem.py</code> 把读写限定在项目根；
+                <code>api/frontend.py</code> 的 <code>_validate_asset()</code> 用
+                <code>is_relative_to(assets_root)</code> 挡路径穿越；
+                前端 <code>router.ts</code> 对 <code>#file=</code> 哈希做净化（拒绝
+                <code>\</code>、空段、<code>.</code>、<code>..</code>）
+              </dd>
+              <dt>违反</dt>
+              <dd>路径逃逸在到达文件层之前就被拒绝；前端哈希非法则不产生任何导航</dd>
+            </dl>
+          </div>
+
+          <div class="rule b">
+            <h3>⑥ 契约与序列化约束<em>运行期 · 单一 JSON 口径</em></h3>
+            <dl>
+              <dt>规则</dt>
+              <dd>前后端只通过 JSON 契约对话，校验失败不泄露内部细节</dd>
+              <dt>落地</dt>
+              <dd>
+                <code>backend/memora/schemas.py</code>（pydantic）定义请求响应，
+                <code>frontend/src/api/contracts.ts</code> 是它的<b>手工镜像</b>；
+                <code>app.py</code> 的 <code>RequestValidationError</code> 处理器返回
+                统一中文提示「请求参数不正确，请检查必填项和格式。」并附
+                <code>Cache-Control: no-store</code>
+              </dd>
+              <dt>注意</dt>
+              <dd>
+                这一层是<b>约定</b>而非<b>强制</b>：两边没有代码生成器，改契约时必须两边同时改。
+                前端另有一条强制线：类型不得用 <code>any</code> 逃逸
+              </dd>
+            </dl>
+          </div>
+
+          <div class="rule p">
+            <h3>⑦ 进程与并发约束<em>运行期 · 单进程假设</em></h3>
+            <dl>
+              <dt>规则</dt>
+              <dd>
+                全平台只允许一个平台进程；安装任务、索引任务、引擎重启各自独占一个槽位
+              </dd>
+              <dt>落地</dt>
+              <dd>
+                <code>manager.py</code> 的 <code>claim_install()</code> /
+                <code>claim_index()</code> 抢占任务，
+                <code>index_maintenance()</code> 是异步互斥上下文管理器；
+                并发提交返回 <code>409 Conflict</code>（ADR-0009 / ADR-0010）；
+                引擎进程只监听 <code>127.0.0.1</code>，不对外暴露
+              </dd>
+              <dt>约束</dt>
+              <dd>
+                因为所有授权与任务状态都存在平台库、内存中互斥，因此<b>不能</b>把平台进程水平扩容成多副本
+              </dd>
+            </dl>
+          </div>
+
+          <div class="rule o">
+            <h3>⑧ 凭据与配置约束<em>运行期 · 密钥单向</em></h3>
+            <dl>
+              <dt>规则</dt>
+              <dd>密钥不落日志、不回显、不进响应体；平台不向进程外导出环境变量</dd>
+              <dt>落地</dt>
+              <dd>
+                Agent 令牌只存 <b>SHA-256 摘要</b>（ADR-0003）；
+                嵌入配置只回传 <code>key_saved</code> 布尔；
+                <code>tests/test_architecture.py</code> 的
+                <code>test_configuration_does_not_export_secrets</code> 禁止
+                <code>settings.py</code> / <code>cli.py</code> /
+                <code>infrastructure/deployment.py</code> 写 <code>os.environ</code>；
+                环境变量统一用 <code>MEMORA_</code> 前缀并保留 <code>BMP_</code> 兼容回退
+              </dd>
+              <dt>违反</dt>
+              <dd>静态测试失败；运行期泄漏的字段在契约层就没有对应位置</dd>
+            </dl>
+          </div>
+        </div>
+
+        <div class="callout warn" style="margin-top: 16px">
+          <b>约束的来源</b>：①②⑤⑦⑧ 有对应的 ADR
+          （<code>docs/decisions/</code> 下的 0001 / 0003 / 0004 / 0005 / 0008 / 0009 / 0010 / 0011），
+          ③④⑥ 有对应的 ESLint 规则与静态测试。改动授权口径前请先改 ADR，再改代码。
+        </div>
+      </section>
+
+      <!-- ============================ 06 扩展指引 ============================ -->
+      <section id="extend">
+        <small>06 · 扩展指引</small>
+        <h2>加东西时该动哪些文件</h2>
+
+        <div class="grid" style="padding: 0; margin-top: 14px">
+          <article>
+            <small>场景 A</small>
+            <b>新增一个后端接口</b>
+            <p>
+              ① <code>api/xxx.py</code> 加路由，只做解析 / 调用 / 序列化<br />
+              ② <code>application/xxx.py</code> 写用例<br />
+              ③ 纯规则放 <code>domain/xxx.py</code>（可选）<br />
+              ④ IO 放 <code>infrastructure/</code><br />
+              ⑤ 涉及项目数据必须走 <code>dependencies.owner_access()</code><br />
+              ⑥ 补测试并跑 <code>python scripts/check.py</code>
+            </p>
+          </article>
+          <article>
+            <small>场景 B</small>
+            <b>新增一个前端页面</b>
+            <p>
+              ① <code>navigation.ts</code> 注册路由（组件一律懒加载）<br />
+              ② 新建 <code>.vue</code>，数据从 <code>state.ts</code> 取<br />
+              ③ 请求必须走 <code>api/client.ts</code> 的 <code>api()</code> / <code>send()</code><br />
+              ④ 类型补进 <code>api/contracts.ts</code><br />
+              ⑤ 权限分支补进 <code>router.ts</code> 的前置守卫
+            </p>
+          </article>
+          <article>
+            <small>场景 C</small>
+            <b>改动授权口径</b>
+            <p>
+              ① 先写 ADR（改的是 ADR-0001 的条款）<br />
+              ② 再改 <code>api/dependencies.py</code> 的 <code>owner_access()</code><br />
+              ③ 同步改 <code>domain/agents.py</code> 的动作枚举<br />
+              ④ 补一条越权用例：越权必须是 <code>404</code> 而非 <code>403</code>
+            </p>
+          </article>
+        </div>
+
+        <div class="panel" style="margin-top: 14px">
+          <div class="pad">
+            <h3>「这段代码该放哪一层」</h3>
+            <table style="margin-top: 10px">
+              <thead>
+                <tr>
+                  <th>如果代码是……</th>
+                  <th>放到</th>
+                  <th>判据</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>一个与框架无关的规则（名称格式、枚举、冲突类型）</td>
+                  <td><code>domain/</code></td>
+                  <td>删掉整个 Web 框架它还能单独跑</td>
+                </tr>
+                <tr>
+                  <td>一个跨模块的编排（先 A 再 B，事务与重试）</td>
+                  <td><code>application/</code></td>
+                  <td>需要调用别的用例，但不需要 HTTP 对象</td>
+                </tr>
+                <tr>
+                  <td>一次数据库 / 文件 / 网络访问</td>
+                  <td><code>infrastructure/</code></td>
+                  <td>有 I/O 副作用，能被替换成假实现</td>
+                </tr>
+                <tr>
+                  <td>一个 HTTP 细节（状态码、路径、请求体形状）</td>
+                  <td><code>api/</code></td>
+                  <td>只在这个路由里有意义，换个客户端就没用了</td>
+                </tr>
+                <tr>
+                  <td>一次权限判断</td>
+                  <td><code>api/dependencies.py</code></td>
+                  <td>所有路由都要用同一个口径</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="callout warn" style="margin-top: 14px">
+          <b>最常见的三个错误</b>：① 在 <code>api/</code> 里直接写 SQL 或调引擎；
+          ② 在 <code>application/</code> 里 <code>import fastapi</code> 或
+          <code>from memora.api import …</code>；③ 在组件里写
+          <code>fetch()</code> 或 <code>v-html</code>。
+          三者都会被静态检查直接拦下。
+        </div>
+      </section>
+
+      <footer>
+        Memora 前后端架构总览　·　同系列文档：<a href="backend-architecture.html">后端架构</a>　·
+        <a href="frontend-architecture.html">前端架构</a>　·　<a href="architecture.md">架构规划</a>
+      </footer>
+    </main>
+    <script>
+      document.getElementById("print").addEventListener("click", () => window.print());
+    </script>
+  </body>
+</html>

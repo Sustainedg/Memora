@@ -12,9 +12,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 import asyncpg
-from basic_memory_platform.api.bootstrap import bootstrap_app
-from basic_memory_platform.infrastructure.deployment import configure, save_state
 from fastapi.testclient import TestClient
+from memora.api.bootstrap import bootstrap_app
+from memora.infrastructure.deployment import configure, save_state
 from pwdlib import PasswordHash
 from sqlalchemy.engine import make_url
 
@@ -29,7 +29,14 @@ DATA = {
 class InitializationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.enterContext(patch.dict(os.environ))
-        for key in ("BMP_SECRET_KEY", "BMP_DATABASE_URL", "BMP_ENGINE_MODE"):
+        for key in (
+            "MEMORA_SECRET_KEY",
+            "MEMORA_DATABASE_URL",
+            "MEMORA_ENGINE_MODE",
+            "BMP_SECRET_KEY",
+            "BMP_DATABASE_URL",
+            "BMP_ENGINE_MODE",
+        ):
             os.environ.pop(key, None)
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.assertFalse(configure(self.root))
@@ -86,7 +93,7 @@ class InitializationTests(unittest.TestCase):
         self.assertTrue(config["reranker_enabled"])
         self.assertTrue(configure(self.root))
         self.assertTrue(configure(self.root).shared)
-        self.assertNotIn("BMP_SECRET_KEY", os.environ)
+        self.assertNotIn("MEMORA_SECRET_KEY", os.environ)
         self.assertNotIn(
             DATA["password"], (self.root / "deployment.json").read_text("utf8")
         )
@@ -133,16 +140,16 @@ class InitializationTests(unittest.TestCase):
         (self.root / "platform.db").touch()
         with self.assertRaises(RuntimeError):
             configure(self.root)
-        os.environ["BMP_SECRET_KEY"] = "existing-deployment"
+        os.environ["MEMORA_SECRET_KEY"] = "existing-deployment"
         self.assertTrue(configure(self.root))
         self.assertFalse((self.root / "setup.code").exists())
 
     @unittest.skipUnless(
-        os.getenv("BMP_TEST_SETUP_POSTGRES_URL"),
+        os.getenv("MEMORA_TEST_SETUP_POSTGRES_URL"),
         "Requires disposable PostgreSQL cluster with an empty platform database",
     )
     def test_postgres_setup_and_invalid_credentials_retry(self) -> None:
-        url = make_url(os.environ["BMP_TEST_SETUP_POSTGRES_URL"])
+        url = make_url(os.environ["MEMORA_TEST_SETUP_POSTGRES_URL"])
         client = self.server()
         pg = {
             "host": url.host,
@@ -161,7 +168,7 @@ class InitializationTests(unittest.TestCase):
         self.assertFalse((self.root / "deployment.json").exists())
         # Only inject the post-CREATE filesystem failure. PostgreSQL is real.
         with patch(
-            "basic_memory_platform.infrastructure.config.WorkspaceConfigStore.update",
+            "memora.infrastructure.config.WorkspaceConfigStore.update",
             side_effect=OSError,
         ):
             self.assertEqual(

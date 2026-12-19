@@ -18,11 +18,11 @@
 
 使用 [官方 Python SDK](https://github.com/modelcontextprotocol/python-sdk) 解析协议和管理传输，pyproject.toml 固定已验证的 1.30.0。该项目由 MCP 项目维护，升级前需复验协议和隔离用例。此仓库 Python 依赖没有独立锁文件，前端没有新增依赖。
 
-每次应用启动创建一个无状态会话管理器。POST /mcp/agent 逐次验证 Agent Bearer，再从传给 SDK 的请求头移除 Authorization 和 Cookie。工具通过单次请求上下文取得 ActorContext，工具表只保存静态说明和应用方法。显式参数由 SDK JSON Schema 与严格 Pydantic 模型校验，不能自报身份。工具复用 AgentMemory，写操作沿用 SHA-256 冲突检查和审计。GET 不提供独立事件流，客户端无法经 MCP 管理项目、执行任意上游工具或获取原始文件系统。Host 默认限本机，远程使用 BMP_MCP_ORIGIN 配置明确的 HTTPS 来源。
+每次应用启动创建一个无状态会话管理器。POST /mcp/agent 逐次验证 Agent Bearer，再从传给 SDK 的请求头移除 Authorization 和 Cookie。工具通过单次请求上下文取得 ActorContext，工具表只保存静态说明和应用方法。显式参数由 SDK JSON Schema 与严格 Pydantic 模型校验，不能自报身份。工具复用 AgentMemory，写操作沿用 SHA-256 冲突检查和审计。GET 不提供独立事件流，客户端无法经 MCP 管理项目、执行任意上游工具或获取原始文件系统。Host 默认限本机，远程使用 MEMORA_MCP_ORIGIN 配置明确的 HTTPS 来源。
 
 ## 验证
 
-`python scripts/check.py` 包含临时 SQLite、同路径双 Agent、跨工作区、授权前拒绝、失败恢复和前端状态测试。设置 `BMP_TEST_POSTGRES_URL` 为一次性 PostgreSQL 的 SQLAlchemy asyncpg 地址，可在独立事务和临时 schema 中验证迁移及约束。设置 `BMP_TEST_RUNTIME_ROOT` 为包含 `basic-memory-runtime` 虚拟环境的临时目录，可检验真实双项目映射和 Agent 索引搜索。两项均不得指向用户数据目录或生产数据库。
+`python scripts/check.py` 包含临时 SQLite、同路径双 Agent、跨工作区、授权前拒绝、失败恢复和前端状态测试。设置 `MEMORA_TEST_POSTGRES_URL` 为一次性 PostgreSQL 的 SQLAlchemy asyncpg 地址，可在独立事务和临时 schema 中验证迁移及约束。设置 `MEMORA_TEST_RUNTIME_ROOT` 为包含 `basic-memory-runtime` 虚拟环境的临时目录，可检验真实双项目映射和 Agent 索引搜索。两项均不得指向用户数据目录或生产数据库。
 
 ### 阶段二编码规范复核记录
 

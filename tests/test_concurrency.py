@@ -6,12 +6,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from basic_memory_platform.application.projects import (
+from memora.application.projects import (
     ProjectPathViolation,
     ProjectService,
 )
-from basic_memory_platform.infrastructure.config import WorkspaceConfigStore
-from basic_memory_platform.infrastructure.notes.filesystem import (
+from memora.infrastructure.config import WorkspaceConfigStore
+from memora.infrastructure.notes.filesystem import (
     MarkdownFileStore,
     NoteAlreadyExists,
     NoteConflict,
@@ -149,7 +149,7 @@ class RegistryCoordinationTests(unittest.IsolatedAsyncioTestCase):
     async def test_nested_maintenance_blocks_other_tasks_and_releases_on_cancel(self):
         with (
             patch(
-                "basic_memory_platform.application.projects.shared_engine",
+                "memora.application.projects.shared_engine",
                 return_value=True,
             ),
             tempfile.TemporaryDirectory() as root,

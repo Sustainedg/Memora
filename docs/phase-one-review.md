@@ -2,7 +2,7 @@
 
 > 以下为重构前的检查记录，保留当时的复现步骤。重构后现状见[架构规划第 1 节](architecture.md)。迁移 0004 已增加同步标记、创建请求唯一键和项目约束。项目读取已与同步分离，新增版本快照、新版前端、离线重试测试和真实 SQLite 双项目映射测试。真实 PostgreSQL、跨版本升级兼容和 Agent 授权仍需独立验收。
 
-2026-12-17，基于 `3f679a1` 及本地工作区。核查范围包括平台模型、迁移、注册、项目生命周期、笔记与视图、上游代理、进程管理、前端切换和现有测试。下文代码路径以 `backend/basic_memory_platform/` 为起点。
+2026-12-17，基于 `3f679a1` 及本地工作区。核查范围包括平台模型、迁移、注册、项目生命周期、笔记与视图、上游代理、进程管理、前端切换和现有测试。下文代码路径以 `backend/memora/` 为起点。
 
 **结论**　人类用户在单实例下管理多个本地项目的主要流程通过验证。可以保留数据库、目录和现有用户 API。接入 Agent 之前，需要拆开项目查询、生命周期同步和内容授权。当前无法用测试证明真实上游的完整隔离、索引同步和恢复行为。
 
@@ -67,6 +67,6 @@
 
 ## 本次验证
 
-- 设置 PYTHONPATH=backend，使用仓库虚拟环境执行 `python -m unittest discover -s tests -v`。共 27 项，25 项通过，2 项跳过。当前环境不支持该符号链接测试，未设置 BMP_TEST_RUNTIME_ROOT。未运行真实 PostgreSQL 或真实 Basic Memory 多项目集成。
+- 设置 PYTHONPATH=backend，使用仓库虚拟环境执行 `python -m unittest discover -s tests -v`。共 27 项，25 项通过，2 项跳过。当前环境不支持该符号链接测试，未设置 MEMORA_TEST_RUNTIME_ROOT。未运行真实 PostgreSQL 或真实 Basic Memory 多项目集成。
 - 在 frontend 执行 `pnpm check` 和 `pnpm build` 均通过。未进行浏览器交互测试。
 - `ruff check backend tests` 报告 embedding.py 的 UP041 和 projects.py 的 SIM117。`ruff format --check backend tests` 报告 6 个文件。两类结果与新增测试前一致。

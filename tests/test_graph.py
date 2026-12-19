@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from basic_memory_platform.workspace import workspace_graph
+from memora.workspace import workspace_graph
 
 
 class WorkspaceGraphTests(unittest.IsolatedAsyncioTestCase):

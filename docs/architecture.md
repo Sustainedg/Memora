@@ -5,6 +5,8 @@
 架构边界决策记录见 [ADR-0001](decisions/0001-project-authorization-boundary.md)。
 引擎安装和版本接口的生命周期见 [ADR-0002](decisions/0002-installation-jobs.md)。
 
+模块清单、模块间交互链路、功能与模块的对应关系、以及各项约束的落地方式，见 [前后端架构总览](architecture-overview.html)。
+
 ## 1. 当前实现
 
 [ADR-0010](decisions/0010-maintenance.md) 规定共享引擎维护任务、注册互斥和建库恢复。平台配置按启动参数与持久化部署文件解析为只读对象，不向进程环境写入密钥。
@@ -15,8 +17,9 @@
 
 - 后端是 Python、FastAPI 和异步 SQLAlchemy，代码分层为 api（路由与依赖注入）、application（用例服务）、domain（领域规则与模型）、infrastructure（数据库、配置、笔记存储与适配器）；app.py 只负责应用组装和进程生命周期。
 - 平台元数据包含 User、Workspace、Project、Agent、AgentCredential、ProjectAgentGrant 和 AuditEvent。一个 User 通过唯一的 owner_id 拥有一个 Workspace。WorkspaceMember 尚未实现。
-- 用户数据位于 BMP_DATA_DIR/users/{user_id}/，包括 config、旧 notes 默认项目和 projects/{project_id} 新项目目录。独立模式传入个人配置目录，共享模式传入 BMP_DATA_DIR/shared-engine/config。
-- BMP_DATABASE_URL 决定部署数据库类型。独立模式按 Workspace 创建 SQLite 文件或 PostgreSQL 数据库。共享模式每个部署使用一个引擎库，与平台库分开。
+- 用户数据位于 MEMORA_DATA_DIR/users/{user_id}/，包括 config、旧 notes 默认项目和 projects/{project_id} 新项目目录。独立模式传入个人配置目录，共享模式传入 MEMORA_DATA_DIR/shared-engine/config。
+- MEMORA_DATABASE_URL 决定部署数据库类型。独立模式按 Workspace 创建 SQLite 文件或 PostgreSQL 数据库。共享模式每个部署使用一个引擎库，与平台库分开。
+- 平台更名为 Memora：发行包、命令、Python 包和环境变量前缀分别是 `memora`、`memora`、`memora` 和 `MEMORA_`。旧命令、`BMP_` 变量、旧包名和旧数据目录通过 `compat/` 与回退读取保留，见 [ADR-0012](decisions/0012-memora-rename.md)。
 - Basic Memory 作为独立安装包运行。独立模式为每个活跃 Workspace 启动一个回环 API 子进程。共享模式由后台启动一个回环 API 子进程，禁止通用代理。
 - 人类用户 JWT 保护项目路由。项目列表、摘要、图谱、笔记读写和 Basic Memory API 代理都校验认证用户所属的 Workspace 与平台 Project ID；兼容笔记路由只访问默认项目。
 - 平台认证依赖统一处理缺失和失效的用户凭证，返回 401 和 `WWW-Authenticate: Bearer`。管理员权限不足返回 403。前端只在 401 对应当前令牌时通知登录失效。
@@ -164,7 +167,7 @@ Agent API 不提供任意 URL 转发、项目路径、配置文件或工具名�
 
 - 平台元数据数据库负责 User、Workspace、Project、Agent、凭证及授权关系。
 - isolated 模式下每个 Workspace 有独立 Basic Memory 配置目录、API 子进程和数据库。一个 Workspace 内的多个 Project 共享该 Workspace 的上游运行时与数据库；Basic Memory 按 Project ID 隔离知识图谱和搜索数据，不需要为每个 Agent 复制一套数据。
-- 新项目根目录位于 Workspace 管理的目录下，例如 BMP_DATA_DIR/users/{user_id}/projects/{project_id}/。不能让 Agent 传任意服务器路径。如支持挂载已有目录，只允许管理员配置的受控映射目录；普通用户和 Agent 不能提交任意服务器路径。
+- 新项目根目录位于 Workspace 管理的目录下，例如 MEMORA_DATA_DIR/users/{user_id}/projects/{project_id}/。不能让 Agent 传任意服务器路径。如支持挂载已有目录，只允许管理员配置的受控映射目录；普通用户和 Agent 不能提交任意服务器路径。
 - 现有 notes 目录迁移为默认 Project 的根路径，避免迁移时改写笔记内容。
 - 文件读写优先通过项目作用域明确的 BasicMemoryAdapter，以保持 Markdown、索引和向量状态一致。文件系统适配器仍负责安全路径处理、受控导入和兼容迁移。
 - 搜索、图谱和向量查询在 Project ID 上执行。缓存键至少包含 workspace_id、project_id、actor_id、查询和授权版本。

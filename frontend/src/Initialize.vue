@@ -70,7 +70,7 @@ function next() {
     <div class="shell">
       <div class="cover">
         <Landscape />
-        <div class="brand"><Layers />Basic Memory</div>
+        <div class="brand"><Layers />Memora</div>
         <strong>初始化知识平台</strong>
       </div>
       <div class="inner">
@@ -118,7 +118,7 @@ function next() {
                   >在服务器数据目录查看 setup.code。使用 Docker 时运行</small
                 ><code
                   >docker compose exec platform cat
-                  /var/lib/basic-memory-platform/setup.code</code
+                  /var/lib/memora/setup.code</code
                 >
               </label>
               <label

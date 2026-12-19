@@ -8,20 +8,20 @@ import unittest
 from pathlib import Path
 
 import httpx
-from basic_memory_platform.manager import ensure_api_server, stop_workspace_apis
-from basic_memory_platform.workspace import (
+from memora.manager import ensure_api_server, stop_workspace_apis
+from memora.workspace import (
     resolve_basic_memory_project_id,
     workspace_summary,
 )
 
 
 @unittest.skipUnless(
-    os.getenv("BMP_TEST_RUNTIME_ROOT"),
-    "Set BMP_TEST_RUNTIME_ROOT to a data root containing basic-memory-runtime",
+    os.getenv("MEMORA_TEST_RUNTIME_ROOT"),
+    "Set MEMORA_TEST_RUNTIME_ROOT to a data root containing basic-memory-runtime",
 )
 class InstalledRuntimeTests(unittest.TestCase):
     def test_two_project_mappings_and_same_path_previews(self) -> None:
-        data_root = Path(os.environ["BMP_TEST_RUNTIME_ROOT"]).resolve()
+        data_root = Path(os.environ["MEMORA_TEST_RUNTIME_ROOT"]).resolve()
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             home = Path(tmp)
             config = home / "config"
@@ -70,7 +70,7 @@ class InstalledRuntimeTests(unittest.TestCase):
             asyncio.run(verify())
 
     def test_workspace_api_starts_and_serves_upstream_openapi(self) -> None:
-        data_root = Path(os.environ["BMP_TEST_RUNTIME_ROOT"]).resolve()
+        data_root = Path(os.environ["MEMORA_TEST_RUNTIME_ROOT"]).resolve()
         home = data_root / "integration-workspace"
         (home / "config").mkdir(parents=True, exist_ok=True)
         (home / "notes").mkdir(parents=True, exist_ok=True)

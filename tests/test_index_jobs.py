@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, patch
 
 class IndexJobTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        from basic_memory_platform.application.indexing import IndexService
+        from memora.application.indexing import IndexService
 
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.workspace = SimpleNamespace(id="one", data_dir=str(self.home))
@@ -31,9 +31,9 @@ class IndexJobTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.service.close)
 
     async def test_failure_restores_runtime_and_serializes_project_changes(self):
-        from basic_memory_platform import manager
-        from basic_memory_platform.application.indexing import IndexBusy
-        from basic_memory_platform.application.installations import (
+        from memora import manager
+        from memora.application.indexing import IndexBusy
+        from memora.application.installations import (
             InstallationBusy,
             InstallationService,
         )
@@ -74,8 +74,8 @@ class IndexJobTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(job.recovery_failed)
 
     async def test_two_workspaces_and_interruption_before_commit(self):
-        from basic_memory_platform import manager
-        from basic_memory_platform.application.indexing import IndexBusy
+        from memora import manager
+        from memora.application.indexing import IndexBusy
 
         other = SimpleNamespace(
             id="two", data_dir=self.enterContext(tempfile.TemporaryDirectory())

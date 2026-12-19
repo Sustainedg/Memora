@@ -32,15 +32,16 @@
 
 逐步演进，不要求一次性重写：
 
-- backend/basic_memory_platform/api/：FastAPI 路由、请求/响应模型和依赖注入，不直接写 SQL 或笔记文件。
-- backend/basic_memory_platform/application/：注册、工作区、Project、Agent、笔记等用例，编排事务和领域服务。
-- backend/basic_memory_platform/domain/：User、Workspace、Project、Agent、ProjectAgentGrant、ActorContext、授权策略和领域错误；不依赖 FastAPI、SQLAlchemy 或文件系统。
-- backend/basic_memory_platform/infrastructure/db/：SQLAlchemy、Session、Repository 和迁移。
-- backend/basic_memory_platform/infrastructure/notes/：Markdown 存储、路径校验和索引适配。
-- backend/basic_memory_platform/infrastructure/runtime/：安装包元数据、发布列表和安装子进程。现有进程调度在 manager.py，后台任务生命周期在 application/installations.py。
-- backend/basic_memory_platform/app.py：应用组装、路由注册和生命周期。
+- backend/memora/api/：FastAPI 路由、请求/响应模型和依赖注入，不直接写 SQL 或笔记文件。
+- backend/memora/application/：注册、工作区、Project、Agent、笔记等用例，编排事务和领域服务。
+- backend/memora/domain/：User、Workspace、Project、Agent、ProjectAgentGrant、ActorContext、授权策略和领域错误；不依赖 FastAPI、SQLAlchemy 或文件系统。
+- backend/memora/infrastructure/db/：SQLAlchemy、Session、Repository 和迁移。
+- backend/memora/infrastructure/notes/：Markdown 存储、路径校验和索引适配。
+- backend/memora/infrastructure/runtime/：安装包元数据、发布列表和安装子进程。现有进程调度在 manager.py，后台任务生命周期在 application/installations.py。
+- backend/memora/app.py：应用组装、路由注册和生命周期。
 - frontend/src/api/：类型化 HTTP 客户端与 API schema。
 - frontend/src/ 下按页面和功能拆分 Vue 组件。state.ts 管理工作区，installation.ts 管理安装任务，markdown.ts 管理安全渲染。仅在功能确有多个子模块时再分目录。
+- compat/basic_memory_platform/：改名兼容层，只转出 `memora` 的版本和命令行入口，不写业务代码；下一轮大版本移除（[ADR-0012](decisions/0012-memora-rename.md)）。
 
 依赖方向为 api → application → domain。infrastructure 实现应用层/领域层定义的端口；领域层不得反向依赖框架、数据库或运行时 SDK。
 
@@ -90,7 +91,7 @@
 
 - ActorContext 由已验证凭证和数据库关系构造，不接受 body/header 自报的用户、Workspace 或 Agent ID。
 - 所有读取入口复用相同策略：read、list、search、graph、preview、vector、export、attachment、proxy。
-- Agent token 与人类 JWT 分开；不得把浏览器 token、BMP_SECRET_KEY、数据库连接串或 provider API key 传给模型工具。Agent 不得调用未过滤的 /api/memory 代理或直连 Basic Memory 运行时。
+- Agent token 与人类 JWT 分开；不得把浏览器 token、MEMORA_SECRET_KEY、数据库连接串或 provider API key 传给模型工具。Agent 不得调用未过滤的 /api/memory 代理或直连 Basic Memory 运行时。
 - 密钥只在写入边界接收；存储使用权限受限/加密方案；读取接口只返回 configured 状态。
 - 日志仅记录主体 ID、对象 ID、动作、结果、耗时和追踪 ID。禁止记录正文、密码、Authorization 头、JWT、API key 和完整数据库连接串。
 - 跨用户/Agent 验证需分别覆盖详情、列表、搜索、图谱、缓存和代理路由。

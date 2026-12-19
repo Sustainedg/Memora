@@ -5,7 +5,7 @@ import unittest
 from importlib.util import resolve_name
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1] / "backend" / "basic_memory_platform"
+ROOT = Path(__file__).resolve().parents[1] / "backend" / "memora"
 
 
 def imports(source: str, package: str):
@@ -61,7 +61,7 @@ def read():
     import sqlalchemy as db
     from .projects import normalize
 """
-        names = list(imports(source, "basic_memory_platform.domain"))
+        names = list(imports(source, "memora.domain"))
         self.assertEqual([forbidden("domain", n) for n in names], [True, True, False])
         self.assertTrue(forbidden("application", names[0]))
 

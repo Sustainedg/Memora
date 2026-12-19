@@ -29,7 +29,7 @@
       id: 'deploy', title: '自托管部署清单', path: '运维/自托管部署清单.md',
       tags: ['运维', '部署'], updated: '12 月 12 日', words: 1102, tone: '#5a5f8a',
       excerpt: '一份部署级数据库、一个平台进程、每个活跃工作区一个回环后端。',
-      content: `# 自托管部署清单\n\n## 启动前\n\n- 生成随机长密钥 \`BMP_SECRET_KEY\`，只进环境变量。\n- 定好持久化目录 \`BMP_DATA_DIR\`，挂卷。\n- 选数据库：SQLite 默认；PostgreSQL 需角色有 CREATEDB。\n\n## 上去之后\n\n- 首个注册账号自动成为管理员。\n- 只跑一个平台进程/副本，保证首个账号与包升级串行化。\n- 远程访问请置于 HTTPS 与反向代理之后。\n\n> 关联：[[工作区权限模型]]`
+      content: `# 自托管部署清单\n\n## 启动前\n\n- 生成随机长密钥 \`MEMORA_SECRET_KEY\`，只进环境变量。\n- 定好持久化目录 \`MEMORA_DATA_DIR\`，挂卷。\n- 选数据库：SQLite 默认；PostgreSQL 需角色有 CREATEDB。\n\n## 上去之后\n\n- 首个注册账号自动成为管理员。\n- 只跑一个平台进程/副本，保证首个账号与包升级串行化。\n- 远程访问请置于 HTTPS 与反向代理之后。\n\n> 关联：[[工作区权限模型]]`
     },
     {
       id: 'reading', title: '读书笔记：知识的边界', path: '阅读/读书笔记：知识的边界.md',

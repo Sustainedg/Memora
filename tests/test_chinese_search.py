@@ -9,29 +9,31 @@ from pathlib import Path
 from uuid import uuid4
 
 import httpx
-from basic_memory_platform.infrastructure.notes.adapter import (
+from memora.infrastructure.notes.adapter import (
     BasicMemoryAdapter,
     SearchTarget,
     scoped_search,
 )
-from basic_memory_platform.infrastructure.notes.views import resolve_project_bindings
-from basic_memory_platform.manager import ensure_api_server, stop_workspace_apis
+from memora.infrastructure.notes.views import resolve_project_bindings
+from memora.manager import ensure_api_server, stop_workspace_apis
 
 
 @unittest.skipUnless(
-    os.getenv("BMP_TEST_RUNTIME_ROOT"), "Requires a temporary Basic Memory installation"
+    os.getenv("MEMORA_TEST_RUNTIME_ROOT"),
+    "Requires a temporary Basic Memory installation",
 )
 class ChineseSearchTests(unittest.IsolatedAsyncioTestCase):
     async def test_sqlite(self):
         await self.verify({"database_backend": "sqlite"})
 
     @unittest.skipUnless(
-        os.getenv("BMP_TEST_VECTOR_URL"), "Requires disposable PostgreSQL with pgvector"
+        os.getenv("MEMORA_TEST_VECTOR_URL"),
+        "Requires disposable PostgreSQL with pgvector",
     )
     async def test_pgvector(self):
         import asyncpg
 
-        url = os.environ["BMP_TEST_VECTOR_URL"]
+        url = os.environ["MEMORA_TEST_VECTOR_URL"]
         conn = await asyncpg.connect(
             url.replace("postgresql+asyncpg://", "postgresql://")
         )
@@ -55,7 +57,7 @@ class ChineseSearchTests(unittest.IsolatedAsyncioTestCase):
 
     async def verify(self, settings):
         runtime_root = await asyncio.to_thread(
-            Path(os.environ["BMP_TEST_RUNTIME_ROOT"]).resolve
+            Path(os.environ["MEMORA_TEST_RUNTIME_ROOT"]).resolve
         )
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         config = home / "config"

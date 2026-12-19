@@ -19,20 +19,20 @@ class SharedEngineTests(unittest.TestCase):
             env = {
                 key: value
                 for key, value in os.environ.items()
-                if not key.startswith("BMP_")
+                if not key.startswith(("MEMORA_", "BMP_"))
             }
             env.update(
-                BMP_DATA_DIR=tmp,
-                BMP_DATABASE_URL=f"sqlite+aiosqlite:///{(root / 'platform.db').as_posix()}",
-                BMP_SECRET_KEY="temporary-test-signing-secret-123456",
+                MEMORA_DATA_DIR=tmp,
+                MEMORA_DATABASE_URL=f"sqlite+aiosqlite:///{(root / 'platform.db').as_posix()}",
+                MEMORA_SECRET_KEY="temporary-test-signing-secret-123456",
                 PYTHONPATH=str(Path(__file__).resolve().parents[1] / "backend"),
             )
             if live:
-                env["BMP_TEST_RUNTIME_ROOT"] = str(
-                    Path(os.environ["BMP_TEST_RUNTIME_ROOT"]).resolve()
+                env["MEMORA_TEST_RUNTIME_ROOT"] = str(
+                    Path(os.environ["MEMORA_TEST_RUNTIME_ROOT"]).resolve()
                 )
-                if os.getenv("BMP_TEST_SHARED_VECTORS"):
-                    env["BMP_TEST_SHARED_VECTORS"] = "1"
+                if os.getenv("MEMORA_TEST_SHARED_VECTORS"):
+                    env["MEMORA_TEST_SHARED_VECTORS"] = "1"
             for mode, phase in [
                 ("isolated", "seed"),
                 ("shared", "verify"),
@@ -40,7 +40,7 @@ class SharedEngineTests(unittest.TestCase):
             ]:
                 subprocess.run(
                     [sys.executable, __file__, phase],
-                    env=env | {"BMP_ENGINE_MODE": mode},
+                    env=env | {"MEMORA_ENGINE_MODE": mode},
                     check=True,
                     timeout=300,
                 )
@@ -49,23 +49,23 @@ class SharedEngineTests(unittest.TestCase):
         self.run_scenario(False)
 
     @unittest.skipUnless(
-        os.getenv("BMP_TEST_RUNTIME_ROOT"), "Requires installed Basic Memory"
+        os.getenv("MEMORA_TEST_RUNTIME_ROOT"), "Requires installed Basic Memory"
     )
     def test_live_shared_search(self) -> None:
         self.run_scenario(True)
 
 
 def scenario(phase: str) -> None:
-    from basic_memory_platform import manager
-    from basic_memory_platform.app import app
-    from basic_memory_platform.infrastructure.db.session import (
+    from fastapi.testclient import TestClient
+    from memora import manager
+    from memora.app import app
+    from memora.infrastructure.db.session import (
         DATA_ROOT,
         upgrade_database,
     )
-    from basic_memory_platform.infrastructure.runtime.packages import runtime_python
-    from fastapi.testclient import TestClient
+    from memora.infrastructure.runtime.packages import runtime_python
 
-    live = os.getenv("BMP_TEST_RUNTIME_ROOT")
+    live = os.getenv("MEMORA_TEST_RUNTIME_ROOT")
     if live:
         # Only the interpreter comes from the installation. All mutable paths are temporary.
         python = runtime_python(Path(live))
@@ -78,7 +78,7 @@ def scenario(phase: str) -> None:
     admin = "/api/admin/engine"
     with TestClient(app) as client:
         if live:
-            from basic_memory_platform.application.embedding import EmbeddingService
+            from memora.application.embedding import EmbeddingService
 
             app.state.indexing.embedding = EmbeddingService(app_runtime)
         users = []
@@ -317,7 +317,7 @@ def scenario(phase: str) -> None:
                 [],
             )
 
-        if os.getenv("BMP_TEST_SHARED_VECTORS"):
+        if os.getenv("MEMORA_TEST_SHARED_VECTORS"):
             route = admin + "/vector-job"
             submitted = client.post(route, headers=owner, json={"full": True})
             check.assertEqual(submitted.status_code, 202)

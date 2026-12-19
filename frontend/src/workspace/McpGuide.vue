@@ -25,11 +25,11 @@ const config = mcpConfig(window.location.origin);
       <p>
         在各自的启动环境中设置
         MEMORA_AGENT_TOKEN，只填凭证本身。远程连接请使用平台 HTTPS
-        地址，并由管理员设置 BMP_MCP_ORIGIN。
+        地址，并由管理员设置 MEMORA_MCP_ORIGIN。
       </p>
     </template>
     <p v-else>
-      请使用 HTTPS 平台地址并配置 BMP_MCP_ORIGIN，再连接
+      请使用 HTTPS 平台地址并配置 MEMORA_MCP_ORIGIN，再连接
       /mcp/agent。仅本机回环地址可以使用 HTTP。
     </p>
   </details>

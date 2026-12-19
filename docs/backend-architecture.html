@@ -1033,6 +1033,7 @@
     <header>
       <div class="flex">
         <div class="brand"><span class="logo" id="logo"></span>Memora</div>
+        <a href="architecture-overview.html" style="color:var(--teal);font-size:13px">架构总览 ↗</a>
         <a href="frontend-architecture.html" style="color:var(--teal);font-size:13px">前端架构 ↗</a>
         <button id="print">打印 / 保存 PDF</button>
       </div>
@@ -1190,7 +1191,7 @@
                 <th>数据库</th>
                 <td>SQLite 或 PostgreSQL</td>
                 <td>
-                  部署者通过 BMP_DATABASE_URL
+                  部署者通过 MEMORA_DATABASE_URL
                   选择。平台登记库和工作区索引库用途不同。切换数据库需要单独迁移数据。
                 </td>
               </tr>
@@ -1245,7 +1246,7 @@
             </li>
           </ol>
           <small
-            >以上路径均相对于 backend/basic_memory_platform/。安装范围见
+            >以上路径均相对于 backend/memora/。安装范围见
             ADR-0002，成员与检索规则见 ADR-0004、ADR-0005。</small
           >
         </details>
@@ -1462,7 +1463,7 @@
       </div>
       <p id="desc"></p>
       <p id="example"></p>
-      <small>对应代码 · backend/basic_memory_platform/</small>
+      <small>对应代码 · backend/memora/</small>
       <div id="source"></div>
     </dialog>
     <script>
@@ -1646,7 +1647,7 @@
           "file",
           "Markdown 文件",
           "每个项目使用独立目录",
-          "在 BMP_DATA_DIR/users/{user_id}/ 下，旧默认项目沿用 notes/。新项目使用 projects/{project_id}/。两个项目中可以存在同名笔记。",
+          "在 MEMORA_DATA_DIR/users/{user_id}/ 下，旧默认项目沿用 notes/。新项目使用 projects/{project_id}/。两个项目中可以存在同名笔记。",
           "平台编辑器会在 history/{project_id}/ 内按文件保留最多 30 份旧正文。外部编辑不保证留存历史。",
           [
             "infrastructure/project_storage.py",

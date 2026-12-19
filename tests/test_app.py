@@ -15,21 +15,21 @@ from fastapi.testclient import TestClient
 
 _data_directory = tempfile.TemporaryDirectory()
 _root = Path(_data_directory.name)
-os.environ["BMP_DATA_DIR"] = str(_root)
-os.environ["BMP_DATABASE_URL"] = (
+os.environ["MEMORA_DATA_DIR"] = str(_root)
+os.environ["MEMORA_DATABASE_URL"] = (
     f"sqlite+aiosqlite:///{(_root / 'platform.db').as_posix()}"
 )
-os.environ["BMP_SECRET_KEY"] = "test-only-platform-signing-secret"
+os.environ["MEMORA_SECRET_KEY"] = "test-only-platform-signing-secret"
 
 app = None
 
 
 def setUpModule() -> None:
     global app
-    from basic_memory_platform.infrastructure.db.session import upgrade_database
+    from memora.infrastructure.db.session import upgrade_database
 
     asyncio.run(upgrade_database())
-    from basic_memory_platform.app import app as platform_app
+    from memora.app import app as platform_app
 
     app = platform_app
 
@@ -39,9 +39,7 @@ class PlatformAuthTests(unittest.TestCase):
         headers = {"Authorization": f"Bearer {self.admin_token}"}
         url = "/api/setup/embedding"
         before = self.client.get(url, headers=headers).json()
-        with patch(
-            "basic_memory_platform.application.indexing._save", side_effect=OSError
-        ):
+        with patch("memora.application.indexing._save", side_effect=OSError):
             response = self.client.put(
                 url,
                 headers=headers,
@@ -62,17 +60,13 @@ class PlatformAuthTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
 
     def test_auto_registry_only_retries_active_workspaces(self) -> None:
-        from basic_memory_platform.api.dependencies import projects
+        from memora.api.dependencies import projects
 
         with patch.object(projects, "synchronize", new_callable=AsyncMock) as sync:
-            with patch(
-                "basic_memory_platform.manager.runtime_active", return_value=False
-            ):
+            with patch("memora.manager.runtime_active", return_value=False):
                 self.client.portal.call(projects.sync_active)
                 sync.assert_not_awaited()
-            with patch(
-                "basic_memory_platform.manager.runtime_active", return_value=True
-            ):
+            with patch("memora.manager.runtime_active", return_value=True):
                 self.client.portal.call(projects.sync_active)
                 self.assertGreaterEqual(sync.await_count, 1)
 
@@ -119,7 +113,7 @@ class PlatformAuthTests(unittest.TestCase):
             self.assertNotIn("private-error", read.text)
 
     def test_vector_model_validation_preserves_saved_config(self) -> None:
-        from basic_memory_platform.application.embedding import EmbeddingCheckFailed
+        from memora.application.embedding import EmbeddingCheckFailed
 
         owner = {"Authorization": f"Bearer {self.admin_token}"}
         url = "/api/setup/embedding"
@@ -158,7 +152,7 @@ class PlatformAuthTests(unittest.TestCase):
         self.assertEqual(before, self.client.get(url, headers=owner).json())
 
     def test_abandoned_index_job_requires_explicit_retry(self) -> None:
-        from basic_memory_platform.infrastructure.index_jobs import (
+        from memora.infrastructure.index_jobs import (
             IndexJob,
             _last,
             _save,
@@ -283,7 +277,7 @@ class PlatformAuthTests(unittest.TestCase):
             return version
 
         with patch(
-            "basic_memory_platform.application.installations.install_or_upgrade",
+            "memora.application.installations.install_or_upgrade",
             side_effect=installer,
         ):
             try:
@@ -467,7 +461,7 @@ class PlatformAuthTests(unittest.TestCase):
         base = "/api/workspace/projects"
         project_id = self.client.get(base, headers=owner).json()[0]["id"]
         url = f"{base}/{project_id}"
-        with patch("basic_memory_platform.api.workspace.ensure_api_server") as runtime:
+        with patch("memora.api.workspace.ensure_api_server") as runtime:
             for method, path, body in (
                 ("GET", f"/api/dashboard?project_id={project_id}", None),
                 ("GET", f"/api/workspace/graph?project_id={project_id}", None),
@@ -488,7 +482,7 @@ class PlatformAuthTests(unittest.TestCase):
         base = "/api/workspace/projects"
         request = {"name": "Offline", "request_id": "1" * 36}
         with patch(
-            "basic_memory_platform.application.projects.workspace_configs.sync_project_registry",
+            "memora.application.projects.workspace_configs.sync_project_registry",
             side_effect=OSError("unavailable"),
         ) as publish:
             created = self.client.post(base, headers=headers, json=request)
@@ -673,7 +667,7 @@ class PlatformAuthTests(unittest.TestCase):
         self,
     ) -> None:
         with patch(
-            "basic_memory_platform.api.admin.installation_status",
+            "memora.api.admin.installation_status",
             new=AsyncMock(return_value={"installed": False, "version": None}),
         ):
             response = self.client.get(
@@ -848,10 +842,10 @@ class PrivateAgentTests(unittest.TestCase):
         )
 
     def test_inflight_shared_write(self):
-        from basic_memory_platform.api.dependencies import agents
-        from basic_memory_platform.application.agent_memory import AgentMemory
-        from basic_memory_platform.application.projects import ProjectNotFound
-        from basic_memory_platform.domain.agents import AgentAction
+        from memora.api.dependencies import agents
+        from memora.application.agent_memory import AgentMemory
+        from memora.application.projects import ProjectNotFound
+        from memora.domain.agents import AgentAction
 
         control, _, headers, _ = self.agent("Writer")
         pid = self.shared()
@@ -1021,12 +1015,8 @@ class PrivateAgentTests(unittest.TestCase):
             self.client.post(control + "/disable", headers=self.other).status_code, 404
         )
         with (
-            patch(
-                "basic_memory_platform.application.projects.ProjectService.project_root"
-            ) as root,
-            patch(
-                "basic_memory_platform.application.projects.ProjectService.runtime_url"
-            ) as upstream,
+            patch("memora.application.projects.ProjectService.project_root") as root,
+            patch("memora.application.projects.ProjectService.runtime_url") as upstream,
         ):
             for pid in (b, c, personal, "not-a-uuid", str(uuid4())):
                 if pid == c:
@@ -1173,7 +1163,7 @@ class PrivateAgentTests(unittest.TestCase):
             finally:
                 db.execute("DROP TRIGGER abort_private")
         with patch(
-            "basic_memory_platform.application.projects.workspace_configs.sync_project_registry",
+            "memora.application.projects.workspace_configs.sync_project_registry",
             side_effect=OSError,
         ):
             created = self.client.post(self.management, headers=self.owner, json=data)
@@ -1230,9 +1220,7 @@ class PrivateAgentTests(unittest.TestCase):
         self.assertEqual(
             self.client.post(control + "/disable", headers=self.owner).status_code, 200
         )
-        with patch(
-            "basic_memory_platform.application.projects.ProjectService.project_root"
-        ) as root:
+        with patch("memora.application.projects.ProjectService.project_root") as root:
             self.assertEqual(
                 self.client.get(
                     f"{self.discovery}/{pid}/notes", headers=auth
@@ -1347,7 +1335,7 @@ class PrivateAgentTests(unittest.TestCase):
         self.assertEqual(self.client.get(self.discovery, headers=auth).status_code, 401)
 
     @unittest.skipUnless(
-        os.getenv("BMP_TEST_RUNTIME_ROOT"),
+        os.getenv("MEMORA_TEST_RUNTIME_ROOT"),
         "Requires a temporary Basic Memory installation",
     )
     def test_live_indexed_search(self):
@@ -1371,7 +1359,7 @@ class PrivateAgentTests(unittest.TestCase):
             "# Shared\n\nteamonly. A veterinarian treats sick dogs and cats at the animal hospital.",
         )
         # Seed the real model into this test Workspace for offline acceptance.
-        cache = Path(os.environ["BMP_TEST_RUNTIME_ROOT"]) / "fastembed_cache"
+        cache = Path(os.environ["MEMORA_TEST_RUNTIME_ROOT"]) / "fastembed_cache"
         if cache.is_dir():
             import shutil
 
@@ -1385,7 +1373,7 @@ class PrivateAgentTests(unittest.TestCase):
             )
         runtime = _root / "basic-memory-runtime"
         runtime.symlink_to(
-            Path(os.environ["BMP_TEST_RUNTIME_ROOT"]).resolve()
+            Path(os.environ["MEMORA_TEST_RUNTIME_ROOT"]).resolve()
             / "basic-memory-runtime",
             target_is_directory=True,
         )
@@ -1508,7 +1496,9 @@ class StreamableMCPTests(unittest.IsolatedAsyncioTestCase):
 
         async with AsyncExitStack() as stack:
             stack.enter_context(
-                patch.dict(os.environ, {"BMP_MCP_ORIGIN": "https://memory.example.com"})
+                patch.dict(
+                    os.environ, {"MEMORA_MCP_ORIGIN": "https://memory.example.com"}
+                )
             )
             listener = stack.enter_context(socket.socket())
             listener.bind(("127.0.0.1", 0))
@@ -1666,10 +1656,10 @@ class StreamableMCPTests(unittest.IsolatedAsyncioTestCase):
             )
             with (
                 patch(
-                    "basic_memory_platform.application.projects.ProjectService.project_root"
+                    "memora.application.projects.ProjectService.project_root"
                 ) as root,
                 patch(
-                    "basic_memory_platform.application.projects.ProjectService.runtime_url"
+                    "memora.application.projects.ProjectService.runtime_url"
                 ) as runtime,
             ):
                 for denied in [bid, foreign, personal, "invalid"]:

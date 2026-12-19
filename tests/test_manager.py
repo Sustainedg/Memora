@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from basic_memory_platform import manager
+from memora import manager
 
 
 class RuntimeConfigurationTests(unittest.TestCase):
@@ -44,13 +44,13 @@ class RuntimeConfigurationTests(unittest.TestCase):
             {
                 "OPENAI_API_KEY": "host-secret",
                 "BASIC_MEMORY_DATABASE_URL": "postgresql://shared",
-                "BMP_SECRET_KEY": "platform-secret",
+                "MEMORA_SECRET_KEY": "platform-secret",
             },
         ):
             environment = manager.workspace_environment(Path("/private/workspace"))
         self.assertNotIn("OPENAI_API_KEY", environment)
         self.assertNotIn("BASIC_MEMORY_DATABASE_URL", environment)
-        self.assertNotIn("BMP_SECRET_KEY", environment)
+        self.assertNotIn("MEMORA_SECRET_KEY", environment)
         self.assertEqual(
             environment["BASIC_MEMORY_HOME"], str(Path("/private/workspace") / "notes")
         )

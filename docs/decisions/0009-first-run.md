@@ -8,11 +8,11 @@ POST /api/bootstrap 返回 202 和任务 ID，竞争提交返回 409。GET 只�
 
 ## 运行与恢复
 
-- 首次启动请使用 basic-memory-platform 命令。部署目录、监听地址和端口可选。仅接受空数据目录或带上次安装码的初始化目录。服务根据本机绑定、客户端来源及 Host 判断是否要求安装码，反向代理需保留原 Host。外网入口需启用 HTTPS。安装码在初始化完成后删除。
+- 首次启动请使用 memora 命令。部署目录、监听地址和端口可选。仅接受空数据目录或带上次安装码的初始化目录。服务根据本机绑定、客户端来源及 Host 判断是否要求安装码，反向代理需保留原 Host。外网入口需启用 HTTPS。安装码在初始化完成后删除。
 - deployment.json 保存签名密钥、平台数据库选择和初始管理员 ID。只有在事务内建表并创建首个管理员、Workspace 和私有 Project 后才发布配置。若事务已提交但配置尚未发布，再次提交时验证原管理员 ID 后完成发布，保留首次提交的账号和设置。PostgreSQL 建库按 [ADR-0010](0010-maintenance.md) 记录可恢复的临时库名及 OID。数据库外的空文件夹或已创建的 PostgreSQL 引擎库不会自动删除。中断后若报告库已占用，应先核实归属和备份，不能直接覆盖。
 - 丢失 deployment.json 时从备份恢复。模型配置和可能的服务密钥由共享引擎配置目录保管。安装码和任务状态中无管理员密码。数据目录按服务账号限制访问，Windows 部署需检查目录 ACL。
 - 初始化仅选择预设，未安装官方引擎前不调用模型。管理员可在正式后台安装官方包并验证服务。若部署于断网环境，需事先准备相关包和模型缓存。
 
 ## 真实验收范围
 
-Windows 浏览器在空数据目录下走完 SQLite 向导，启用本地重排序并核验中文模型、512 维设置、登录和重启后禁止重复初始化。临时 PostgreSQL 16.16 测试错误凭据拒绝、重试创建平台表和共享引擎数据库。通过 BMP_TEST_SETUP_POSTGRES_URL 指向可丢弃集群内的空平台库后运行 `python -m unittest discover -s tests -p test_initialization.py`。仅限独立测试集群，该测试会执行建库操作。未在这次向导验收中运行 Docker、pgvector 检索或远程模型计费请求。
+Windows 浏览器在空数据目录下走完 SQLite 向导，启用本地重排序并核验中文模型、512 维设置、登录和重启后禁止重复初始化。临时 PostgreSQL 16.16 测试错误凭据拒绝、重试创建平台表和共享引擎数据库。通过 MEMORA_TEST_SETUP_POSTGRES_URL 指向可丢弃集群内的空平台库后运行 `python -m unittest discover -s tests -p test_initialization.py`。仅限独立测试集群，该测试会执行建库操作。未在这次向导验收中运行 Docker、pgvector 检索或远程模型计费请求。

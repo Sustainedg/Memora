@@ -46,7 +46,7 @@ async function login() {
   <main class="login">
     <section>
       <Landscape />
-      <div class="brand"><Layers />Basic Memory</div>
+      <div class="brand"><Layers />Memora</div>
       <div class="intro">
         <small>PERSONAL KNOWLEDGE BASE</small>
         <h1>让记忆生长。</h1>
@@ -58,9 +58,7 @@ async function login() {
       <h1>{{ register ? "创建账户" : "欢迎回来" }}</h1>
       <p>
         {{
-          register
-            ? "注册后将创建你的个人工作区。"
-            : "登录你的 Basic Memory 工作区"
+          register ? "注册后将创建你的个人工作区。" : "登录你的 Memora 工作区"
         }}
       </p>
       <label

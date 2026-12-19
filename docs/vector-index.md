@@ -1,6 +1,6 @@
 # 向量索引运行手册
 
-适用范围为单实例 Basic Memory Platform 和本次核查的 Basic Memory 1.1.0。设计依据见 [ADR-0007](decisions/0007-vector-lifecycle.md)，搜索授权见 [ADR-0005](decisions/0005-agent-search.md)。排查时先确认版本、工作区、项目、模型和维度，再决定是否重建。
+适用范围为单实例 Memora 和本次核查的 Basic Memory 1.1.0。设计依据见 [ADR-0007](decisions/0007-vector-lifecycle.md)，搜索授权见 [ADR-0005](decisions/0005-agent-search.md)。排查时先确认版本、工作区、项目、模型和维度，再决定是否重建。
 
 ## 为什么 56/56 会变成 0/56
 
@@ -73,4 +73,4 @@
 
 ### 如何再验
 
-根目录运行 `python scripts/check.py`。在隔离的 Basic Memory 安装根目录下提供 basic-memory-runtime，并设置 `BMP_VECTOR_RUNTIME_ROOT` 可启用 `tests/test_vector_engine.py`。测试使用临时工作区、真实 Basic Memory 和 SQLite，回环 HTTP 服务提供确定长度的测试向量。覆盖从 384 切换到 1024 维、未改文件时清零、增量补齐、错误维度拒绝。它不评价语义质量，也不证明真实千问服务或 PostgreSQL 的重建已经通过。真实模型检索的独立入口见 `tests/test_chinese_search.py` 和 ADR-0005。禁止使用生产笔记作为自动化测试输入。
+根目录运行 `python scripts/check.py`。在隔离的 Basic Memory 安装根目录下提供 basic-memory-runtime，并设置 `MEMORA_VECTOR_RUNTIME_ROOT` 可启用 `tests/test_vector_engine.py`。测试使用临时工作区、真实 Basic Memory 和 SQLite，回环 HTTP 服务提供确定长度的测试向量。覆盖从 384 切换到 1024 维、未改文件时清零、增量补齐、错误维度拒绝。它不评价语义质量，也不证明真实千问服务或 PostgreSQL 的重建已经通过。真实模型检索的独立入口见 `tests/test_chinese_search.py` 和 ADR-0005。禁止使用生产笔记作为自动化测试输入。

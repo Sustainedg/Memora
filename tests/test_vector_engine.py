@@ -39,23 +39,23 @@ class Provider(BaseHTTPRequestHandler):
 
 
 @unittest.skipUnless(
-    os.getenv("BMP_VECTOR_RUNTIME_ROOT"), "Requires isolated Basic Memory runtime"
+    os.getenv("MEMORA_VECTOR_RUNTIME_ROOT"), "Requires isolated Basic Memory runtime"
 )
 class VectorEngineTest(unittest.IsolatedAsyncioTestCase):
     async def test_dimension_change_and_repair(self):
-        from basic_memory_platform.application.embedding import (
+        from memora.application.embedding import (
             DimensionMismatch,
             EmbeddingService,
         )
-        from basic_memory_platform.infrastructure.config import workspace_configs
-        from basic_memory_platform.manager import (
+        from memora.infrastructure.config import workspace_configs
+        from memora.manager import (
             ensure_api_server,
             index_maintenance,
             stop_workspace_apis,
         )
 
         root = await asyncio.to_thread(
-            Path(os.environ["BMP_VECTOR_RUNTIME_ROOT"]).resolve
+            Path(os.environ["MEMORA_VECTOR_RUNTIME_ROOT"]).resolve
         )
         total = 0
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))

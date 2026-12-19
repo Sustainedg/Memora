@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # 打包发布：构建前端 → 打 wheel（内置预构建 dist）→ 用 gh 创建 GitHub Release。
 #
-# 产物是 basic_memory_platform-<版本>-py3-none-any.whl，一个文件就是一个完整的
+# 产物是 memora-<版本>-py3-none-any.whl，一个文件就是一个完整的
 # 平台版本；Release 正文里的 `sha256: <hex>` 行是平台后台升级时的第二校验来源
-# （对应 backend/basic_memory_platform/infrastructure/runtime/releases.py）。
+# （对应 backend/memora/infrastructure/runtime/releases.py）。
 #
 # 用法：
 #   bash scripts/release.sh            # 版本号取自 pyproject.toml 的 version
@@ -53,9 +53,9 @@ STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 rm -rf build dist
 python -m pip wheel --no-deps --wheel-dir "$STAGE" .
-WHEEL="$(ls "$STAGE"/basic_memory_platform-"$APP_VERSION"-*.whl 2>/dev/null | head -1)"
+WHEEL="$(ls "$STAGE"/memora-"$APP_VERSION"-*.whl 2>/dev/null | head -1)"
 if [ -z "$WHEEL" ]; then
-  echo "✗ 没有构建出 basic_memory_platform-$APP_VERSION-*.whl" >&2
+  echo "✗ 没有构建出 memora-$APP_VERSION-*.whl" >&2
   exit 1
 fi
 ASSET="$(basename "$WHEEL")"

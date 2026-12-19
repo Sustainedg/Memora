@@ -7,13 +7,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from basic_memory_platform import manager
-from basic_memory_platform.application.installations import (
+from memora import manager
+from memora.application.installations import (
     Installation,
     InstallationBusy,
     InstallationService,
 )
-from basic_memory_platform.infrastructure.runtime import packages
+from memora.infrastructure.runtime import packages
 
 
 class InstallationTests(unittest.IsolatedAsyncioTestCase):
@@ -58,7 +58,7 @@ class InstallationTests(unittest.IsolatedAsyncioTestCase):
             return version
 
         with patch(
-            "basic_memory_platform.application.installations.install_or_upgrade",
+            "memora.application.installations.install_or_upgrade",
             side_effect=work,
         ):
             submitted = await self.service.start("install", "1.1.0")
@@ -87,7 +87,7 @@ class InstallationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_failure_is_terminal_and_retryable(self):
         with patch(
-            "basic_memory_platform.application.installations.install_or_upgrade",
+            "memora.application.installations.install_or_upgrade",
             side_effect=[packages.InstallError("index_offline"), "1.1.0"],
         ):
             await self.service.start("install", None)

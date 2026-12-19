@@ -11,33 +11,33 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 os.environ.setdefault(
-    "BMP_DATA_DIR", str(Path(tempfile.mkdtemp(prefix="bmp-updates-")) / "data")
+    "MEMORA_DATA_DIR", str(Path(tempfile.mkdtemp(prefix="memora-updates-")) / "data")
 )
-os.environ.setdefault("BMP_SECRET_KEY", "test-only-platform-signing-secret")
-os.environ.setdefault("BMP_DATABASE_URL", "sqlite+aiosqlite:///:memory:")
+os.environ.setdefault("MEMORA_SECRET_KEY", "test-only-platform-signing-secret")
+os.environ.setdefault("MEMORA_DATABASE_URL", "sqlite+aiosqlite:///:memory:")
 
-from basic_memory_platform import __version__  # noqa: E402
-from basic_memory_platform.api import updates as updates_api  # noqa: E402
-from basic_memory_platform.application.updates import (  # noqa: E402
+from fastapi import FastAPI  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+from memora import __version__  # noqa: E402
+from memora.api import updates as updates_api  # noqa: E402
+from memora.application.updates import (  # noqa: E402
     KEEP_RELEASES,
     UpdateBusy,
     UpdateJob,
     UpdateService,
 )
-from basic_memory_platform.auth import authenticated_user  # noqa: E402
-from basic_memory_platform.infrastructure.runtime import releases  # noqa: E402
-from basic_memory_platform.infrastructure.runtime.releases import (  # noqa: E402
+from memora.auth import authenticated_user  # noqa: E402
+from memora.infrastructure.runtime import releases  # noqa: E402
+from memora.infrastructure.runtime.releases import (  # noqa: E402
     ReleaseError,
 )
-from fastapi import FastAPI  # noqa: E402
-from fastapi.testclient import TestClient  # noqa: E402
 
 
 def release_document(
     version: str = "0.2.0", digest: str | None = None, notes: str | None = None
 ) -> dict[str, object]:
     """A GitHub release document that carries one installable wheel."""
-    name = f"basic_memory_platform-{version}-py3-none-any.whl"
+    name = f"memora-{version}-py3-none-any.whl"
     body = notes if notes is not None else f"sha256: {digest or 'a' * 64}"
     return {
         "tag_name": f"v{version}",
@@ -58,10 +58,10 @@ def wheel_bytes(version: str = "0.2.0") -> bytes:
     """A wheel-shaped archive that passes the payload verification."""
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as bundle:
-        bundle.writestr("basic_memory_platform/__init__.py", "__version__ = 'x'\n")
+        bundle.writestr("memora/__init__.py", "__version__ = 'x'\n")
         bundle.writestr(
-            f"basic_memory_platform-{version}.dist-info/METADATA",
-            f"Name: basic-memory-platform\nVersion: {version}\n",
+            f"memora-{version}.dist-info/METADATA",
+            f"Name: memora\nVersion: {version}\n",
         )
     return buffer.getvalue()
 
@@ -87,9 +87,7 @@ class ReleaseParsingTests(unittest.TestCase):
         assert release is not None
         self.assertEqual(release.version, "0.2.0")
         self.assertEqual(release.sha256, "b" * 64)
-        self.assertEqual(
-            release.asset_name, "basic_memory_platform-0.2.0-py3-none-any.whl"
-        )
+        self.assertEqual(release.asset_name, "memora-0.2.0-py3-none-any.whl")
         self.assertEqual(release.summary()["version"], "0.2.0")
 
     def test_release_without_wheel_is_not_installable(self):
@@ -171,7 +169,7 @@ class DownloadAndExtractionTests(unittest.IsolatedAsyncioTestCase):
                     releases.extract_wheel(buffer.getvalue(), destination)
             buffer = io.BytesIO()
             with zipfile.ZipFile(buffer, "w") as bundle:
-                info = zipfile.ZipInfo("basic_memory_platform/link")
+                info = zipfile.ZipInfo("memora/link")
                 info.external_attr = 0o120777 << 16
                 bundle.writestr(info, "target")
             with self.assertRaises(ReleaseError):
@@ -330,7 +328,7 @@ class UpdateServiceTests(unittest.IsolatedAsyncioTestCase):
 
 class UpdateRouteTests(unittest.TestCase):
     def setUp(self):
-        self.service = UpdateService(Path(tempfile.mkdtemp(prefix="bmp-updates-")))
+        self.service = UpdateService(Path(tempfile.mkdtemp(prefix="memora-updates-")))
         self.application = FastAPI()
         self.application.include_router(updates_api.router)
         self.application.state.updates = self.service

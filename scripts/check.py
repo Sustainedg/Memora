@@ -37,7 +37,7 @@ def main() -> None:
     python = (sys.executable, "-m")
     if args.install:
         run(*python, "pip", "install", ".[dev]")
-    paths = ("backend", "tests", "scripts")
+    paths = ("backend", "compat", "tests", "scripts")
     run(*python, "ruff", "check", *paths)
     run(*python, "ruff", "format", "--check", *paths)
     run(*python, "unittest", "discover", "-s", "tests")
