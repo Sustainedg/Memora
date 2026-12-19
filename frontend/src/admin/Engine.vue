@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onMounted, ref, onBeforeUnmount, watch, computed } from "vue";
+import SharedMaintenance from "./SharedMaintenance.vue";
 import InstallProgress from "../InstallProgress.vue";
 import {
   installing,
@@ -177,6 +178,7 @@ async function run() {
     </div>
     <p v-else-if="!user?.is_admin">仅平台管理员可以安装或切换引擎版本。</p>
   </section>
+  <SharedMaintenance v-if="user?.shared_engine && user.is_admin" />
 </template>
 <style scoped>
 #release {

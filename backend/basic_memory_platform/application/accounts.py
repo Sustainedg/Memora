@@ -8,14 +8,14 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from basic_memory_platform.application.provisioning import create_workspace
 from basic_memory_platform.auth import token_for
 from basic_memory_platform.infrastructure.config import WorkspaceConfigStore
 from basic_memory_platform.infrastructure.db.models import (
     AccountProfile,
-    Project,
     User,
-    Workspace,
 )
+from basic_memory_platform.infrastructure.runtime.layout import shared_engine
 from basic_memory_platform.manager import provision_workspace_database
 
 
@@ -65,25 +65,12 @@ class AccountService:
             session.add(user)
             await session.flush()
 
-            home = self._data_root / "users" / user.id
-            notes_root = await asyncio.to_thread((home / "notes").resolve)
-            database_settings = await provision_workspace_database(user.id)
+            database_settings = (
+                {} if shared_engine() else await provision_workspace_database(user.id)
+            )
             database_settings.pop("database_name", None)
-            await self._config_store.initialize(home, notes_root, database_settings)
-
-            workspace = Workspace(owner_id=user.id, data_dir=str(home))
-            session.add(workspace)
-            await session.flush()
-            session.add(
-                Project(
-                    workspace_id=workspace.id,
-                    name="Personal",
-                    memory_project_name="main",
-                    root_path=str(notes_root),
-                    is_default=True,
-                    visibility="user_private",
-                    state="active",
-                )
+            await create_workspace(
+                session, self._data_root, user, self._config_store, database_settings
             )
             await session.commit()
             return token_for(user)

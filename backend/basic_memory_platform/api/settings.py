@@ -11,6 +11,7 @@ from basic_memory_platform.application.embedding import (
 )
 from basic_memory_platform.application.indexing import (
     IndexBusy,
+    IndexScope,
     IndexService,
     InvalidSettings,
 )
@@ -20,21 +21,38 @@ from basic_memory_platform.application.workspace_settings import (
     WORKSPACE_SETTING_DEFAULTS,
     validate_workspace_settings,
 )
-from basic_memory_platform.auth import authenticated_user, user_workspace
+from basic_memory_platform.auth import administrator, authenticated_user, user_workspace
 from basic_memory_platform.infrastructure.config import workspace_configs
-from basic_memory_platform.infrastructure.db.models import User, Workspace
+from basic_memory_platform.infrastructure.db.models import User
+from basic_memory_platform.infrastructure.runtime.layout import (
+    SharedEngine,
+    shared_engine,
+)
 from basic_memory_platform.schemas import EmbeddingSettings, SettingsUpdate
+from basic_memory_platform.settings import DATA_ROOT
 
-router = APIRouter(prefix="/api/setup", tags=["settings"])
+router = APIRouter(
+    prefix="/api/admin/engine/setup" if shared_engine() else "/api/setup",
+    tags=["settings"],
+)
+
+
+async def settings_scope(
+    response: Response, user: User = Depends(authenticated_user)
+) -> IndexScope:
+    response.headers["Cache-Control"] = "no-store"
+    if shared_engine():
+        await administrator(user)
+        return SharedEngine(str(DATA_ROOT / "shared-engine"))
+    return await user_workspace(user)
 
 
 @router.post("/embedding/test")
 async def test_embedding(
     request: Request,
     settings: EmbeddingSettings,
-    user: User = Depends(authenticated_user),
+    workspace: IndexScope = Depends(settings_scope),
 ) -> dict[str, str]:
-    workspace = await user_workspace(user)
     try:
         await request.app.state.indexing.test(workspace, *_embedding_changes(settings))
     except IndexBusy as error:
@@ -61,9 +79,8 @@ async def save_embedding(
     request: Request,
     response: Response,
     settings: EmbeddingSettings,
-    user: User = Depends(authenticated_user),
+    workspace: IndexScope = Depends(settings_scope),
 ) -> dict[str, str]:
-    workspace = await user_workspace(user)
     changes, remove_keys = _embedding_changes(settings)
     return await _save(
         request.app.state.indexing,
@@ -78,7 +95,7 @@ async def save_embedding(
 async def _save(
     service: IndexService,
     response: Response,
-    workspace: Workspace,
+    workspace: IndexScope,
     settings: EmbeddingSettings | None,
     changes: dict[str, object],
     remove: tuple[str, ...],
@@ -103,9 +120,8 @@ async def _save(
 
 @router.get("/embedding")
 async def embedding_settings(
-    user: User = Depends(authenticated_user),
+    workspace: IndexScope = Depends(settings_scope),
 ) -> dict[str, object]:
-    workspace = await user_workspace(user)
     config = await workspace_configs.read(Path(workspace.data_dir))
     if not config:
         return {
@@ -126,9 +142,8 @@ async def embedding_settings(
 
 @router.get("/config")
 async def workspace_settings(
-    user: User = Depends(authenticated_user),
+    workspace: IndexScope = Depends(settings_scope),
 ) -> dict[str, object]:
-    workspace = await user_workspace(user)
     config = await workspace_configs.read(Path(workspace.data_dir))
     values = {
         key: config.get(key, default)
@@ -161,13 +176,12 @@ async def save_workspace_settings(
     request: Request,
     response: Response,
     values: dict[str, object],
-    user: User = Depends(authenticated_user),
+    workspace: IndexScope = Depends(settings_scope),
 ) -> dict[str, str]:
     try:
         clean = validate_workspace_settings(values)
     except ValueError as error:
         raise HTTPException(422, str(error)) from error
-    workspace = await user_workspace(user)
     return await _save(request.app.state.indexing, response, workspace, None, clean, ())
 
 
@@ -191,10 +205,9 @@ async def save_settings(
     request: Request,
     response: Response,
     data: SettingsUpdate,
-    user: User = Depends(authenticated_user),
+    workspace: IndexScope = Depends(settings_scope),
 ) -> dict[str, str]:
     """Validate the complete change set before one atomic file replacement."""
-    workspace = await user_workspace(user)
     try:
         changes = validate_workspace_settings(data.values)
     except ValueError as error:

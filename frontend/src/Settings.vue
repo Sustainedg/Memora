@@ -3,7 +3,10 @@ import { ref, computed, watch, onMounted, onBeforeUnmount } from "vue";
 import { Save, RotateCcw, Plug, Search } from "@lucide/vue";
 import type { WorkspaceSettings, EmbeddingSettings } from "./api/contracts";
 import { api, send } from "./api/client";
-import { dirty, toast, go } from "./state";
+import { dirty, toast, go, user } from "./state";
+const account = user.value?.id;
+const shared = user.value?.shared_engine;
+const setup = shared ? "admin/engine/setup/" : "setup/";
 const groups = [
   "搜索与向量",
   "嵌入模型",
@@ -110,10 +113,10 @@ onBeforeUnmount(() => (alive = false));
 async function load() {
   try {
     const [c, m] = await Promise.all([
-      api<WorkspaceSettings>("setup/config"),
-      api<EmbeddingSettings>("setup/embedding"),
+      api<WorkspaceSettings>(setup + "config"),
+      api<EmbeddingSettings>(setup + "embedding"),
     ]);
-    if (!alive) return;
+    if (!alive || account !== user.value?.id) return;
     config.value = c;
     initialBase = rerank.value = c.reranker_api_base || "";
     rerankKey.value = "";
@@ -127,7 +130,7 @@ async function load() {
     dirty.value = false;
     error.value = "";
   } catch (e) {
-    error.value = (e as Error).message;
+    if (alive && account === user.value?.id) error.value = (e as Error).message;
   }
 }
 onMounted(load);
@@ -137,7 +140,7 @@ async function submit(test = false) {
   error.value = "";
   try {
     if (test) {
-      await send("setup/embedding/test", "POST", model());
+      await send(setup + "embedding/test", "POST", model());
       if (alive) toast("模型连接成功");
       return;
     }
@@ -150,11 +153,11 @@ async function submit(test = false) {
     if (
       changed &&
       !confirm(
-        `将验证 ${model().model}（${model().dimensions || (model().provider === "fastembed" ? 384 : 1536)} 维）并重建此工作区所有活动项目的向量，包括 Agent 私有项目。维度变化会清除旧向量。重建期间索引搜索会暂停。远程模型会收到笔记内容，可能产生费用。继续吗？`,
+        `将验证 ${model().model}（${model().dimensions || (model().provider === "fastembed" ? 384 : 1536)} 维）并重建${shared ? "全平台所有工作区的" : "此工作区所有"}活动项目的向量，包括 Agent 私有项目。维度变化会清除旧向量。重建期间索引搜索会暂停。远程模型会收到笔记内容，可能产生费用。继续吗？`,
       )
     )
       return;
-    await send("setup/settings", "PUT", {
+    await send(setup + "settings", "PUT", {
       values: changes,
       embedding: changed ? { ...model(), rebuild: true } : undefined,
       reranker_api_base:
@@ -162,17 +165,22 @@ async function submit(test = false) {
       reranker_api_key: rerankKey.value || undefined,
       clear_reranker_key: clearRank.value,
     });
-    if (!alive) return;
+    if (!alive || account !== user.value?.id) return;
     if (changed) {
       dirty.value = false;
       toast("已提交验证，验证通过后保存设置并重建索引");
-      await go("sync");
+      await go(shared ? "versions" : "sync");
     } else {
       await load();
-      if (alive) toast("设置已写入工作区配置");
+      if (alive)
+        toast(
+          shared
+            ? "共享设置已保存，部分参数需重启引擎生效"
+            : "设置已写入工作区配置",
+        );
     }
   } catch (e) {
-    error.value = (e as Error).message;
+    if (alive && account === user.value?.id) error.value = (e as Error).message;
   } finally {
     working.value = false;
   }
@@ -185,7 +193,7 @@ function reset() {
 </script>
 <template>
   <div class="row wrap">
-    <h1>工作区设置</h1>
+    <h1>{{ shared ? "共享引擎设置" : "工作区设置" }}</h1>
     <div class="spacer"></div>
     <button v-if="dirty" @click="load" :disabled="working">放弃修改</button
     ><button class="primary" :disabled="working || !dirty" @click="submit()">
@@ -193,7 +201,7 @@ function reset() {
     </button>
   </div>
   <p>
-    配置适用于工作区内的 Basic Memory
+    配置适用于{{ shared ? "全平台所有工作区的" : "工作区内的" }} Basic Memory
     引擎，部分修改需重启引擎生效。平台本地编辑器独立运行。
   </p>
   <div class="alert" v-if="error">
@@ -232,8 +240,8 @@ function reset() {
         </div>
         <label
           >服务提供方<select v-model="embedding.provider">
-            <option>fastembed</option>
-            <option>openai</option>
+            <option value="fastembed">fastembed</option>
+            <option value="openai">openai</option>
           </select></label
         >
         <label
@@ -286,7 +294,7 @@ function reset() {
             v-if="config.schema[k].choices.length"
             v-model="config.editable_settings[k]"
           >
-            <option v-for="v in config.schema[k].choices" :key="v">
+            <option v-for="v in config.schema[k].choices" :key="v" :value="v">
               {{ v }}
             </option>
           </select>

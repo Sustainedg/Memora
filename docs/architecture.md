@@ -7,15 +7,21 @@
 
 ## 1. 当前实现
 
+[ADR-0010](decisions/0010-maintenance.md) 规定共享引擎维护任务、注册互斥和建库恢复。平台配置按启动参数与持久化部署文件解析为只读对象，不向进程环境写入密钥。
+
+空目录首次部署由 CLI 启动独立的[初始化向导](decisions/0009-first-run.md)。完成后同端口启动正式平台。已有部署继续使用原启动与迁移流程。
+
+运行时有 isolated 与 shared 两种部署方式，详见 [ADR-0008](decisions/0008-shared-engine.md)。下文个人引擎配置、维护和数据库描述适用于 isolated。shared 将这些职责集中到管理员，共用一个回环 API 进程和引擎数据库。
+
 - 后端是 Python、FastAPI 和异步 SQLAlchemy，代码分层为 api（路由与依赖注入）、application（用例服务）、domain（领域规则与模型）、infrastructure（数据库、配置、笔记存储与适配器）；app.py 只负责应用组装和进程生命周期。
 - 平台元数据包含 User、Workspace、Project、Agent、AgentCredential、ProjectAgentGrant 和 AuditEvent。一个 User 通过唯一的 owner_id 拥有一个 Workspace。WorkspaceMember 尚未实现。
-- 用户数据位于 BMP_DATA_DIR/users/{user_id}/，包括 config、旧 notes 默认项目和 projects/{project_id} 新项目目录。Basic Memory 配置目录按 Workspace 传入运行时。
-- BMP_DATABASE_URL 决定部署数据库类型。SQLite 下每个 Workspace 使用独立数据文件；PostgreSQL 下平台为每个 Workspace 预置独立数据库。
-- Basic Memory 作为独立安装包运行。平台为每个活跃 Workspace 启动一个只监听回环地址的 Basic Memory API 子进程。
+- 用户数据位于 BMP_DATA_DIR/users/{user_id}/，包括 config、旧 notes 默认项目和 projects/{project_id} 新项目目录。独立模式传入个人配置目录，共享模式传入 BMP_DATA_DIR/shared-engine/config。
+- BMP_DATABASE_URL 决定部署数据库类型。独立模式按 Workspace 创建 SQLite 文件或 PostgreSQL 数据库。共享模式每个部署使用一个引擎库，与平台库分开。
+- Basic Memory 作为独立安装包运行。独立模式为每个活跃 Workspace 启动一个回环 API 子进程。共享模式由后台启动一个回环 API 子进程，禁止通用代理。
 - 人类用户 JWT 保护项目路由。项目列表、摘要、图谱、笔记读写和 Basic Memory API 代理都校验认证用户所属的 Workspace 与平台 Project ID；兼容笔记路由只访问默认项目。
 - 平台认证依赖统一处理缺失和失效的用户凭证，返回 401 和 `WWW-Authenticate: Bearer`。管理员权限不足返回 403。前端只在 401 对应当前令牌时通知登录失效。
 - 用户可创建、切换、设置默认、归档和恢复 Project。由 Workspace.sync_pending 记录待同步状态。项目变更按 Workspace 加锁，启动时重试发布配置。后台对引擎运行中的待同步工作区自动重试上游注册并逐项确认映射。POST /api/workspace/projects/sync 保留手动重试。普通项目读取不执行对账。
-- 「知识库与索引」支持模型验证、向量补齐、全量重建和任务状态恢复。先登记任务，再验证和写入候选配置。维护范围为当前工作区的全部活动项目。状态轮询不扫描笔记目录。详见[向量索引运行手册](vector-index.md)和 [ADR-0007](decisions/0007-vector-lifecycle.md)。
+- 「知识库与索引」支持模型验证、向量补齐、全量重建和任务状态恢复。先登记任务，再验证和写入候选配置。独立模式维护当前工作区的全部活动项目，共享模式由管理员在后台对所有工作区执行维护。状态轮询不扫描笔记目录。详见[向量索引运行手册](vector-index.md)和 [ADR-0007](decisions/0007-vector-lifecycle.md)。
 - 创建请求可携带 request_id，在同一 Workspace 内重试返回已创建的活动项目。数据库约束限制活动默认项目至多一个。归档保留文件和名称，原目录丢失时恢复返回 409。
 - 内容请求通过 owner_access 解析人类所有者、操作、项目和根目录。读取返回 SHA-256，平台编辑器更新时提交预期版本。history/{project_id} 下按相对路径摘要保存最多 30 份旧正文，适用于平台编辑器及 Agent 更新接口。
 - Vue 3 前端使用独立页面组件、统一请求客户端和工作区状态。工作区设置从 API 获取枚举和范围，PUT /api/setup/settings 统一验证并原子替换配置。平台版本切换由管理员执行，单工作区重启由所属用户执行。
@@ -157,7 +163,7 @@ Agent API 不提供任意 URL 转发、项目路径、配置文件或工具名�
 ## 7. 存储、索引与运行时
 
 - 平台元数据数据库负责 User、Workspace、Project、Agent、凭证及授权关系。
-- 每个 Workspace 继续有独立 Basic Memory 配置目录、API 子进程和数据库。一个 Workspace 内的多个 Project 共享该 Workspace 的上游运行时与数据库；Basic Memory 按 Project ID 隔离知识图谱和搜索数据，不需要为每个 Agent 复制一套数据。
+- isolated 模式下每个 Workspace 有独立 Basic Memory 配置目录、API 子进程和数据库。一个 Workspace 内的多个 Project 共享该 Workspace 的上游运行时与数据库；Basic Memory 按 Project ID 隔离知识图谱和搜索数据，不需要为每个 Agent 复制一套数据。
 - 新项目根目录位于 Workspace 管理的目录下，例如 BMP_DATA_DIR/users/{user_id}/projects/{project_id}/。不能让 Agent 传任意服务器路径。如支持挂载已有目录，只允许管理员配置的受控映射目录；普通用户和 Agent 不能提交任意服务器路径。
 - 现有 notes 目录迁移为默认 Project 的根路径，避免迁移时改写笔记内容。
 - 文件读写优先通过项目作用域明确的 BasicMemoryAdapter，以保持 Markdown、索引和向量状态一致。文件系统适配器仍负责安全路径处理、受控导入和兼容迁移。

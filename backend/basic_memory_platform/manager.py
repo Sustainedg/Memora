@@ -10,6 +10,7 @@ from pathlib import Path
 import httpx
 from sqlalchemy.engine import make_url
 
+from basic_memory_platform.infrastructure.deployment import load_config
 from basic_memory_platform.infrastructure.runtime.packages import (
     InstallError,
     Progress,
@@ -38,6 +39,10 @@ def claim_install() -> bool:
 def release_install() -> None:
     global _install_requested
     _install_requested = False
+
+
+def index_claimed(home: Path) -> bool:
+    return home in _index_users or home in _maintenance
 
 
 def claim_index(home: Path) -> bool:
@@ -87,16 +92,17 @@ async def index_maintenance(home: Path) -> AsyncIterator[None]:
             _maintenance.discard(home)
 
 
-SYSTEM_DATABASE_URL = os.getenv(
-    "BMP_DATABASE_URL",
-    f"sqlite+aiosqlite:///{(Path(os.getenv('BMP_DATA_DIR', './platform-data')).resolve() / 'platform.db').as_posix()}",
-)
-_configured_database_url = make_url(SYSTEM_DATABASE_URL)
-POSTGRES_ADMIN_URL = (
-    SYSTEM_DATABASE_URL
-    if _configured_database_url.drivername in {"postgresql", "postgresql+asyncpg"}
-    else None
-)
+def _postgres_url() -> str | None:
+    config = load_config(Path(os.getenv("BMP_DATA_DIR", "./platform-data")).resolve())
+    if config and make_url(config.database_url).drivername in {
+        "postgresql",
+        "postgresql+asyncpg",
+    }:
+        return config.database_url
+    return None
+
+
+POSTGRES_ADMIN_URL = _postgres_url()
 
 
 def workspace_database_settings(workspace_id: str) -> dict[str, str]:

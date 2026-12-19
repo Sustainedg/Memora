@@ -4,7 +4,12 @@ import { api, projectsUrl } from "./api/client";
 import { router, destination, type Page } from "./navigation";
 export const page = computed(() => router.currentRoute.value.name),
   sessionError = ref(""),
-  user = ref<{ id: string; email: string; is_admin: boolean }>(),
+  user = ref<{
+    id: string;
+    email: string;
+    is_admin: boolean;
+    shared_engine?: boolean;
+  }>(),
   projects = ref<Project[]>([]),
   current = ref<Project>(),
   graph = shallowRef<Graph>(),

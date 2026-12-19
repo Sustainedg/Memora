@@ -1,6 +1,7 @@
 """Single-instance workspace index maintenance and durable task snapshots."""
 
 import asyncio
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -17,6 +18,13 @@ from basic_memory_platform.infrastructure.config import workspace_configs
 from basic_memory_platform.infrastructure.db.models import Workspace
 from basic_memory_platform.infrastructure.index_jobs import IndexJob, _last, _save
 from basic_memory_platform.infrastructure.notes.views import workspace_summary
+from basic_memory_platform.infrastructure.runtime.layout import (
+    SharedEngine,
+    shared_engine,
+    shared_name,
+)
+
+IndexScope = Workspace | SharedEngine
 
 
 class IndexBusy(Exception):
@@ -64,8 +72,14 @@ class IndexService:
         while True:
             await asyncio.sleep(5)
             try:
+                if shared_engine():
+                    home = self.root / "shared-engine"
+                    if not manager.runtime_active(home) and not manager.index_claimed(
+                        home
+                    ):
+                        await manager.ensure_api_server(home, self.root)
                 await self.projects.sync_active()
-            except SQLAlchemyError:
+            except (SQLAlchemyError, OSError, ValueError):
                 await asyncio.sleep(25)
 
     async def close(self) -> None:
@@ -74,13 +88,13 @@ class IndexService:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
-    def lock(self, workspace: Workspace) -> asyncio.Lock:
+    def lock(self, workspace: IndexScope) -> asyncio.Lock:
         return self.locks.setdefault(workspace.id, asyncio.Lock())
 
-    def busy(self, workspace: Workspace) -> bool:
+    def busy(self, workspace: IndexScope) -> bool:
         return workspace.id in self.tasks
 
-    async def current(self, workspace: Workspace) -> IndexJob | None:
+    async def current(self, workspace: IndexScope) -> IndexJob | None:
         async with self.lock(workspace):
             home = Path(workspace.data_dir)
             if workspace.id in self.unsaved:
@@ -88,7 +102,7 @@ class IndexService:
             return await asyncio.to_thread(_last, home, self.busy(workspace))
 
     async def test(
-        self, workspace: Workspace, changes: dict[str, object], remove: tuple[str, ...]
+        self, workspace: IndexScope, changes: dict[str, object], remove: tuple[str, ...]
     ) -> None:
         home = Path(workspace.data_dir)
         if not manager.claim_index(home):
@@ -102,40 +116,61 @@ class IndexService:
 
     async def save_settings(
         self,
-        workspace: Workspace,
+        workspace: IndexScope,
         changes: dict[str, object],
         remove: tuple[str, ...],
         rebuild: bool,
     ) -> IndexJob | None:
         home = Path(workspace.data_dir)
         async with self.lock(workspace):
-            if self.busy(workspace):
+            if self.busy(workspace) or manager.index_claimed(home):
                 raise IndexBusy
+            config = await workspace_configs.read(home)
+            if (
+                config.get("reranker_api_key")
+                and "reranker_api_base" in changes
+                and changes["reranker_api_base"] != config.get("reranker_api_base")
+                and "reranker_api_key" not in changes
+                and "reranker_api_key" not in remove
+            ):
+                raise InvalidSettings("服务地址已变更，请重新填写或清除密钥")
             if "semantic_embedding_model" in changes:
-                config = await workspace_configs.read(home)
                 _candidate(config, changes, remove)
                 if rebuild:
                     return await self.start_locked(workspace, True, changes, remove)
-                if config.get(
-                    "database_backend"
-                ) == "postgres" or await asyncio.to_thread(
-                    (home / "config" / "memory.db").exists
+                if (
+                    isinstance(workspace, SharedEngine)
+                    or config.get("database_backend") == "postgres"
+                    or await asyncio.to_thread((home / "config" / "memory.db").exists)
                 ):
                     raise IndexBusy("请确认验证并重建工作区向量")
-            async with self.projects.lock(workspace):
+            async with (
+                (
+                    self.projects.coordinate()
+                    if isinstance(workspace, SharedEngine)
+                    else nullcontext()
+                ),
+                self.projects.lock(workspace),
+            ):
                 await workspace_configs.update(home, changes, remove_keys=remove)
             return None
 
-    async def submit(self, workspace: Workspace, full: bool) -> IndexJob:
+    async def submit(self, workspace: IndexScope, full: bool) -> IndexJob:
         async with self.lock(workspace):
             return await self.start_locked(workspace, full)
 
+    async def restart(self, scope: SharedEngine) -> IndexJob:
+        async with self.lock(scope):
+            return await self.start_locked(scope, False, restart=True)
+
     async def start_locked(
         self,
-        workspace: Workspace,
+        workspace: IndexScope,
         full: bool,
         changes: dict[str, object] | None = None,
         remove: tuple[str, ...] = (),
+        *,
+        restart: bool = False,
     ) -> IndexJob:
         home = Path(workspace.data_dir)
         if self.busy(workspace) or not manager.claim_index(home):
@@ -146,7 +181,11 @@ class IndexService:
             manager.release_index(home)
 
         try:
-            job = IndexJob(full=full)
+            job = IndexJob(
+                full=full,
+                operation="restart" if restart else "index",
+                stage="restart" if restart else "check",
+            )
             await asyncio.to_thread(_save, home, job)
             self.unsaved.pop(workspace.id, None)
             task = asyncio.create_task(
@@ -161,7 +200,7 @@ class IndexService:
 
     async def _run(
         self,
-        workspace: Workspace,
+        workspace: IndexScope,
         job: IndexJob,
         changes: dict[str, object] | None,
         remove: tuple[str, ...],
@@ -169,67 +208,111 @@ class IndexService:
         home = Path(workspace.data_dir)
         restore = False
         try:
-            config = await workspace_configs.read(home)
-            await self.embedding.check(home, _candidate(config, changes or {}, remove))
-            if changes:
-                job.stage = "configure"
-                await asyncio.to_thread(_save, home, job)
-                async with self.projects.lock(workspace):
-                    restore = manager.runtime_active(home)
-                    async with manager.index_maintenance(home):
-                        await workspace_configs.update(
-                            home, changes, remove_keys=remove
-                        )
-                        job.settings_applied = True
-            job.stage = "registry"
-            await asyncio.to_thread(_save, home, job)
-            if not await self.projects.synchronize(workspace):
-                raise RuntimeError("Registry unavailable")
-            restore = True
-            async with self.projects.lock(workspace):
-                projects = await self.projects.list_active(workspace)
-                job.total = len(projects)
-                async with manager.index_maintenance(home):
-                    for project in projects:
-                        root = await self.projects.project_root(workspace, project)
-                        # SQLite may briefly be unavailable as the server exits.
-                        # Retry only absent bindings, never a conflicting identity.
-                        external = await self.projects.resolve_memory_id(
-                            workspace, project
-                        )
-                        for delay in (0.1, 0.3, 1.0):
-                            if external is not None:
-                                break
-                            await asyncio.sleep(delay)
-                            external = await self.projects.resolve_memory_id(
-                                workspace, project
-                            )
-                        if not external or project.memory_project_id != external:
-                            raise RuntimeError("Unconfirmed project")
-                        job.stage = "index"
-                        await asyncio.to_thread(_save, home, job)
-                        await self.embedding.rebuild(
-                            home, project.memory_project_name, job.full
-                        )
-                        job.stage = "verify"
-                        await asyncio.to_thread(_save, home, job)
-                        summary = await workspace_summary(
-                            home,
-                            root,
-                            project.memory_project_id,
-                            include_previews=False,
-                        )
-                        vectors = summary["vectors"]
-                        if vectors["pending"] or (
-                            summary["notes"] and not vectors["total"]
+            async with (
+                self.projects.coordinate()
+                if isinstance(workspace, SharedEngine)
+                else nullcontext()
+            ):
+                if job.operation == "restart":
+                    if not await asyncio.to_thread(
+                        manager.runtime_python(self.root).is_file
+                    ):
+                        raise EmbeddingRuntimeUnavailable
+                    async with asyncio.timeout(120):
+                        async with manager.index_maintenance(home):
+                            pass
+                        if not (await manager.ensure_api_server(home, self.root)).get(
+                            "running"
                         ):
-                            raise RuntimeError("Incomplete index")
-                        job.completed += 1
-            job.stage = "restart"
-            await asyncio.to_thread(_save, home, job)
-            if not (await manager.ensure_api_server(home, self.root)).get("running"):
-                raise RuntimeError("Restart failed")
-            job.status = "succeeded"
+                            raise RuntimeError("Restart failed")
+                    job.status = "succeeded"
+                    return
+                config = await workspace_configs.read(home)
+                await self.embedding.check(
+                    home, _candidate(config, changes or {}, remove)
+                )
+                if changes:
+                    job.stage = "configure"
+                    await asyncio.to_thread(_save, home, job)
+                    async with self.projects.lock(workspace):
+                        restore = manager.runtime_active(home)
+                        async with manager.index_maintenance(home):
+                            await workspace_configs.update(
+                                home, changes, remove_keys=remove
+                            )
+                            job.settings_applied = True
+                job.stage = "registry"
+                await asyncio.to_thread(_save, home, job)
+                shared = isinstance(workspace, SharedEngine)
+                tenants = (
+                    await self.projects.maintenance_workspaces()
+                    if shared
+                    else [workspace]
+                )
+                batches = []
+                for tenant in tenants:
+                    if not await self.projects.synchronize(tenant):
+                        raise RuntimeError("Registry unavailable")
+                    projects = await self.projects.list_active(tenant)
+                    batches.append((tenant, projects))
+                    job.total += len(projects)
+                restore = True
+                async with manager.index_maintenance(home):
+                    for tenant, projects in batches:
+                        async with self.projects.lock(tenant):
+                            if shared and {
+                                p.id for p in await self.projects.list_active(tenant)
+                            } != {p.id for p in projects}:
+                                raise RuntimeError("Projects changed")
+                            for project in projects:
+                                root = await self.projects.project_root(tenant, project)
+                                # SQLite may briefly be unavailable as the server exits.
+                                # Retry only absent bindings, never a conflicting identity.
+                                external = await self.projects.resolve_memory_id(
+                                    tenant, project
+                                )
+                                for delay in (0.1, 0.3, 1.0):
+                                    if external is not None:
+                                        break
+                                    await asyncio.sleep(delay)
+                                    external = await self.projects.resolve_memory_id(
+                                        tenant, project
+                                    )
+                                if (
+                                    not external
+                                    or project.memory_project_id != external
+                                ):
+                                    raise RuntimeError("Unconfirmed project")
+                                job.stage = "index"
+                                await asyncio.to_thread(_save, home, job)
+                                await self.embedding.rebuild(
+                                    home,
+                                    shared_name(project.id)
+                                    if shared
+                                    else project.memory_project_name,
+                                    job.full,
+                                )
+                                job.stage = "verify"
+                                await asyncio.to_thread(_save, home, job)
+                                summary = await workspace_summary(
+                                    home,
+                                    root,
+                                    project.memory_project_id,
+                                    include_previews=False,
+                                )
+                                vectors = summary["vectors"]
+                                if vectors["pending"] or (
+                                    summary["notes"] and not vectors["total"]
+                                ):
+                                    raise RuntimeError("Incomplete index")
+                                job.completed += 1
+                job.stage = "restart"
+                await asyncio.to_thread(_save, home, job)
+                if not (await manager.ensure_api_server(home, self.root)).get(
+                    "running"
+                ):
+                    raise RuntimeError("Restart failed")
+                job.status = "succeeded"
         except asyncio.CancelledError:
             job.status = "interrupted"
             raise

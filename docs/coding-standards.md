@@ -120,3 +120,5 @@
 - 沿用仓库已有 Conventional Commits 风格，例如 feat(scope):、fix(scope):、docs(scope):、refactor(scope):。
 - API、配置、权限、部署或存储结构改变时同步更新 README、架构文档和 ADR。
 - PR 描述包含背景、行为变化、授权影响、数据迁移、验证命令和未验证项。不要提交 .env、平台数据、虚拟环境、构建产物或用户笔记。
+
+部署配置只读。CLI、settings.py 和 infrastructure/deployment.py 禁止直接回写 os.environ 或调用 os.putenv 注入凭据。tests/test_architecture.py 对直接赋值和常见修改调用提供检查与反例，别名和间接操作仍需评审。

@@ -4,6 +4,7 @@ import asyncio
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from basic_memory_platform.application.projects import (
     ProjectPathViolation,
@@ -142,3 +143,36 @@ class ProjectRootValidationTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RegistryCoordinationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_nested_maintenance_blocks_other_tasks_and_releases_on_cancel(self):
+        with (
+            patch(
+                "basic_memory_platform.application.projects.shared_engine",
+                return_value=True,
+            ),
+            tempfile.TemporaryDirectory() as root,
+        ):
+            registry = ProjectService(None, Path(root))
+            entered = asyncio.Event()
+            waiting = asyncio.Event()
+
+            async def compete():
+                waiting.set()
+                async with registry.coordinate():
+                    entered.set()
+
+            async with registry.coordinate(), registry.coordinate():
+                cancelled = asyncio.create_task(compete())
+                await waiting.wait()
+                self.assertFalse(entered.is_set())
+                cancelled.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await cancelled
+                waiting.clear()
+                second = asyncio.create_task(compete())
+                await waiting.wait()
+                self.assertFalse(entered.is_set())
+            await asyncio.wait_for(second, 2)
+            self.assertTrue(entered.is_set())

@@ -3,8 +3,11 @@
 import argparse
 import asyncio
 import os
+from pathlib import Path
 
 import uvicorn
+
+from basic_memory_platform.infrastructure.deployment import configure
 
 
 def main() -> None:
@@ -16,6 +19,35 @@ def main() -> None:
         "upgrade", help="Apply pending versioned schema migrations"
     )
     args = parser.parse_args()
+    root = Path(os.getenv("BMP_DATA_DIR", "./platform-data")).resolve()
+    host = os.getenv("BMP_HOST", "127.0.0.1")
+    port = int(os.getenv("BMP_PORT", "8787"))
+    if not configure(root):
+        if args.command == "db":
+            parser.error(
+                "Open the platform in a browser to initialize a new installation."
+            )
+        from basic_memory_platform.api.bootstrap import bootstrap_app
+
+        def shutdown() -> None:
+            server.should_exit = True
+
+        server = uvicorn.Server(
+            uvicorn.Config(
+                bootstrap_app(root, host, shutdown),
+                host=host,
+                port=port,
+                proxy_headers=False,
+            )
+        )
+        server.run()
+        if not (root / "deployment.json").exists():
+            return
+        configure(root)
+    if (root / "deployment.json").exists():
+        (root / "engine-provision.json").unlink(missing_ok=True)
+        (root / "setup.code").unlink(missing_ok=True)
+        (root / "setup-state.json").unlink(missing_ok=True)
     if args.command == "db":
         from basic_memory_platform.infrastructure.db.session import upgrade_database
 
@@ -23,6 +55,6 @@ def main() -> None:
         return
     uvicorn.run(
         "basic_memory_platform.app:app",
-        host=os.getenv("BMP_HOST", "127.0.0.1"),
-        port=int(os.getenv("BMP_PORT", "8787")),
+        host=host,
+        port=port,
     )

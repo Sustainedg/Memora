@@ -64,3 +64,31 @@ def read():
         names = list(imports(source, "basic_memory_platform.domain"))
         self.assertEqual([forbidden("domain", n) for n in names], [True, True, False])
         self.assertTrue(forbidden("application", names[0]))
+
+    def test_configuration_does_not_export_secrets(self):
+        def mutations(source: str) -> list[int]:
+            return [
+                node.lineno
+                for node in ast.walk(ast.parse(source))
+                if isinstance(node, ast.Subscript)
+                and isinstance(node.ctx, (ast.Store, ast.Del))
+                and ast.unparse(node.value) == "os.environ"
+                or isinstance(node, ast.Call)
+                and ast.unparse(node.func)
+                in {
+                    "os.putenv",
+                    "os.environ.update",
+                    "os.environ.pop",
+                    "os.environ.setdefault",
+                }
+            ]
+
+        for path in (
+            ROOT / "settings.py",
+            ROOT / "cli.py",
+            ROOT / "infrastructure/deployment.py",
+        ):
+            self.assertEqual(mutations(path.read_text("utf8")), [], path)
+        self.assertEqual(
+            mutations("os.environ['KEY']='x'\nos.environ.update(data)"), [1, 2]
+        )

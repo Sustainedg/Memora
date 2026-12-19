@@ -29,6 +29,13 @@ router.beforeEach(async (to) => {
   }
   if (to.name === "login" || (to.meta.admin && !user.value.is_admin))
     return "/app";
+  if (
+    user.value.shared_engine &&
+    (to.name === "settings" || to.name === "sync")
+  )
+    return { name: "profile" };
+  if (!user.value.shared_engine && to.name === "engineSettings")
+    return { name: "versions" };
   if (to.name === "notes" && to.hash) {
     const path = to.hash.slice(6);
     if (

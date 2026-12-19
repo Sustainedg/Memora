@@ -6,6 +6,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
@@ -1120,9 +1121,27 @@ class PrivateAgentTests(unittest.TestCase):
             self.client.get(base + "/attachments/example.pdf", headers=auth).content,
             b"private",
         )
-        (root / "escape.md").symlink_to(root.parent / b / "same.md")
+        escape = "escape.md"
+        try:
+            (root / escape).symlink_to(root.parent / b / "same.md")
+            self.addCleanup((root / escape).unlink)
+        except OSError as error:
+            if os.name != "nt" or error.winerror != 1314:
+                raise
+            # Windows without symlink privileges can still create a real
+            # directory junction pointing at the other Agent's same.md.
+            import _winapi
+
+            link = root / "escape"
+            _winapi.CreateJunction(str(root.parent / b), str(link))
+            self.addCleanup(link.rmdir)
+            self.assertTrue(link.is_junction())
+            escape = "escape/same.md"
         self.assertEqual(
-            self.client.get(base + "/notes/escape.md", headers=auth).status_code, 422
+            (root / escape).resolve(), (root.parent / b / "same.md").resolve()
+        )
+        self.assertEqual(
+            self.client.get(base + "/notes/" + escape, headers=auth).status_code, 422
         )
         self.assertNotIn(
             "BetaOnly", self.client.get(base + "/notes", headers=auth).text
@@ -1131,7 +1150,7 @@ class PrivateAgentTests(unittest.TestCase):
     def test_creation_rollback_and_retry(self):
         data = {"name": "Transactional", "request_id": str(uuid4())}
         before = set((_root / "users").glob("*/projects/*"))
-        with sqlite3.connect(_root / "platform.db") as db:
+        with closing(sqlite3.connect(_root / "platform.db")) as db, db:
             db.execute("""CREATE TRIGGER abort_private BEFORE INSERT ON project
             WHEN NEW.visibility='agent_private' BEGIN SELECT RAISE(ABORT,'test rollback'); END""")
             try:
@@ -1313,7 +1332,7 @@ class PrivateAgentTests(unittest.TestCase):
             204,
         )
         self.assertEqual(self.client.get(note, headers=auth).status_code, 404)
-        with sqlite3.connect(_root / "platform.db") as db:
+        with closing(sqlite3.connect(_root / "platform.db")) as db, db:
             self.assertNotIn(new["token"], " ".join(db.iterdump()))
             db.execute(
                 "UPDATE agent_credential SET expires_at='2020-01-01 00:00:00' WHERE id=?",
@@ -1356,7 +1375,7 @@ class PrivateAgentTests(unittest.TestCase):
         if cache.is_dir():
             import shutil
 
-            with sqlite3.connect(_root / "platform.db") as db:
+            with closing(sqlite3.connect(_root / "platform.db")) as db, db:
                 home = db.execute(
                     "SELECT w.data_dir FROM workspace w JOIN project p ON p.workspace_id=w.id WHERE p.id=?",
                     (a.replace("-", ""),),
@@ -1373,7 +1392,7 @@ class PrivateAgentTests(unittest.TestCase):
         self.addCleanup(runtime.unlink)
         sync = self.client.post(self.projects + "/sync", headers=self.owner)
         self.assertEqual(sync.json(), {"synced": True})
-        with sqlite3.connect(_root / "platform.db") as db:
+        with closing(sqlite3.connect(_root / "platform.db")) as db, db:
             external = db.execute(
                 "SELECT memory_project_id FROM project WHERE id=?",
                 (a.replace("-", ""),),

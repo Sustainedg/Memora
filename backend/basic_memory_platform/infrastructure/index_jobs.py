@@ -16,6 +16,7 @@ def _path(home: Path) -> Path:
 
 class IndexJob(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid4()))
+    operation: Literal["index", "restart"] = "index"
     full: bool
     error: str | None = None
     recovery_failed: bool = False

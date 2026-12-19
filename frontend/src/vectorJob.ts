@@ -24,6 +24,7 @@ export const jobErrors: Record<string, string> = {
   restart_failed: "请尝试重启工作区引擎。",
 };
 type Job = {
+  operation: "index" | "restart";
   error: string | null;
   recovery_failed: boolean;
   settings_applied: boolean;
@@ -41,7 +42,8 @@ type Snapshot = {
   sync_pending: boolean;
 };
 
-export function useVectorJob() {
+export function useVectorJob(shared = false) {
+  const endpoint = shared ? "admin/engine/vector-job" : "workspace/vector-job";
   const snapshot = ref<Snapshot>(),
     error = ref(""),
     sending = ref(false),
@@ -51,7 +53,11 @@ export function useVectorJob() {
   );
   let generation = 0;
   watch(
-    [() => user.value?.id, () => current.value?.id, retry],
+    [
+      () => (shared && !user.value?.is_admin ? undefined : user.value?.id),
+      () => (shared ? "shared" : current.value?.id),
+      retry,
+    ],
     ([account, id], previous, cleanup) => {
       const version = ++generation;
       if (account !== previous[0] || id !== previous[1]) {
@@ -70,7 +76,7 @@ export function useVectorJob() {
       async function poll() {
         try {
           const data = await api<Snapshot>(
-            "workspace/vector-job?project_id=" + id,
+            shared ? endpoint : endpoint + "?project_id=" + id,
             {
               signal: AbortSignal.any([
                 controller.signal,
@@ -96,16 +102,19 @@ export function useVectorJob() {
     },
     { immediate: true, flush: "sync" },
   );
-  async function submit(full: boolean) {
+  async function submit(full: boolean, restart = false) {
     if (busy.value || !snapshot.value || error.value) return;
     const version = generation;
     sending.value = true;
     try {
-      const job = await api<Job>("workspace/vector-job", {
-        method: "POST",
-        body: JSON.stringify({ full }),
-        signal: AbortSignal.timeout(15000),
-      });
+      const job = await api<Job>(
+        restart && shared ? "admin/engine/restart" : endpoint,
+        {
+          method: "POST",
+          body: restart ? undefined : JSON.stringify({ full }),
+          signal: AbortSignal.timeout(15000),
+        },
+      );
       if (version === generation) snapshot.value.job = job;
     } finally {
       if (version === generation) {

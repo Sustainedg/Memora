@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref } from "vue";
 import {
+  SlidersHorizontal,
   ShieldCheck,
   Boxes,
   LayoutDashboard,
@@ -26,6 +27,13 @@ const mobile = ref(false);
           @click="go('versions')"
         >
           <Boxes />引擎管理
+        </button>
+        <button
+          v-if="user.shared_engine"
+          :class="{ active: page === 'engineSettings' }"
+          @click="go('engineSettings')"
+        >
+          <SlidersHorizontal />共享引擎设置
         </button>
       </nav>
       <button class="status" @click="go('home')">

@@ -93,6 +93,11 @@ export const router = createRouter({
           component: () => import("./admin/Platform.vue"),
         },
         {
+          path: "engine/settings",
+          name: "engineSettings",
+          component: () => import("./Settings.vue"),
+        },
+        {
           path: "engine",
           name: "versions",
           component: () => import("./admin/Engine.vue"),
@@ -119,6 +124,7 @@ export type Page =
   | "settings"
   | "sync"
   | "admin"
+  | "engineSettings"
   | "versions";
 export function destination(name: Page, id?: string, path?: string) {
   const scoped = ["notes", "graph"].includes(name);

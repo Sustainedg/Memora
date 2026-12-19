@@ -53,9 +53,9 @@
 - **设置中心**（`/app/settings`）可从左下角的齿轮或头像打开。个人资料支持昵称、简介、上传或移除头像。登录邮箱只读。空间统计、项目管理、Agent、凭据、工作区设置和同步均在此处。
 - **升级** 请先备份平台数据库，再运行 `basic-memory-platform db upgrade` 到 `0007_profile`。这次迁移新增个人资料表，旧账号在首次保存前使用默认资料，原笔记和权限保持不变。
 - **系统管理后台**（`/admin`）由管理员直接访问独立地址，用户网站不提供跳转。平台概览与引擎管理独立加载。反向代理需将 `/login`、`/app`、`/admin` 和后两者的子路径转发到平台服务，以支持刷新和直接访问。
-- **工作区设置**支持检索、嵌入、重排序、索引、笔记和环境参数。可搜索参数名、测试嵌入连接和批量保存。平台建议值只作参考，未写入的参数由实际安装的引擎决定。
+- **独立模式的工作区设置**支持检索、嵌入、重排序、索引、笔记和环境参数。可搜索参数名、测试嵌入连接和批量保存。平台建议值只作参考，未写入的参数由实际安装的引擎决定。
 - **笔记版本**保留平台编辑器最近 30 次修改前的快照。旧版本先载入编辑器，确认保存才会覆盖当前正文。直接修改文件或调用上游 API 不产生平台快照。备份时包含工作区内的 `history/`。
-- **后台 → 引擎管理**提供版本检测、管理员安装与切换。个人空间「知识库与索引」提供当前工作区引擎重启、项目同步和向量维护。所有用户共用安装环境。切换版本会停止已运行的进程，包降级无法回滚引擎数据库，操作前需另行备份。
+- **后台 → 引擎管理**提供版本检测、管理员安装与切换。独立模式下个人空间「知识库与索引」提供当前工作区引擎重启、项目同步和向量维护。所有用户共用安装环境。切换版本会停止已运行的进程，包降级无法回滚引擎数据库，操作前需另行备份。
 - 安装由后台执行。刷新或切换页面后可以继续查看阶段、依赖、耗时和结果。写入计数只统计本次计划安装且已写入 RECORD 的包。任务完成后仍需单独核对工作区进程和索引状态。平台服务重启会中断正在执行的安装，需要管理员检查后重新提交。
 - **密钥保护**：API 密钥仅以已配置/未配置状态返回；留空密钥输入框会保留已存密钥，`clear_api_key` 字段可将其清除。
 
@@ -112,17 +112,23 @@ pnpm --dir frontend install --frozen-lockfile
 pnpm --dir frontend build
 ```
 
-以下 Python 环境和随机密钥初始化适用于全新安装。
+全新安装在空数据目录下启动即可，无需创建 .env、生成签名密钥或手动建表。请使用 CLI 入口，直接运行 uvicorn 加载正式应用不会启动向导。
 
 ```powershell
-$env:BMP_SECRET_KEY = (python -c "import secrets; print(secrets.token_urlsafe(48))")
 python -m venv .venv
 .venv\Scripts\pip install -e .
-.venv\Scripts\basic-memory-platform db upgrade
 .venv\Scripts\basic-memory-platform
 ```
 
-打开 <http://localhost:8787>，API 文档位于 `/docs`。
+打开 <http://localhost:8787>，首次访问进入三步向导。
+
+1. 创建管理员邮箱和密码。仅本机回环监听且直接在本机访问时免安装码。其他情况按页面提示读取数据目录的 `setup.code`，请勿公开。
+2. 默认使用 SQLite。选择 PostgreSQL 时填写主机、端口、空平台库、用户及密码。角色需要建库权限，服务器需支持 pgvector 与 pg_trgm，`basic_memory_shared` 必须尚不存在。
+3. 选择本地中文 BGE（默认）、本地英文 BGE 或 OpenAI text-embedding-3-small，按需启用本地英文重排序。远程模型会接收笔记和查询，可能产生费用。
+
+点击「完成初始化」会执行版本化迁移并创建首个管理员、工作区和私有项目。服务自动切换到共享模式。登录后台后在「引擎管理」安装 Basic Memory。向导只保存模型选择，下载、密钥验证与索引就绪需分别检查。API 文档位于 `/docs`。
+
+向导生成的 `deployment.json` 含签名密钥和可选的 PostgreSQL 连接信息，模型密钥在 `shared-engine/config/config.json` 中。请限制数据卷访问权限并加密备份。不要同时指定旧部署的数据库或签名变量。重启时读取已保存配置，升级仍须显式执行 `basic-memory-platform db upgrade`。详见 [ADR-0009](docs/decisions/0009-first-run.md)。
 
 > ⚠ **远程访问提示**  
 > 如需从远程访问，请先置于 HTTPS 与反向代理之后，再开放注册入口。
@@ -133,7 +139,8 @@ python -m venv .venv
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `BMP_SECRET_KEY` | **必填** | 随机长密钥，启动前必须设置。 |
+| `BMP_SECRET_KEY` | 向导自动生成 | 仅传统部署手动指定，保留原值。 |
+| `BMP_ENGINE_MODE` | 向导使用 shared | 传统部署默认 isolated。 选择独立或共享运行时。启用共享前请阅读下方说明。 |
 | `BMP_DATA_DIR` | `./platform-data` | 数据库与用户数据的持久化存储目录。 |
 | `BMP_DATABASE_URL` | SQLite 默认路径 | 部署级的数据库设置，同时用于平台元数据与 Basic Memory 后端；详见下文。 |
 | `BMP_HOST` | `127.0.0.1` | 服务监听地址。 |
@@ -145,8 +152,8 @@ python -m venv .venv
 
 `BMP_DATABASE_URL` 是面向整个部署的数据库配置，同时作用于平台元数据与 Basic Memory 后端：
 
-- **SQLite（默认）**：保持默认值即可，每个账号使用独立的 SQLite 文件。
-- **PostgreSQL**：设为 PostgreSQL 连接串后，平台会为每个账号在同一服务器上预置一个隔离的 PostgreSQL 数据库。所用 PostgreSQL 角色需要 `CREATEDB` 权限。
+- **SQLite（默认）**：独立模式每个账号使用独立的 SQLite 文件，共享模式使用一个独立于平台库的引擎文件。
+- **PostgreSQL**：设为 PostgreSQL 连接串后，独立模式按账号建库，共享模式统一预置 `basic_memory_shared`。所用 PostgreSQL 角色需要 `CREATEDB` 权限。
 
 > 用户无法自行选择后端或连接串。
 
@@ -164,8 +171,8 @@ Basic Memory 仅在收到已认证的安装请求后，才会安装到平台管�
 
 ## ◧ 工作区架构
 
-- 每个工作区拥有私有配置与 Markdown 目录；若使用 PostgreSQL，则同时拥有平台预置的数据库。
-- 平台为每个活跃工作区启动一个仅绑定回环地址的 Basic Memory API 进程，并通过需认证的 `/api/workspace/projects/{project_id}/memory/` 路由代理到项目外部 UUID。
+- 两种模式都保留按工作区隔离的 Markdown 目录。独立模式按工作区配置引擎，共享模式由管理员集中维护。
+- 独立模式下平台为每个活跃工作区启动一个仅绑定回环地址的 Basic Memory API 进程，并通过需认证的 `/api/workspace/projects/{project_id}/memory/` 路由代理到项目外部 UUID。
 - 每个 Project 的路径由平台在所属 Workspace 内生成；用户不能提交任意服务器路径。
 - 删除时文件不被清理，默认项目必须先切换为其他项目才可移除。
 - 项目管理操作先提交平台数据并登记待同步，再更新引擎配置。启动时重新发布待同步配置，不启动所有空闲引擎。运行中的工作区自动重试项目登记，可在「知识库与索引」手动重试。离线期间可读写本地文件。映射同步成功与向量生成完成是两个独立状态。模型切换先提交后台验证，通过后才保存并重建。遇到 0/56 时请先验证模型，再使用「补齐向量」。远程模型可能接收全部活动项目的笔记并计费。参见[向量索引运行手册](docs/vector-index.md)。
@@ -175,7 +182,7 @@ Basic Memory 仅在收到已认证的安装请求后，才会安装到平台管�
 
 ## 🌐 安全与备份
 
-- 设置一个足够长且随机的 `BMP_SECRET_KEY`。
+- 传统环境变量部署保留原有高强度 `BMP_SECRET_KEY`。向导部署妥善保管生成的配置文件。
 - 将 `BMP_DATA_DIR` 放在持久化存储上。
 - 定期备份该目录，以及通过 `BMP_DATABASE_URL` 配置的 PostgreSQL 数据库。
 
@@ -200,12 +207,27 @@ pnpm dev
 
 ## ⚐ Docker 部署
 
-仓库内附带 `Dockerfile` 与 `compose.yaml`。首次部署或升级版本后，先显式应用数据库迁移，再启动平台服务（默认映射 `127.0.0.1:8787`，数据位于命名卷 `platform-data`）：
+首次部署无需 .env。默认映射 127.0.0.1:8787，数据保存在命名卷 platform-data。
 
 ```powershell
-docker compose -f compose.yaml build
-docker compose -f compose.yaml run --rm platform basic-memory-platform db upgrade
-docker compose -f compose.yaml up --build
+docker compose up -d --build
+docker compose exec platform cat /var/lib/basic-memory-platform/setup.code
 ```
 
-> 启动前请先在 `.env` 中设置 `BMP_SECRET_KEY`（可参考 `.env.example`）。
+打开 <http://localhost:8787>，输入安装码并完成向导。安装码仅供此次部署使用。已有平台升级时保留原数据卷和配置，停止旧服务并备份后依次运行 `docker compose build`、`docker compose run --rm platform basic-memory-platform db upgrade` 和 `docker compose up -d`。
+
+## 传统环境变量部署切换共享引擎
+
+1. 停止平台并备份平台库、用户目录、原引擎库和配置。仅在受信主机运行单个服务进程。上游 API 不具备平台权限校验，不能将其端口或目录开放给用户和 Agent。
+2. 一起部署新版前后端，在服务环境中设置 `BMP_ENGINE_MODE=shared` 后启动。沿用原有平台迁移流程，无新表。共享目录为 `BMP_DATA_DIR/shared-engine`，使用独立 SQLite 库或 PostgreSQL 的 `basic_memory_shared` 库。旧个人配置和索引保留，不导入密钥。原 Markdown 文件在原位置参与重新索引，先确认所有租户同意所选模型的数据处理方式。
+3. 后台自动尝试启动已安装引擎并重新登记项目。到 `/admin/engine/settings` 检查模型、索引、重排序和同步设置。部分配置需在 `/admin/engine` 重启后生效。模型变更提交全平台验证与重建任务，远程服务可能接收所有工作区的内容并产生费用。任务失败后检查已生效设置和进度，必要时重新全量重建。维护时索引搜索可能不可用。
+4. 检查两账号同路径笔记、索引命中和拒绝越权。共享模式关闭两种通用代理和个人维护接口，管理员配置使用 `/api/admin/engine/setup/*`，索引任务使用 `/api/admin/engine/vector-job`。内容仍使用平台项目接口。参见 [ADR-0008](docs/decisions/0008-shared-engine.md)。
+5. 回退时停服，将模式改回 `isolated` 并启动同版平台，等待个人项目重新登记。保留共享目录及模式标记直到回退完成。旧索引可能需重建，文件内容如需回滚须用备份。切换模式前等待所有维护结束。
+
+用已安装的官方包验证时，设置 `BMP_TEST_RUNTIME_ROOT` 指向包含 basic-memory-runtime 的目录，运行 `python -m unittest discover -s tests -p test_shared_engine.py`。另设 `BMP_TEST_SHARED_VECTORS=1` 可运行模型与重建验收，可能下载 FastEmbed 模型。测试只从安装目录选用解释器，测试账号、数据库、配置和笔记写入临时目录。
+
+### 共享维护接口变更
+
+管理员提交 `POST /api/admin/engine/restart` 后获得 HTTP 202 和任务 ID，通过 `GET /api/admin/engine/vector-job` 的 job 字段查看结果。operation 为 restart 或 index，任务冲突返回 409。重启与索引共用最近一次任务记录，刷新页面可恢复查看。共享维护期间项目创建、归档、恢复与同步可能排队。
+
+向导首次创建 PostgreSQL 引擎库需要建库和重命名自有数据库的权限。中断后保留数据卷内的 engine-provision.json，用相同的平台库和数据库账号重试。若标识不匹配，先核对数据库归属和备份，禁止覆盖未知库。详见 [ADR-0010](docs/decisions/0010-maintenance.md)。

@@ -79,7 +79,7 @@ def validate_workspace_settings(values: dict[str, object]) -> dict[str, object]:
     """Return only supported, type-checked settings or raise ``ValueError``."""
     unknown = set(values) - WORKSPACE_SETTING_DEFAULTS.keys()
     if unknown:
-        raise ValueError(f"Unsupported settings: {', '.join(sorted(unknown))}")
+        raise ValueError("Unsupported settings")
 
     clean: dict[str, object] = {}
     for key, value in values.items():

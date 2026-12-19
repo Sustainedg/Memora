@@ -122,3 +122,17 @@ it("retains only the admin destination when arriving signed out", async () => {
   await router.push("/admin/engine");
   expect(router.currentRoute.value.query.area).toBe("engine");
 });
+
+it("共享引擎下个人维护入口失效，配置仅在后台开放", async () => {
+  user.value!.shared_engine = true;
+  vi.spyOn(client, "api").mockResolvedValue([]);
+  for (const path of ["/app/settings/preferences", "/app/sync"]) {
+    await router.push(path);
+    expect(router.currentRoute.value.name).toBe("profile");
+  }
+  await router.push("/admin/engine/settings");
+  expect(router.currentRoute.value.name).toBe("home");
+  user.value!.is_admin = true;
+  await router.push("/admin/engine/settings");
+  expect(router.currentRoute.value.name).toBe("engineSettings");
+});

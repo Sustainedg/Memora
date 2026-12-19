@@ -7,26 +7,28 @@ import sys
 
 
 def main() -> None:
+    request = json.load(sys.stdin.buffer)
+    if request["action"] == "index":
+        from importlib.metadata import distribution
+
+        project = request["project"]
+        if (
+            not isinstance(project, str)
+            or not project.strip()
+            or project.startswith("-")
+        ):
+            raise ValueError("Missing project")
+        (entry,) = distribution("basic-memory").entry_points.select(
+            group="console_scripts", name="bm"
+        )
+        sys.argv = ["bm", "reindex", "--project", project, "--search", "--embeddings"]
+        if request["full"]:
+            sys.argv.append("--full")
+        raise SystemExit(entry.load()())
+
     from basic_memory.config import ConfigManager
 
-    request = json.load(sys.stdin.buffer)
     config = ConfigManager().config
-    if request["action"] == "index":
-        from basic_memory.cli.commands.db import _reindex
-
-        if not request["project"]:
-            raise ValueError("Missing project")
-        asyncio.run(
-            _reindex(
-                config,
-                search=True,
-                embeddings=True,
-                full=request["full"],
-                project=request["project"],
-            )
-        )
-        return
-
     from basic_memory.repository.embedding_provider_factory import (
         create_embedding_provider,
     )

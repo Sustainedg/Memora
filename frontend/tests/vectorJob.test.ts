@@ -69,3 +69,52 @@ it("连续提交仅发送一次，提交后立即读取", async () => {
   expect(get).toHaveBeenCalledTimes(3);
   expect(job.busy.value).toBe(true);
 });
+
+it("共享维护不依赖个人项目，刷新恢复并在退出时停止", async () => {
+  current.value = undefined;
+  user.value!.is_admin = true;
+  user.value!.shared_engine = true;
+  const call = vi
+    .spyOn(client, "api")
+    .mockResolvedValueOnce({ job: null, running: true })
+    .mockResolvedValueOnce(data.job)
+    .mockResolvedValue(data);
+  const state = scope.run(() => useVectorJob(true))!;
+  await vi.advanceTimersByTimeAsync(0);
+  await Promise.all([state.submit(true), state.submit(true)]);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(call.mock.calls.map(([path]) => path)).toEqual(
+    Array(3).fill("admin/engine/vector-job"),
+  );
+  expect(state.busy.value).toBe(true);
+  scope.stop();
+  scope = effectScope();
+  const restored = scope.run(() => useVectorJob(true))!;
+  await vi.advanceTimersByTimeAsync(0);
+  expect(restored.busy.value).toBe(true);
+  user.value = undefined;
+  await vi.advanceTimersByTimeAsync(10000);
+  expect(restored.snapshot.value).toBeUndefined();
+  expect(call).toHaveBeenCalledTimes(4);
+});
+
+it("重启和重建共用提交互斥与状态恢复", async () => {
+  user.value!.is_admin = true;
+  const task = { operation: "restart", status: "running", id: "restart-id" };
+  const call = vi
+    .spyOn(client, "api")
+    .mockResolvedValueOnce({ job: null, running: true })
+    .mockResolvedValueOnce(task)
+    .mockResolvedValue({ job: task, running: false });
+  const job = scope.run(() => useVectorJob(true))!;
+  await vi.advanceTimersByTimeAsync(0);
+  await Promise.all([job.submit(false, true), job.submit(true)]);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(call.mock.calls.map(([path]) => path)).toEqual([
+    "admin/engine/vector-job",
+    "admin/engine/restart",
+    "admin/engine/vector-job",
+  ]);
+  expect(job.snapshot.value?.job?.operation).toBe("restart");
+  expect(job.busy.value).toBe(true);
+});

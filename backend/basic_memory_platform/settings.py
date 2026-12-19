@@ -3,12 +3,11 @@
 import os
 from pathlib import Path
 
+from basic_memory_platform.infrastructure.deployment import load_config
+
 DATA_ROOT = Path(os.getenv("BMP_DATA_DIR", "./platform-data")).resolve()
-DATABASE_URL = os.getenv(
-    "BMP_DATABASE_URL", f"sqlite+aiosqlite:///{(DATA_ROOT / 'platform.db').as_posix()}"
-)
-SECRET = os.getenv("BMP_SECRET_KEY")
-if not SECRET:
-    raise RuntimeError(
-        "Set BMP_SECRET_KEY to a random secret before starting the platform"
-    )
+CONFIG = load_config(DATA_ROOT)
+if CONFIG is None:
+    raise RuntimeError("Run basic-memory-platform to initialize this installation")
+SECRET = CONFIG.secret
+DATABASE_URL = CONFIG.database_url

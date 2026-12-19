@@ -8,10 +8,13 @@ from pathlib import Path
 from typing import Protocol, cast
 from uuid import uuid4
 
+from basic_memory_platform.infrastructure.runtime.layout import shared_name
+
 
 class ProjectRegistryEntry(Protocol):
     """Project data needed to maintain Basic Memory's local project map."""
 
+    id: str
     state: str
     memory_project_name: str
     root_path: str
@@ -43,14 +46,26 @@ class WorkspaceConfigStore:
             return await asyncio.to_thread(self._update, home, values, remove_keys)
 
     async def sync_project_registry(
-        self, home: Path, projects: Sequence[ProjectRegistryEntry]
+        self,
+        home: Path,
+        projects: Sequence[ProjectRegistryEntry],
+        *,
+        shared: bool = False,
+        reset: bool = False,
     ) -> None:
         """Synchronize platform Project entries while preserving other settings."""
         async with self._lock:
-            await asyncio.to_thread(self._sync_project_registry, home, projects)
+            await asyncio.to_thread(
+                self._sync_project_registry, home, projects, shared=shared, reset=reset
+            )
 
     def _sync_project_registry(
-        self, home: Path, projects: Sequence[ProjectRegistryEntry]
+        self,
+        home: Path,
+        projects: Sequence[ProjectRegistryEntry],
+        *,
+        shared: bool = False,
+        reset: bool = False,
     ) -> None:
         config = self._read(home)
         original = json.dumps(config)
@@ -64,14 +79,18 @@ class WorkspaceConfigStore:
         else:
             raise ValueError("Basic Memory projects 配置必须是对象")
 
+        if shared and reset:
+            entries = {"main": {"path": str(home / "notes"), "mode": "local"}}
+            config["default_project"] = "main"
         for project in projects:
+            name = shared_name(project.id) if shared else project.memory_project_name
             if project.state in {"active", "provisioning"}:
-                entries[project.memory_project_name] = {
+                entries[name] = {
                     "path": str(Path(project.root_path).resolve()),
                     "mode": "local",
                 }
             else:
-                entries.pop(project.memory_project_name, None)
+                entries.pop(name, None)
         config["projects"] = entries
 
         default = next(
@@ -82,7 +101,7 @@ class WorkspaceConfigStore:
             ),
             None,
         )
-        if default is not None:
+        if not shared and default is not None:
             config["default_project"] = default.memory_project_name
 
         if json.dumps(config) != original:

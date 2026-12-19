@@ -8,6 +8,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy import func, select
 
 from basic_memory_platform.api.dependencies import project_root
+from basic_memory_platform.api.workspace import RebuildRequest
+from basic_memory_platform.application.indexing import IndexBusy, IndexJob
 from basic_memory_platform.application.installations import (
     Installation,
     InstallationBusy,
@@ -16,7 +18,13 @@ from basic_memory_platform.application.installations import (
 from basic_memory_platform.auth import administrator, authenticated_user
 from basic_memory_platform.infrastructure.db.models import Project, User, Workspace
 from basic_memory_platform.infrastructure.db.session import DATA_ROOT, sessions
+from basic_memory_platform.infrastructure.runtime.layout import (
+    SharedEngine,
+    engine_home,
+    shared_engine,
+)
 from basic_memory_platform.infrastructure.runtime.packages import installation_status
+from basic_memory_platform.manager import runtime_active
 from basic_memory_platform.workspace import workspace_summary
 
 router = APIRouter(prefix="/api", tags=["platform administration"])
@@ -74,7 +82,7 @@ async def platform_overview(
     ) -> dict[str, object]:
         async with limit:
             return await workspace_summary(
-                Path(workspace.data_dir),
+                engine_home(DATA_ROOT, Path(workspace.data_dir)),
                 root,
                 project.memory_project_id,
                 include_previews=False,
@@ -118,3 +126,44 @@ async def start_installation(
         raise HTTPException(409, "Installation already in progress") from error
     except OSError as error:
         raise HTTPException(503, "Cannot save installation state") from error
+
+
+def _shared_scope(_: User = Depends(administrator)) -> SharedEngine:
+    if not shared_engine():
+        raise HTTPException(404, "Shared engine disabled")
+    return SharedEngine(str(DATA_ROOT / "shared-engine"))
+
+
+@router.get("/admin/engine/vector-job")
+async def shared_status(
+    request: Request, response: Response, scope: SharedEngine = Depends(_shared_scope)
+) -> dict[str, object]:
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "job": await request.app.state.indexing.current(scope),
+        "running": runtime_active(Path(scope.data_dir)),
+    }
+
+
+@router.post("/admin/engine/vector-job", status_code=202)
+async def shared_rebuild(
+    request: Request, data: RebuildRequest, scope: SharedEngine = Depends(_shared_scope)
+) -> IndexJob:
+    try:
+        return await request.app.state.indexing.submit(scope, data.full)
+    except IndexBusy as error:
+        raise HTTPException(409, "共享引擎正在维护") from error
+    except OSError as error:
+        raise HTTPException(503, "无法保存索引任务") from error
+
+
+@router.post("/admin/engine/restart", status_code=202)
+async def shared_restart(
+    request: Request, scope: SharedEngine = Depends(_shared_scope)
+) -> IndexJob:
+    try:
+        return await request.app.state.indexing.restart(scope)
+    except IndexBusy as error:
+        raise HTTPException(409, "共享引擎正在维护") from error
+    except OSError as error:
+        raise HTTPException(503, "无法保存维护任务") from error

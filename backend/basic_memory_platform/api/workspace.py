@@ -23,6 +23,7 @@ from basic_memory_platform.application.projects import ProjectPathViolation
 from basic_memory_platform.auth import authenticated_user, user_workspace
 from basic_memory_platform.infrastructure.db.models import Project, User, Workspace
 from basic_memory_platform.infrastructure.db.session import DATA_ROOT
+from basic_memory_platform.infrastructure.runtime.layout import shared_engine
 from basic_memory_platform.manager import (
     ensure_api_server,
     restart_workspace,
@@ -36,6 +37,11 @@ from basic_memory_platform.workspace import (
 router = APIRouter(prefix="/api", tags=["workspace"])
 
 
+def _require_private_engine() -> None:
+    if shared_engine():
+        raise HTTPException(403, "Private engine required")
+
+
 class RebuildRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     full: bool
@@ -45,6 +51,7 @@ class RebuildRequest(BaseModel):
 async def rebuild_vectors(
     request: Request, data: RebuildRequest, user: User = Depends(authenticated_user)
 ) -> IndexJob:
+    _require_private_engine()
     workspace = await user_workspace(user)
     try:
         return await request.app.state.indexing.submit(workspace, data.full)
@@ -64,8 +71,10 @@ async def vector_status(
     response.headers["Cache-Control"] = "no-store"
     access = await owner_access(user, project_id, Action.SUMMARY)
     workspace, project = access.workspace, access.project
-    home = Path(workspace.data_dir)
-    job = await request.app.state.indexing.current(workspace)
+    home = projects.home(workspace)
+    job = (
+        None if shared_engine() else await request.app.state.indexing.current(workspace)
+    )
     external = await projects.resolve_memory_id(workspace, project)
     if project.memory_project_id and project.memory_project_id != external:
         external = None
@@ -99,7 +108,7 @@ async def dashboard_status(
 ) -> dict[str, object]:
     access = await owner_access(user, project_id, Action.SUMMARY)
     workspace, project = access.workspace, access.project
-    home = Path(workspace.data_dir)
+    home = projects.home(workspace)
     runtime = await ensure_api_server(home, DATA_ROOT)
     root = access.root
     memory_project_id = (
@@ -115,7 +124,9 @@ async def dashboard_status(
         "project": project_payload(project),
         "runtime": {k: v for k, v in runtime.items() if k != "url"},
         "sync_pending": workspace.sync_pending or not memory_project_id,
-        "api_base": f"/api/workspace/projects/{project.id}/memory",
+        "api_base": ""
+        if shared_engine()
+        else f"/api/workspace/projects/{project.id}/memory",
     }
 
 
@@ -131,13 +142,14 @@ async def graph_data(
 async def _proxy_project_memory(
     workspace: Workspace, project: Project, path: str, request: Request
 ) -> Response:
+    _require_private_engine()
     if (
         path.startswith(("/", "\\"))
         or "\\" in path
         or any(segment in {".", ".."} for segment in path.split("/"))
     ):
         raise HTTPException(404, "Basic Memory route not found")
-    home = Path(workspace.data_dir)
+    home = projects.home(workspace)
     runtime = await ensure_api_server(home, DATA_ROOT)
     if not runtime.get("running"):
         raise HTTPException(
@@ -217,4 +229,5 @@ async def memory_api_proxy(
 @router.post("/workspace/runtime/restart")
 async def restart(user: User = Depends(authenticated_user)) -> dict[str, bool]:
     workspace = await user_workspace(user)
+    _require_private_engine()
     return {"running": await restart_workspace(Path(workspace.data_dir), DATA_ROOT)}

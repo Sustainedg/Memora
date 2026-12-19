@@ -6,10 +6,11 @@ services:
       - "127.0.0.1:8787:8787"
     environment:
       BMP_MCP_ORIGIN: ${BMP_MCP_ORIGIN:-}
+      BMP_ENGINE_MODE: ${BMP_ENGINE_MODE:-}
       BMP_HOST: 0.0.0.0
       BMP_DATA_DIR: /var/lib/basic-memory-platform
-      BMP_SECRET_KEY: ${BMP_SECRET_KEY:?Set BMP_SECRET_KEY in .env}
-      BMP_DATABASE_URL: ${BMP_DATABASE_URL:-sqlite+aiosqlite:////var/lib/basic-memory-platform/platform.db}
+      BMP_SECRET_KEY: ${BMP_SECRET_KEY:-}
+      BMP_DATABASE_URL: ${BMP_DATABASE_URL:-}
     volumes:
       - platform-data:/var/lib/basic-memory-platform
 

@@ -9,7 +9,7 @@ import {
   ChartNoAxesColumn,
   LogOut,
 } from "@lucide/vue";
-import { go, page, logout } from "../state";
+import { go, page, logout, user } from "../state";
 const items = [
   ["profile", "个人资料", UserRound],
   ["space", "空间统计", ChartNoAxesColumn],
@@ -25,7 +25,10 @@ const items = [
     <div class="categories">
       <h2>设置中心</h2>
       <button
-        v-for="[id, title, icon] in items"
+        v-for="[id, title, icon] in items.filter(
+          ([id]) =>
+            !user?.shared_engine || (id !== 'settings' && id !== 'sync'),
+        )"
         :key="id"
         :class="{ selected: id === page }"
         @click="go(id)"

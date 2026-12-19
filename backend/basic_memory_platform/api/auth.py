@@ -13,6 +13,7 @@ from basic_memory_platform.auth import authenticated_user
 from basic_memory_platform.infrastructure.config import workspace_configs
 from basic_memory_platform.infrastructure.db.models import User
 from basic_memory_platform.infrastructure.db.session import DATA_ROOT, sessions
+from basic_memory_platform.infrastructure.runtime.layout import shared_engine
 from basic_memory_platform.schemas import Credentials, LoginCredentials
 
 router = APIRouter(prefix="/api", tags=["accounts"])
@@ -39,7 +40,12 @@ async def login(data: LoginCredentials) -> dict[str, str]:
 
 @router.get("/me")
 async def me(user: User = Depends(authenticated_user)) -> dict[str, object]:
-    return {"id": user.id, "email": user.email, "is_admin": user.is_admin}
+    return {
+        "id": user.id,
+        "email": user.email,
+        "is_admin": user.is_admin,
+        "shared_engine": shared_engine(),
+    }
 
 
 class Profile(BaseModel):
