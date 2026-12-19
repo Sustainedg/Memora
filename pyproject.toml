@@ -1,6 +1,6 @@
 [project]
 name = "basic-memory-platform"
-version = "0.1.0"
+version = "0.0.1"
 description = "Standalone management platform for self-hosted Basic Memory"
 requires-python = ">=3.12"
 dependencies = [
