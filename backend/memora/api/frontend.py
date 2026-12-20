@@ -15,6 +15,13 @@ FRONTEND_DIST = (
     else DEVELOPMENT_FRONTEND
 )
 
+#: The entry document names the hashed bundles, so it must never be served from
+#: a browser cache. Without this header a browser applies heuristic freshness
+#: to the response and keeps the previous release of the interface.
+INDEX_CACHE_CONTROL = "no-cache"
+#: Bundles carry a content hash in their name, so they never change.
+ASSET_CACHE_CONTROL = "public, max-age=31536000, immutable"
+
 
 def _validate_asset(asset_path: str) -> Path | None:
     asset = (FRONTEND_DIST / "assets" / asset_path).resolve()
@@ -34,7 +41,7 @@ async def frontend_index() -> Response:
     """Serve the separately built frontend when it is available."""
     index = FRONTEND_DIST / "index.html"
     if await asyncio.to_thread(index.is_file):
-        return FileResponse(index)
+        return FileResponse(index, headers={"Cache-Control": INDEX_CACHE_CONTROL})
     return Response(
         "Frontend is not built. Run `pnpm --dir frontend build`.",
         status_code=503,
@@ -47,4 +54,4 @@ async def frontend_asset(asset_path: str) -> Response:
     asset = await asyncio.to_thread(_validate_asset, asset_path)
     if asset is None:
         raise HTTPException(404, "Asset not found")
-    return FileResponse(asset)
+    return FileResponse(asset, headers={"Cache-Control": ASSET_CACHE_CONTROL})
