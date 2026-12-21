@@ -183,5 +183,67 @@ class AgentConstraintTests(unittest.IsolatedAsyncioTestCase):
             await conn.rollback()
 
 
+class ProjectDirectoryConstraintTests(unittest.IsolatedAsyncioTestCase):
+    async def test_directory_key_unique_per_workspace_and_null_history_allowed(self):
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        self.addAsyncCleanup(engine.dispose)
+        async with engine.connect() as conn:
+            await conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+            await conn.run_sync(upgrade)
+            await conn.run_sync(assert_current)
+            first, second = [str(uuid4()) for _ in range(2)]
+            for workspace in (first, second):
+                owner = str(uuid4())
+                await conn.execute(
+                    User.__table__.insert().values(
+                        id=owner, email=owner, password_hash="test"
+                    )
+                )
+                await conn.execute(
+                    Workspace.__table__.insert().values(
+                        id=workspace, owner_id=owner, data_dir=workspace
+                    )
+                )
+            for _ in range(2):
+                row_id = str(uuid4())
+                await conn.execute(
+                    Project.__table__.insert().values(
+                        workspace_id=first,
+                        id=row_id,
+                        name=row_id,
+                        memory_project_name=row_id,
+                        root_path=row_id,
+                    )
+                )
+            for workspace in (first, second):
+                row_id = str(uuid4())
+                await conn.execute(
+                    Project.__table__.insert().values(
+                        workspace_id=workspace,
+                        id=row_id,
+                        name=row_id,
+                        memory_project_name=row_id,
+                        root_path=row_id,
+                        directory_name="Work",
+                        directory_key="work",
+                    )
+                )
+            with self.assertRaises(IntegrityError):
+                async with conn.begin_nested():
+                    row_id = str(uuid4())
+                    await conn.execute(
+                        Project.__table__.insert().values(
+                            workspace_id=first,
+                            id=row_id,
+                            name=row_id,
+                            memory_project_name=row_id,
+                            root_path=row_id,
+                            directory_name="work",
+                            directory_key="work",
+                        )
+                    )
+            await conn.rollback()
+
+
 if __name__ == "__main__":
     unittest.main()

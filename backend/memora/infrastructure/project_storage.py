@@ -1,18 +1,499 @@
-"""Filesystem location rules for workspace-owned Projects."""
+"""Explicit filesystem path objects and safe directory operations."""
 
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import re
+from dataclasses import dataclass
 from pathlib import Path
+from uuid import UUID, uuid4
+
+from memora.domain.projects import directory_key as compute_directory_key
+from memora.domain.projects import validate_directory_name
+
+MAX_PATH_LENGTH = 2048
+_RAW_SEPARATOR = re.compile(r"[\\/]+")
 
 
-def project_directory(home: Path, project_id: str) -> Path:
-    """Return a generated project path constrained to its owning workspace."""
-    workspace_root = home.resolve()
-    managed_root = home / "projects"
-    if managed_root.is_symlink():
-        raise ValueError("项目存储目录不能是符号链接")
-    root = managed_root.resolve()
-    if not root.is_relative_to(workspace_root):
-        raise ValueError("项目存储目录必须位于所属工作区内")
-    candidate = (root / project_id).resolve()
-    if not candidate.is_relative_to(root):
-        raise ValueError("项目路径无效")
-    return candidate
+class StoragePathViolation(ValueError):
+    """A path escapes its authorized root or uses a link/Junction."""
+
+
+class StorageConflict(FileExistsError):
+    """The requested directory name is already occupied."""
+
+
+class ProjectDirectoryMissing(StoragePathViolation):
+    """A registered Project directory no longer exists."""
+
+
+def validate_path_length(path: Path) -> None:
+    if len(str(path)) > MAX_PATH_LENGTH:
+        raise StoragePathViolation("存储路径长度超出限制")
+
+
+def _absolute_path(value: str | Path, *, label: str) -> Path:
+    if not isinstance(value, (str, Path)) or not str(value):
+        raise StoragePathViolation(f"{label}必须为绝对路径")
+    text = str(value)
+    if "\x00" in text or "\n" in text or "\r" in text:
+        raise StoragePathViolation(f"{label}包含非法字符")
+    path = Path(text)
+    if not path.is_absolute():
+        raise StoragePathViolation(f"{label}必须为绝对路径")
+    if any(part in {".", ".."} for part in _RAW_SEPARATOR.split(text)[1:]):
+        raise StoragePathViolation(f"{label}不能包含相对路径段")
+    return path
+
+
+def _is_link(path: Path) -> bool:
+    try:
+        return path.is_symlink() or path.is_junction()
+    except OSError:
+        return True
+
+
+def _check_existing_chain(root: Path, target: Path) -> None:
+    """Reject links and non-directories before any resolve() call."""
+    validate_path_length(target)
+    root_text = os.path.normcase(os.path.normpath(str(root)))
+    target_text = os.path.normcase(os.path.normpath(str(target)))
+    if target_text == root_text:
+        if target.exists() and (not target.is_dir() or _is_link(target)):
+            raise StoragePathViolation("存储根目录无效")
+        return
+    try:
+        relative = target.relative_to(root)
+    except ValueError as error:
+        raise StoragePathViolation("路径必须位于授权存储根目录内") from error
+    if not relative.parts or any(part in {".", ".."} for part in relative.parts):
+        raise StoragePathViolation("路径包含非法片段")
+    current = root
+    if current.exists() and (not current.is_dir() or _is_link(current)):
+        raise StoragePathViolation("存储根目录无效")
+    for part in relative.parts:
+        current = current / part
+        if not current.exists():
+            break
+        if _is_link(current) or not current.is_dir():
+            raise StoragePathViolation("存储路径不能包含符号链接、联接点或文件")
+
+
+def _canonical_uuid(value: str, *, label: str) -> str:
+    try:
+        return str(UUID(str(value)))
+    except (ValueError, TypeError, AttributeError) as error:
+        raise StoragePathViolation(f"{label}无效") from error
+
+
+@dataclass(frozen=True)
+class UserStorage:
+    data_root: Path
+    owner_id: str
+
+    @classmethod
+    def for_owner(cls, data_root: str | Path, owner_id: str) -> UserStorage:
+        root = _absolute_path(data_root, label="数据根目录").resolve()
+        return cls(root, _canonical_uuid(owner_id, label="用户标识"))
+
+    @classmethod
+    def for_workspace(
+        cls, data_root: str | Path, owner_id: str, data_dir: str
+    ) -> UserStorage:
+        storage = cls.for_owner(data_root, owner_id)
+        raw = _absolute_path(data_dir, label="工作区目录")
+        expected = storage.home
+        if os.path.normcase(os.path.normpath(str(raw))) != os.path.normcase(
+            os.path.normpath(str(expected))
+        ):
+            raise StoragePathViolation("工作区目录与所属用户不一致")
+        _check_existing_chain(storage.data_root, raw)
+        if raw.exists() and (raw.resolve() != expected.resolve()):
+            raise StoragePathViolation("工作区目录指向了其他位置")
+        return storage
+
+    @property
+    def users_dir(self) -> Path:
+        return self.data_root / "users"
+
+    @property
+    def home(self) -> Path:
+        return self.users_dir / self.owner_id
+
+    @property
+    def config_dir(self) -> Path:
+        return self.home / "config"
+
+    @property
+    def basic_memory_dir(self) -> Path:
+        return self.config_dir / "basic-memory"
+
+    @property
+    def config_file(self) -> Path:
+        return self.basic_memory_dir / "config.json"
+
+    @property
+    def database(self) -> Path:
+        return self.basic_memory_dir / "memory.db"
+
+    @property
+    def memora_dir(self) -> Path:
+        return self.config_dir / "memora"
+
+    @property
+    def history_root(self) -> Path:
+        return self.memora_dir / "history"
+
+    def history_dir(self, project_id: str) -> Path:
+        return self.history_root / _canonical_uuid(project_id, label="项目标识")
+
+    @property
+    def logs_dir(self) -> Path:
+        return self.memora_dir / "logs"
+
+    @property
+    def log_file(self) -> Path:
+        return self.logs_dir / "basic-memory-api.log"
+
+    @property
+    def runtime_dir(self) -> Path:
+        return self.memora_dir / "runtime"
+
+    @property
+    def snapshot_file(self) -> Path:
+        return self.runtime_dir / "vector-job.json"
+
+    @property
+    def engine_start_dir(self) -> Path:
+        return self.basic_memory_dir
+
+    @property
+    def placeholder_dir(self) -> Path:
+        return self.basic_memory_dir / "empty"
+
+    @property
+    def project_root_dir(self) -> Path:
+        return self.home / "project"
+
+    def project_root(self, directory_name: str) -> Path:
+        name = validate_directory_name(directory_name)
+        path = self.project_root_dir / name
+        validate_path_length(path)
+        return path
+
+
+@dataclass(frozen=True)
+class SharedEngineStorage:
+    data_root: Path
+
+    @classmethod
+    def for_root(cls, data_root: str | Path) -> SharedEngineStorage:
+        root = _absolute_path(data_root, label="数据根目录").resolve()
+        storage = cls(root)
+        shared = storage.root
+        if shared.exists() and (not shared.is_dir() or _is_link(shared)):
+            raise StoragePathViolation("共享引擎目录无效")
+        return storage
+
+    @property
+    def root(self) -> Path:
+        return self.data_root / "shared-engine"
+
+    @property
+    def config_dir(self) -> Path:
+        return self.root / "config"
+
+    @property
+    def basic_memory_dir(self) -> Path:
+        """The shared engine keeps its Basic Memory state directly in config."""
+        return self.config_dir
+
+    @property
+    def config_file(self) -> Path:
+        return self.config_dir / "config.json"
+
+    @property
+    def database(self) -> Path:
+        return self.config_dir / "memory.db"
+
+    @property
+    def main_root(self) -> Path:
+        return self.root / "notes"
+
+    @property
+    def logs_dir(self) -> Path:
+        return self.root / "logs"
+
+    @property
+    def log_file(self) -> Path:
+        return self.logs_dir / "basic-memory-api.log"
+
+    @property
+    def runtime_dir(self) -> Path:
+        return self.root / "runtime"
+
+    @property
+    def snapshot_file(self) -> Path:
+        return self.runtime_dir / "vector-job.json"
+
+    @property
+    def active_marker(self) -> Path:
+        """Deployment marker recording that the shared engine last served users."""
+        return self.root / "active"
+
+    @property
+    def engine_start_dir(self) -> Path:
+        return self.config_dir
+
+    @property
+    def placeholder_dir(self) -> Path:
+        return self.config_dir / "empty"
+
+
+def _create_chain(path: Path, root: Path) -> None:
+    """Create missing levels one by one so every new directory is validated."""
+    if not root.is_dir() or _is_link(root):
+        raise StoragePathViolation("存储根目录无效")
+    current = root
+    for part in path.relative_to(root).parts:
+        current = current / part
+        if current.exists():
+            continue
+        try:
+            current.mkdir(parents=False, exist_ok=False)
+        except FileExistsError:
+            continue  # A concurrent creator won; the caller re-validates the chain.
+        if os.name != "nt":
+            current.chmod(0o700)
+
+
+def _ensure_directory(path: Path, root: Path, *, create: bool = True) -> Path:
+    _check_existing_chain(root, path)
+    if path.exists():
+        if _is_link(path) or not path.is_dir():
+            raise StoragePathViolation("存储目录无效")
+        return path
+    if not create:
+        raise ProjectDirectoryMissing("项目目录不存在")
+    _create_chain(path, root)
+    _check_existing_chain(root, path)
+    if _is_link(path) or not path.is_dir():
+        raise StoragePathViolation("存储目录无效")
+    return path
+
+
+def ensure_user_layout(storage: UserStorage) -> None:
+    """Create only the managed configuration tree and the project container."""
+    root = storage.data_root
+    _ensure_directory(storage.users_dir, root)
+    if not storage.home.exists():
+        try:
+            storage.home.mkdir()
+        except FileExistsError:
+            pass  # A concurrent creator won the race; validation below decides.
+        else:
+            if os.name != "nt":
+                storage.home.chmod(0o700)
+    _check_existing_chain(root, storage.home)
+    if not storage.home.is_dir() or _is_link(storage.home):
+        raise StoragePathViolation("用户目录无效")
+    unexpected = {item.name for item in storage.home.iterdir()} - {
+        "config",
+        "project",
+    }
+    if unexpected:
+        raise StoragePathViolation("用户目录包含未管理的条目")
+    for directory in (
+        storage.config_dir,
+        storage.basic_memory_dir,
+        storage.memora_dir,
+        storage.history_root,
+        storage.logs_dir,
+        storage.runtime_dir,
+        storage.project_root_dir,
+    ):
+        _ensure_directory(directory, root)
+
+
+def ensure_shared_layout(storage: SharedEngineStorage) -> None:
+    root = storage.data_root
+    _ensure_directory(storage.root, root)
+    for directory in (storage.config_dir, storage.main_root):
+        _ensure_directory(directory, root)
+
+
+def ensure_managed_directory(
+    storage: UserStorage | SharedEngineStorage, path: Path
+) -> Path:
+    """Create or verify one managed directory below an explicit storage root."""
+    return _ensure_directory(path, storage.data_root)
+
+
+def _check_managed_file(path: Path, root: Path) -> None:
+    """Reject a managed file that is a link or not a regular file."""
+    _check_existing_chain(root, path.parent)
+    if (path.exists() or _is_link(path)) and (_is_link(path) or not path.is_file()):
+        raise StoragePathViolation("存储文件无效")
+
+
+def prepare_engine_paths(storage: UserStorage | SharedEngineStorage) -> None:
+    """Create the runtime-owned directories an engine process needs, safely."""
+    for directory in (
+        storage.logs_dir,
+        storage.runtime_dir,
+        storage.placeholder_dir,
+    ):
+        _ensure_directory(directory, storage.data_root)
+    _check_managed_file(storage.log_file, storage.data_root)
+
+
+def unmanaged_project_directories(
+    storage: UserStorage, registered: set[str]
+) -> list[str]:
+    """Report entries under the Project container that no Project row claims.
+
+    Reporting is strictly read-only: leftovers from a crash are surfaced so an
+    operator can decide, never claimed or removed automatically.
+    """
+    base = storage.project_root_dir
+    _check_existing_chain(storage.data_root, base)
+    if not base.exists():
+        return []
+    if _is_link(base) or not base.is_dir():
+        raise StoragePathViolation("项目目录无效")
+    return sorted(
+        entry.name for entry in base.iterdir() if entry.name not in registered
+    )
+
+
+def create_project_directory(storage: UserStorage, directory_name: str) -> Path:
+    """Create a new Project directory exclusively, never claiming an existing one."""
+    name = validate_directory_name(directory_name)
+    key = compute_directory_key(name)
+    target = storage.project_root(name)
+    _check_existing_chain(storage.data_root, target)
+    ensure_user_layout(storage)
+    if target.exists() or _is_link(target):
+        raise StorageConflict("项目目录已存在")
+    try:
+        entries = list(storage.project_root_dir.iterdir())
+    except OSError as error:
+        raise StorageConflict("无法检查项目目录占用") from error
+    if any(compute_directory_key(entry.name) == key for entry in entries):
+        raise StorageConflict("项目目录名已被占用")
+    try:
+        target.mkdir(exist_ok=False)
+    except FileExistsError as error:
+        raise StorageConflict("项目目录已存在") from error
+    try:
+        _check_existing_chain(storage.data_root, target)
+        if target.resolve() != storage.project_root_dir.resolve() / name:
+            raise StoragePathViolation("项目路径解析异常")
+        if os.name != "nt":
+            target.chmod(0o700)
+    except Exception:
+        with contextlib.suppress(OSError):
+            target.rmdir()
+        raise
+    return target
+
+
+def _initial_project_marker(storage: UserStorage) -> Path:
+    """A private record proving the platform created the first project directory."""
+    return storage.runtime_dir / "initial-project.json"
+
+
+def ensure_initial_project_directory(storage: UserStorage, directory_name: str) -> Path:
+    """Create the platform's own first project directory, resuming a retry.
+
+    Only the installation path uses this: a user created project always goes
+    through :func:`create_project_directory`, which never adopts an existing
+    directory. Here a directory left by an interrupted installation is
+    resumed, but only when the platform's own marker proves it created it, so
+    a pre-existing empty directory is never silently claimed.
+    """
+    name = validate_directory_name(directory_name)
+    target = storage.project_root(name)
+    _check_existing_chain(storage.data_root, target)
+    ensure_user_layout(storage)
+    marker = _initial_project_marker(storage)
+    owned = False
+    if marker.exists():
+        if _is_link(marker) or not marker.is_file():
+            raise StoragePathViolation("初始化标记无效")
+        try:
+            owned = json.loads(marker.read_text("utf-8")).get("directory") == name
+        except (OSError, ValueError):
+            raise StoragePathViolation("初始化标记无效") from None
+    if target.exists():
+        if _is_link(target) or not target.is_dir():
+            raise StoragePathViolation("项目目录无效")
+        if not owned:
+            # Nothing proves this directory belongs to this installation.
+            raise StorageConflict("项目目录已存在")
+        if any(target.iterdir()):
+            raise StorageConflict("项目目录已存在")
+        return target
+    try:
+        target.mkdir(exist_ok=False)
+    except FileExistsError as error:
+        raise StorageConflict("项目目录已存在") from error
+    # The marker is written only after the directory exists, so a leftover
+    # created by someone else can never be adopted by a retried installation.
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    temporary = marker.with_name(f"{marker.name}.{uuid4().hex}.tmp")
+    try:
+        temporary.write_text(
+            json.dumps({"directory": name}, ensure_ascii=False), encoding="utf-8"
+        )
+        if os.name != "nt":
+            temporary.chmod(0o600)
+        temporary.replace(marker)
+    finally:
+        temporary.unlink(missing_ok=True)
+    if os.name != "nt":
+        target.chmod(0o700)
+    return target
+
+
+def resolve_project_root(
+    storage: UserStorage,
+    *,
+    project_id: str,
+    directory_name: str,
+    directory_key: str,
+    root_path: str,
+) -> Path:
+    """Verify persisted directory fields and return an existing safe Project root."""
+    _canonical_uuid(project_id, label="项目标识")
+    name = validate_directory_name(directory_name)
+    if not isinstance(directory_key, str) or directory_key != compute_directory_key(
+        name
+    ):
+        raise StoragePathViolation("项目目录键与目录名不一致")
+    expected = storage.project_root(name)
+    raw = _absolute_path(root_path, label="项目根目录")
+    if raw.name != name:
+        raise StoragePathViolation("项目根目录名称与目录字段不一致")
+    expected_parent = os.path.normcase(os.path.normpath(str(storage.project_root_dir)))
+    raw_parent = os.path.normcase(os.path.normpath(str(raw.parent)))
+    if raw_parent != expected_parent:
+        raise StoragePathViolation("项目根目录不属于该用户的项目目录")
+    _check_existing_chain(storage.data_root, raw)
+    if not raw.exists():
+        raise ProjectDirectoryMissing("项目目录不存在")
+    if _is_link(raw) or not raw.is_dir():
+        raise StoragePathViolation("项目目录不能是符号链接、联接点或文件")
+    # Compare the recorded path with the derived one *before* resolving: two
+    # resolved paths would agree even when the recorded directory is a
+    # replacement that points somewhere else.
+    if os.path.normcase(os.path.normpath(str(raw))) != os.path.normcase(
+        os.path.normpath(str(expected))
+    ):
+        raise StoragePathViolation("项目根目录与目录字段不一致")
+    resolved = raw.resolve()
+    if os.path.normcase(str(resolved)) != os.path.normcase(str(expected.resolve())):
+        raise StoragePathViolation("项目目录解析到未授权位置")
+    return resolved

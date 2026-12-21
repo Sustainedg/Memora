@@ -13,14 +13,42 @@ from memora.application.projects import (
     ProjectPathViolation,
     ProjectRegistryUnavailable,
     ProjectService,
+    ProjectStorageMissing,
 )
 from memora.auth import user_workspace
 from memora.infrastructure.db.models import Project, User, Workspace
 from memora.infrastructure.db.session import DATA_ROOT, sessions
-from memora.manager import ensure_api_server
+from memora.manager import ensure_api_server, set_publisher
 
 projects = ProjectService(sessions, DATA_ROOT, ensure_api_server)
 agents = AgentService(sessions, projects)
+
+
+async def publish_before_start(storage: object) -> bool:
+    """Republish the authorized project map for the storage about to start.
+
+    The result decides whether an engine process may start at all, so a failed
+    publication refuses the start instead of scanning a stale configuration.
+    """
+    from memora.infrastructure.project_storage import (
+        SharedEngineStorage,
+        UserStorage,
+    )
+
+    if isinstance(storage, SharedEngineStorage):
+        # The shared engine serves every owner.
+        return await projects._publish_all(
+            await projects.maintenance_workspaces(), shared=True
+        )
+    if not isinstance(storage, UserStorage):
+        return True
+    for workspace in await projects.maintenance_workspaces():
+        if projects.user_storage(workspace) == storage:
+            return await projects._publish_all([workspace], shared=False)
+    return True
+
+
+set_publisher(publish_before_start)
 
 
 class Action(StrEnum):
@@ -70,6 +98,8 @@ async def project_root(workspace: Workspace, project: Project) -> Path:
     """Return the service-validated filesystem root for the authorized Project."""
     try:
         return await projects.project_root(workspace, project)
+    except ProjectStorageMissing as error:
+        raise HTTPException(409, "Original project directory is missing") from error
     except ProjectPathViolation as error:
         raise HTTPException(
             500, "Project storage is outside its owning workspace"

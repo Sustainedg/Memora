@@ -107,6 +107,9 @@ class Project(Base):
             "workspace_id", "memory_project_id", name="uq_project_workspace_memory_id"
         ),
         UniqueConstraint("root_path", name="uq_project_root_path"),
+        UniqueConstraint(
+            "workspace_id", "directory_key", name="uq_project_workspace_directory_key"
+        ),
     )
 
     id: Mapped[str] = mapped_column(
@@ -118,6 +121,8 @@ class Project(Base):
     name: Mapped[str] = mapped_column(String(128))
     memory_project_name: Mapped[str] = mapped_column(String(128))
     root_path: Mapped[str] = mapped_column(String(2048))
+    directory_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    directory_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
     memory_project_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     is_default: Mapped[bool] = mapped_column(
         Boolean,

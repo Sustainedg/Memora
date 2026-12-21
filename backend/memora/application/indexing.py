@@ -18,11 +18,18 @@ from memora.infrastructure.config import workspace_configs
 from memora.infrastructure.db.models import Workspace
 from memora.infrastructure.index_jobs import IndexJob, _last, _save
 from memora.infrastructure.notes.views import workspace_summary
+from memora.infrastructure.project_storage import (
+    SharedEngineStorage,
+    UserStorage,
+)
 from memora.infrastructure.runtime.layout import (
     SharedEngine,
     shared_engine,
     shared_name,
+    workspace_storage,
 )
+
+ScopeStorage = UserStorage | SharedEngineStorage
 
 IndexScope = Workspace | SharedEngine
 
@@ -68,16 +75,21 @@ class IndexService:
         self.unsaved: dict[str, IndexJob] = {}
         self.registry = asyncio.create_task(self._retry_registry())
 
+    def storage(self, workspace: IndexScope) -> ScopeStorage:
+        """The storage that owns the engine serving this scope right now."""
+        return workspace_storage(self.root, workspace)
+
     async def _retry_registry(self) -> None:
         while True:
             await asyncio.sleep(5)
             try:
                 if shared_engine():
-                    home = self.root / "shared-engine"
-                    if not manager.runtime_active(home) and not manager.index_claimed(
-                        home
+                    storage = SharedEngineStorage.for_root(self.root)
+                    key = storage.engine_start_dir
+                    if not manager.runtime_active(key) and not manager.index_claimed(
+                        key
                     ):
-                        await manager.ensure_api_server(home, self.root)
+                        await manager.ensure_api_server(storage, self.root)
                 await self.projects.sync_active()
             except (SQLAlchemyError, OSError, ValueError):
                 await asyncio.sleep(25)
@@ -96,23 +108,27 @@ class IndexService:
 
     async def current(self, workspace: IndexScope) -> IndexJob | None:
         async with self.lock(workspace):
-            home = Path(workspace.data_dir)
+            storage = self.storage(workspace)
             if workspace.id in self.unsaved:
                 return self.unsaved[workspace.id]
-            return await asyncio.to_thread(_last, home, self.busy(workspace))
+            return await asyncio.to_thread(
+                _last, storage.snapshot_file, storage.data_root, self.busy(workspace)
+            )
 
     async def test(
         self, workspace: IndexScope, changes: dict[str, object], remove: tuple[str, ...]
     ) -> None:
-        home = Path(workspace.data_dir)
-        if not manager.claim_index(home):
+        storage = self.storage(workspace)
+        key = storage.engine_start_dir
+        if not manager.claim_index(key):
             raise IndexBusy
         try:
             await self.embedding.check(
-                home, _candidate(await workspace_configs.read(home), changes, remove)
+                storage,
+                _candidate(await workspace_configs.read(storage), changes, remove),
             )
         finally:
-            manager.release_index(home)
+            manager.release_index(key)
 
     async def save_settings(
         self,
@@ -121,11 +137,12 @@ class IndexService:
         remove: tuple[str, ...],
         rebuild: bool,
     ) -> IndexJob | None:
-        home = Path(workspace.data_dir)
+        storage = self.storage(workspace)
+        key = storage.engine_start_dir
         async with self.lock(workspace):
-            if self.busy(workspace) or manager.index_claimed(home):
+            if self.busy(workspace) or manager.index_claimed(key):
                 raise IndexBusy
-            config = await workspace_configs.read(home)
+            config = await workspace_configs.read(storage)
             if (
                 config.get("reranker_api_key")
                 and "reranker_api_base" in changes
@@ -141,7 +158,7 @@ class IndexService:
                 if (
                     isinstance(workspace, SharedEngine)
                     or config.get("database_backend") == "postgres"
-                    or await asyncio.to_thread((home / "config" / "memory.db").exists)
+                    or await asyncio.to_thread(storage.database.exists)
                 ):
                     raise IndexBusy("请确认验证并重建工作区向量")
             async with (
@@ -152,7 +169,7 @@ class IndexService:
                 ),
                 self.projects.lock(workspace),
             ):
-                await workspace_configs.update(home, changes, remove_keys=remove)
+                await workspace_configs.update(storage, changes, remove_keys=remove)
             return None
 
     async def submit(self, workspace: IndexScope, full: bool) -> IndexJob:
@@ -172,13 +189,14 @@ class IndexService:
         *,
         restart: bool = False,
     ) -> IndexJob:
-        home = Path(workspace.data_dir)
-        if self.busy(workspace) or not manager.claim_index(home):
+        storage = self.storage(workspace)
+        key = storage.engine_start_dir
+        if self.busy(workspace) or not manager.claim_index(key):
             raise IndexBusy
 
         def finished(_: asyncio.Task[None]) -> None:
             self.tasks.pop(workspace.id, None)
-            manager.release_index(home)
+            manager.release_index(key)
 
         try:
             job = IndexJob(
@@ -186,7 +204,9 @@ class IndexService:
                 operation="restart" if restart else "index",
                 stage="restart" if restart else "check",
             )
-            await asyncio.to_thread(_save, home, job)
+            await asyncio.to_thread(
+                _save, storage.snapshot_file, job, storage.data_root
+            )
             self.unsaved.pop(workspace.id, None)
             task = asyncio.create_task(
                 self._run(workspace, job.model_copy(), changes, remove)
@@ -196,7 +216,7 @@ class IndexService:
             return job
         finally:
             if not self.busy(workspace):
-                manager.release_index(home)
+                manager.release_index(key)
 
     async def _run(
         self,
@@ -205,7 +225,8 @@ class IndexService:
         changes: dict[str, object] | None,
         remove: tuple[str, ...],
     ) -> None:
-        home = Path(workspace.data_dir)
+        storage = self.storage(workspace)
+        key = storage.engine_start_dir
         restore = False
         try:
             async with (
@@ -219,30 +240,34 @@ class IndexService:
                     ):
                         raise EmbeddingRuntimeUnavailable
                     async with asyncio.timeout(120):
-                        async with manager.index_maintenance(home):
+                        async with manager.index_maintenance(key):
                             pass
-                        if not (await manager.ensure_api_server(home, self.root)).get(
-                            "running"
-                        ):
+                        if not (
+                            await manager.ensure_api_server(storage, self.root)
+                        ).get("running"):
                             raise RuntimeError("Restart failed")
                     job.status = "succeeded"
                     return
-                config = await workspace_configs.read(home)
+                config = await workspace_configs.read(storage)
                 await self.embedding.check(
-                    home, _candidate(config, changes or {}, remove)
+                    storage, _candidate(config, changes or {}, remove)
                 )
                 if changes:
                     job.stage = "configure"
-                    await asyncio.to_thread(_save, home, job)
+                    await asyncio.to_thread(
+                        _save, storage.snapshot_file, job, storage.data_root
+                    )
                     async with self.projects.lock(workspace):
-                        restore = manager.runtime_active(home)
-                        async with manager.index_maintenance(home):
+                        restore = manager.runtime_active(key)
+                        async with manager.index_maintenance(key):
                             await workspace_configs.update(
-                                home, changes, remove_keys=remove
+                                storage, changes, remove_keys=remove
                             )
                             job.settings_applied = True
                 job.stage = "registry"
-                await asyncio.to_thread(_save, home, job)
+                await asyncio.to_thread(
+                    _save, storage.snapshot_file, job, storage.data_root
+                )
                 shared = isinstance(workspace, SharedEngine)
                 tenants = (
                     await self.projects.maintenance_workspaces()
@@ -257,7 +282,7 @@ class IndexService:
                     batches.append((tenant, projects))
                     job.total += len(projects)
                 restore = True
-                async with manager.index_maintenance(home):
+                async with manager.index_maintenance(key):
                     for tenant, projects in batches:
                         async with self.projects.lock(tenant):
                             if shared and {
@@ -284,31 +309,39 @@ class IndexService:
                                 ):
                                     raise RuntimeError("Unconfirmed project")
                                 job.stage = "index"
-                                await asyncio.to_thread(_save, home, job)
+                                await asyncio.to_thread(
+                                    _save, storage.snapshot_file, job, storage.data_root
+                                )
                                 await self.embedding.rebuild(
-                                    home,
+                                    storage,
                                     shared_name(project.id)
                                     if shared
                                     else project.memory_project_name,
                                     job.full,
                                 )
                                 job.stage = "verify"
-                                await asyncio.to_thread(_save, home, job)
+                                await asyncio.to_thread(
+                                    _save, storage.snapshot_file, job, storage.data_root
+                                )
                                 summary = await workspace_summary(
-                                    home,
+                                    storage,
                                     root,
                                     project.memory_project_id,
                                     include_previews=False,
                                 )
                                 vectors = summary["vectors"]
+                                if not vectors["available"]:
+                                    raise RuntimeError("Unconfirmed project")
                                 if vectors["pending"] or (
                                     summary["notes"] and not vectors["total"]
                                 ):
                                     raise RuntimeError("Incomplete index")
                                 job.completed += 1
                 job.stage = "restart"
-                await asyncio.to_thread(_save, home, job)
-                if not (await manager.ensure_api_server(home, self.root)).get(
+                await asyncio.to_thread(
+                    _save, storage.snapshot_file, job, storage.data_root
+                )
+                if not (await manager.ensure_api_server(storage, self.root)).get(
                     "running"
                 ):
                     raise RuntimeError("Restart failed")
@@ -328,10 +361,10 @@ class IndexService:
                 job.error = "storage"
             else:
                 job.error = job.stage + "_failed"
-            if restore and not manager.runtime_active(home):
+            if restore and not manager.runtime_active(key):
                 try:
                     runtime = await asyncio.wait_for(
-                        manager.ensure_api_server(home, self.root), 60
+                        manager.ensure_api_server(storage, self.root), 60
                     )
                     job.recovery_failed = not runtime.get("running")
                 except (TimeoutError, OSError, RuntimeError):
@@ -339,7 +372,9 @@ class IndexService:
         finally:
             job.finished_at = datetime.now(UTC)
             try:
-                await asyncio.to_thread(_save, home, job)
+                await asyncio.to_thread(
+                    _save, storage.snapshot_file, job, storage.data_root
+                )
             except OSError:
                 job.status = "failed"
                 job.error = "storage"

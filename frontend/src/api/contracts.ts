@@ -21,12 +21,19 @@ export type Project = {
   visibility: string;
 };
 
+export type VectorCounts = {
+  total: number | null;
+  ready: number | null;
+  pending: number | null;
+  available: boolean;
+};
+
 export type DashboardSummary = {
   sync_pending: boolean;
   previews: { path: string; preview: string; modified: number }[];
   notes: number;
   storage_bytes: number;
-  vectors: { total: number; ready: number; pending: number };
+  vectors: VectorCounts;
   runtime: { running: boolean; reason?: string };
   project: Project;
   api_base: string;

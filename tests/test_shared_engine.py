@@ -63,6 +63,7 @@ def scenario(phase: str) -> None:
         DATA_ROOT,
         upgrade_database,
     )
+    from memora.infrastructure.project_storage import SharedEngineStorage
     from memora.infrastructure.runtime.packages import runtime_python
 
     live = os.getenv("MEMORA_TEST_RUNTIME_ROOT")
@@ -290,7 +291,8 @@ def scenario(phase: str) -> None:
                 client.post(base + "/sync", headers=headers).json()["synced"]
             )
             check.assertEqual(
-                list(manager._api_processes), [DATA_ROOT / "shared-engine"]
+                list(manager._api_processes),
+                [SharedEngineStorage.for_root(DATA_ROOT).engine_start_dir],
             )
         for (headers, pid), name, other in zip(
             users, ("alphaonly", "betaonly"), ("betaonly", "alphaonly"), strict=True
@@ -347,6 +349,20 @@ def scenario(phase: str) -> None:
         verify_agents(client, owner, member, DATA_ROOT)
 
 
+def project_directory(root: Path, project_id: str) -> Path:
+    """Read the persisted, independently stored directory for one Project."""
+    import sqlite3
+    from uuid import UUID
+
+    with sqlite3.connect(root / "platform.db") as database:
+        row = database.execute(
+            "SELECT root_path FROM project WHERE id = ?", (UUID(project_id).hex,)
+        ).fetchone()
+    if row is None:
+        raise AssertionError(f"Missing project row: {project_id}")
+    return Path(row[0])
+
+
 def verify_agents(
     client, owner: dict[str, str], member: dict[str, str], root: Path
 ) -> None:
@@ -373,7 +389,7 @@ def verify_agents(
             ).status_code,
             201,
         )
-        directory = next((root / "users").glob(f"*/projects/{pid}"))
+        directory = project_directory(root, pid)
         (directory / "test.pdf").write_bytes(name.encode())
     for (auth, pid, name), (_, foreign, other) in zip(
         agents, reversed(agents), strict=True

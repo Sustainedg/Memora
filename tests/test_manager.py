@@ -1,11 +1,14 @@
 """Tests for deployment-wide runtime configuration."""
 
 import os
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from uuid import uuid4
 
 from memora import manager
+from memora.infrastructure.project_storage import UserStorage, ensure_user_layout
 
 
 class RuntimeConfigurationTests(unittest.TestCase):
@@ -39,21 +42,32 @@ class RuntimeConfigurationTests(unittest.TestCase):
     def test_workspace_process_drops_host_credentials_and_database_overrides(
         self,
     ) -> None:
-        with patch.dict(
-            os.environ,
-            {
-                "OPENAI_API_KEY": "host-secret",
-                "BASIC_MEMORY_DATABASE_URL": "postgresql://shared",
-                "MEMORA_SECRET_KEY": "platform-secret",
-            },
-        ):
-            environment = manager.workspace_environment(Path("/private/workspace"))
-        self.assertNotIn("OPENAI_API_KEY", environment)
-        self.assertNotIn("BASIC_MEMORY_DATABASE_URL", environment)
-        self.assertNotIn("MEMORA_SECRET_KEY", environment)
-        self.assertEqual(
-            environment["BASIC_MEMORY_HOME"], str(Path("/private/workspace") / "notes")
-        )
+        with tempfile.TemporaryDirectory() as temporary:
+            storage = UserStorage.for_owner(Path(temporary), str(uuid4()))
+            ensure_user_layout(storage)
+            with patch.dict(
+                os.environ,
+                {
+                    "OPENAI_API_KEY": "host-secret",
+                    "BASIC_MEMORY_DATABASE_URL": "postgresql://shared",
+                    "MEMORA_SECRET_KEY": "platform-secret",
+                },
+            ):
+                environment = manager.workspace_environment(storage)
+            self.assertNotIn("OPENAI_API_KEY", environment)
+            self.assertNotIn("BASIC_MEMORY_DATABASE_URL", environment)
+            self.assertNotIn("MEMORA_SECRET_KEY", environment)
+            self.assertEqual(
+                environment["BASIC_MEMORY_CONFIG_DIR"], str(storage.basic_memory_dir)
+            )
+            self.assertEqual(
+                environment["BASIC_MEMORY_HOME"], str(storage.placeholder_dir)
+            )
+            self.assertNotEqual(storage.placeholder_dir, storage.project_root_dir)
+            self.assertEqual(
+                storage.config_file,
+                storage.basic_memory_dir / "config.json",
+            )
 
 
 if __name__ == "__main__":

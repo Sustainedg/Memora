@@ -3,15 +3,17 @@
 import asyncio
 import os
 import subprocess
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Protocol
 
 import httpx
 from sqlalchemy.engine import make_url
 
 from memora.infrastructure.deployment import data_root as resolve_data_root
 from memora.infrastructure.deployment import load_config
+from memora.infrastructure.project_storage import prepare_engine_paths
 from memora.infrastructure.runtime.packages import (
     InstallError,
     Progress,
@@ -20,6 +22,18 @@ from memora.infrastructure.runtime.packages import (
     runtime_python,
 )
 
+
+class RuntimeStorage(Protocol):
+    config_dir: Path
+    basic_memory_dir: Path
+    engine_start_dir: Path
+    log_file: Path
+    logs_dir: Path
+    placeholder_dir: Path
+    runtime_dir: Path
+    data_root: Path
+
+
 _api_processes: dict[Path, asyncio.subprocess.Process] = {}
 _ports: dict[Path, int] = {}
 _api_locks: dict[Path, asyncio.Lock] = {}
@@ -27,6 +41,17 @@ _install_lock = asyncio.Lock()
 _maintenance: set[Path] = set()
 _index_users: set[Path] = set()
 _install_requested = False
+
+#: Republishes the authorized project map before any engine process starts.
+_publisher: Callable[[RuntimeStorage], Awaitable[bool]] | None = None
+
+
+def set_publisher(
+    publisher: Callable[[RuntimeStorage], Awaitable[bool]] | None,
+) -> None:
+    """Install the publication step that runs before every engine start."""
+    global _publisher
+    _publisher = publisher
 
 
 def claim_install() -> bool:
@@ -78,19 +103,25 @@ def runtime_active(home: Path) -> bool:
 
 @asynccontextmanager
 async def index_maintenance(home: Path) -> AsyncIterator[None]:
-    """Keep a single workspace offline while the CLI owns its index."""
-    async with _api_locks.setdefault(home, asyncio.Lock()):
-        if _install_lock.locked() or home in _maintenance:
+    """Keep a single workspace offline while the CLI owns its index.
+
+    ``home`` is either a storage object or the already resolved engine start
+    directory. Every engine entry point keys its state by ``engine_start_dir``,
+    so this lock must use the same key or the exclusion silently stops working.
+    """
+    key = getattr(home, "engine_start_dir", home)
+    async with _api_locks.setdefault(key, asyncio.Lock()):
+        if _install_lock.locked() or key in _maintenance:
             raise RuntimeError("Runtime busy")
-        _maintenance.add(home)
+        _maintenance.add(key)
         try:
-            process = _api_processes.pop(home, None)
-            _ports.pop(home, None)
+            process = _api_processes.pop(key, None)
+            _ports.pop(key, None)
             if process and process.returncode is None:
                 await terminate_process(process)
             yield
         finally:
-            _maintenance.discard(home)
+            _maintenance.discard(key)
 
 
 def _postgres_url() -> str | None:
@@ -144,7 +175,7 @@ async def provision_workspace_database(workspace_id: str) -> dict[str, str]:
     return settings
 
 
-def workspace_environment(home: Path) -> dict[str, str]:
+def workspace_environment(storage: RuntimeStorage) -> dict[str, str]:
     """Build an isolated Basic Memory environment without host per-user overrides."""
     environment = os.environ.copy()
     for key in tuple(environment):
@@ -154,8 +185,8 @@ def workspace_environment(home: Path) -> dict[str, str]:
             "FASTEMBED_CACHE_PATH",
         }:
             environment.pop(key)
-    environment["BASIC_MEMORY_CONFIG_DIR"] = str(home / "config")
-    environment["BASIC_MEMORY_HOME"] = str(home / "notes")
+    environment["BASIC_MEMORY_CONFIG_DIR"] = str(storage.basic_memory_dir)
+    environment["BASIC_MEMORY_HOME"] = str(storage.placeholder_dir)
     return environment
 
 
@@ -181,40 +212,56 @@ def _installing() -> dict[str, object]:
     return {"running": False, "installing": True, "reason": "Installation in progress"}
 
 
-async def ensure_api_server(home: Path, data_root: Path) -> dict[str, object]:
+async def ensure_api_server(
+    storage: RuntimeStorage, data_root: Path
+) -> dict[str, object]:
     """Start this workspace's private Basic Memory HTTP API on loopback."""
-    if home in _maintenance:
+    key = storage.engine_start_dir
+    if key in _maintenance:
         return {"running": False, "reason": "Index maintenance"}
     if _install_lock.locked():
         return _installing()
-    async with _api_locks.setdefault(home, asyncio.Lock()):
-        return await _ensure_api_server(home, data_root)
+    async with _api_locks.setdefault(key, asyncio.Lock()):
+        return await _ensure_api_server(storage, data_root)
 
 
-async def _ensure_api_server(home: Path, data_root: Path) -> dict[str, object]:
+async def _ensure_api_server(
+    storage: RuntimeStorage, data_root: Path
+) -> dict[str, object]:
     """Perform the start-or-check work while the workspace lock is held."""
+    key = storage.engine_start_dir
     if _install_lock.locked():
         return _installing()
     python = runtime_python(data_root)
     if not python.exists():
         return {"running": False, "reason": "Basic Memory is not installed"}
-    process = _api_processes.get(home)
-    if process is None or process.returncode is not None or home not in _ports:
+    process = _api_processes.get(key)
+    if process is None or process.returncode is not None or key not in _ports:
         async with _install_lock:
-            with (home / "basic-memory-api.log").open("ab") as log:
+            # Every engine process is started here, so the authorized project
+            # map is republished at the only point that can spawn one. A failed
+            # publication refuses the start instead of scanning stale paths.
+            publisher = _publisher
+            if publisher is not None and not await publisher(storage):
+                return {
+                    "running": False,
+                    "reason": "Project registry could not be published",
+                }
+            await asyncio.to_thread(prepare_engine_paths, storage)
+            with storage.log_file.open("ab") as log:
                 process = await asyncio.create_subprocess_exec(
                     str(python),
                     str(Path(__file__).with_name("runtime_server.py")),
                     stdout=asyncio.subprocess.PIPE,
                     stderr=log,
-                    env=workspace_environment(home),
+                    env=workspace_environment(storage),
                     creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
                     start_new_session=os.name != "nt",
                 )
-            _api_processes[home] = process
+            _api_processes[key] = process
         assert process.stdout
         try:
-            _ports[home] = int(
+            _ports[key] = int(
                 await asyncio.wait_for(process.stdout.readline(), timeout=15)
             )
         except (ValueError, TimeoutError, asyncio.CancelledError) as error:
@@ -224,7 +271,7 @@ async def _ensure_api_server(home: Path, data_root: Path) -> dict[str, object]:
             if isinstance(error, asyncio.CancelledError):
                 raise
             return {"running": False, "reason": "Runtime failed to bind"}
-    url = f"http://127.0.0.1:{_ports[home]}"
+    url = f"http://127.0.0.1:{_ports[key]}"
     async with httpx.AsyncClient(timeout=1, trust_env=False) as client:
         for attempt in range(60):
             if process.returncode is not None:
@@ -241,8 +288,8 @@ async def _ensure_api_server(home: Path, data_root: Path) -> dict[str, object]:
                 and response.json().get("info", {}).get("title") == "Basic Memory API"
             ):
                 return {"running": True, "url": url}
-    process = _api_processes.pop(home, None)
-    _ports.pop(home, None)
+    process = _api_processes.pop(key, None)
+    _ports.pop(key, None)
     if process is not None and process.returncode is None:
         await terminate_process(process)
     return {
@@ -251,16 +298,17 @@ async def _ensure_api_server(home: Path, data_root: Path) -> dict[str, object]:
     }
 
 
-async def restart_workspace(home: Path, data_root: Path) -> bool:
+async def restart_workspace(storage: RuntimeStorage, data_root: Path) -> bool:
     """Reload this workspace's configuration without stopping other tenants."""
-    if _install_lock.locked() or home in _maintenance or home in _index_users:
+    key = storage.engine_start_dir
+    if _install_lock.locked() or key in _maintenance or key in _index_users:
         return False
-    async with _api_locks.setdefault(home, asyncio.Lock()):
-        process = _api_processes.pop(home, None)
-        _ports.pop(home, None)
+    async with _api_locks.setdefault(key, asyncio.Lock()):
+        process = _api_processes.pop(key, None)
+        _ports.pop(key, None)
         if process and process.returncode is None:
             await terminate_process(process)
-        runtime = await _ensure_api_server(home, data_root)
+        runtime = await _ensure_api_server(storage, data_root)
         return bool(runtime.get("running"))
 
 

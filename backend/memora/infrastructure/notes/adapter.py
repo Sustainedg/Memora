@@ -15,8 +15,8 @@ from memora.infrastructure.notes.filesystem import (
     markdown_files,
 )
 from memora.infrastructure.notes.views import (
+    _graph,
     safe_markdown_files,
-    workspace_graph,
 )
 
 
@@ -26,7 +26,7 @@ class BasicMemoryAdapter:
     history: Path
 
     async def graph(self) -> dict[str, list[dict[str, object]]]:
-        return await workspace_graph(self.root, self.root)
+        return await asyncio.to_thread(_graph, self.root)
 
     def previews(
         self, query: str = "", paths: list[str] | None = None
@@ -56,12 +56,19 @@ class BasicMemoryAdapter:
     async def indexed(
         self, url: str, external_id: str, query: str, mode: IndexMode
     ) -> list[dict[str, str]]:
-        rows = await _query(
-            f"{url}/v2/projects/{UUID(external_id)}/search/", query, mode
-        )
-        return await asyncio.to_thread(
-            self.previews, paths=[row["file_path"] for row in rows]
-        )
+        endpoint = f"{url}/v2/projects/{UUID(external_id)}/search/"
+        rows = await _query(endpoint, query, mode)
+        paths: list[str] = []
+        for row in rows:
+            # The single project route must answer with the same project it was
+            # asked about, so a stale mapping can not mix results.
+            if row.get("project_external_id") != external_id:
+                raise ValueError
+            internal = row.get("project_id")
+            if internal is not None and type(internal) is not int:
+                raise ValueError
+            paths.append(row["file_path"])
+        return await asyncio.to_thread(self.previews, paths=paths)
 
 
 @dataclass(frozen=True)

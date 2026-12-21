@@ -6,14 +6,39 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+from uuid import uuid4
+
+from memora.infrastructure.project_storage import UserStorage, ensure_user_layout
+
+PROJECT_NAME = "个人知识库"
+
+
+def _workspace(data_root: Path, identifier: str) -> tuple[SimpleNamespace, UserStorage]:
+    storage = UserStorage.for_owner(data_root, str(uuid4()))
+    ensure_user_layout(storage)
+    return (
+        SimpleNamespace(
+            id=identifier,
+            owner_id=storage.owner_id,
+            data_dir=str(storage.home),
+        ),
+        storage,
+    )
 
 
 class IndexJobTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         from memora.application.indexing import IndexService
 
-        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.workspace = SimpleNamespace(id="one", data_dir=str(self.home))
+        self.data_root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.workspace, self.storage = _workspace(self.data_root, "one")
+        for target in (
+            "memora.application.indexing.shared_engine",
+            "memora.infrastructure.runtime.layout.shared_engine",
+        ):
+            patcher = patch(target, return_value=False)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.lock = asyncio.Lock()
         self.projects = SimpleNamespace(
             lock=lambda _: self.lock,
@@ -24,10 +49,12 @@ class IndexJobTests(unittest.IsolatedAsyncioTestCase):
                     SimpleNamespace(memory_project_id="id", memory_project_name="main")
                 ]
             ),
-            project_root=AsyncMock(return_value=self.home),
+            project_root=AsyncMock(
+                return_value=self.storage.project_root(PROJECT_NAME)
+            ),
             resolve_memory_id=AsyncMock(return_value="id"),
         )
-        self.service = IndexService(self.home, self.projects)
+        self.service = IndexService(self.data_root, self.projects)
         self.addAsyncCleanup(self.service.close)
 
     async def test_failure_restores_runtime_and_serializes_project_changes(self):
@@ -59,8 +86,10 @@ class IndexJobTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(entered.wait(), 3)
             self.assertTrue(self.lock.locked())
             with self.assertRaises(InstallationBusy):
-                await InstallationService(self.home).start("upgrade", None)
-            self.assertFalse(await manager.restart_workspace(self.home, self.home))
+                await InstallationService(self.data_root).start("upgrade", None)
+            self.assertFalse(
+                await manager.restart_workspace(self.storage, self.data_root)
+            )
             with self.assertRaises(IndexBusy):
                 await self.service.submit(self.workspace, False)
             resume.set()
@@ -77,9 +106,7 @@ class IndexJobTests(unittest.IsolatedAsyncioTestCase):
         from memora import manager
         from memora.application.indexing import IndexBusy
 
-        other = SimpleNamespace(
-            id="two", data_dir=self.enterContext(tempfile.TemporaryDirectory())
-        )
+        other, _ = _workspace(self.data_root, "two")
         gate = asyncio.Event()
 
         async def check(*args):
@@ -109,7 +136,8 @@ class IndexJobTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 (await self.service.current(self.workspace)).status, "interrupted"
             )
-            self.assertFalse((self.home / "config" / "config.json").exists())
+            self.assertFalse(self.storage.config_file.exists())
             self.assertNotIn(
-                "never-persist-in-job", (self.home / "vector-job.json").read_text()
+                "never-persist-in-job",
+                self.storage.snapshot_file.read_text(encoding="utf-8"),
             )

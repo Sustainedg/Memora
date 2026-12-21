@@ -4,7 +4,6 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import asdict, dataclass
-from pathlib import Path
 
 from memora.application.agents import AgentService
 from memora.application.projects import (
@@ -47,11 +46,12 @@ class AgentMemory:
             root = await self.agents.projects.project_root(workspace, project)
             if not await asyncio.to_thread(root.is_dir):
                 raise ProjectStorageMissing
+            history = self.agents.projects.user_storage(workspace).history_dir(
+                project.id
+            )
             result = "failed"
             try:
-                yield BasicMemoryAdapter(
-                    root, Path(workspace.data_dir) / "history" / project.id
-                )
+                yield BasicMemoryAdapter(root, history)
                 result = "success"
             finally:
                 if writing or project.visibility == "workspace_shared":

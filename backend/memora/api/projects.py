@@ -175,6 +175,9 @@ async def sync_registry(user: User = Depends(authenticated_user)) -> dict[str, b
     workspace = await user_workspace(user)
     try:
         return {"synced": await project_service.synchronize(workspace)}
+    except ProjectStorageMissing as error:
+        # The workspace stays pending; the user can restore the directory.
+        raise HTTPException(409, "Original project directory is missing") from error
     except ProjectRegistryUnavailable as error:
         _raise_project_error(error)
 

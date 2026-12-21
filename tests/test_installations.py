@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
+from uuid import uuid4
 
 from memora import manager
 from memora.application.installations import (
@@ -13,6 +14,7 @@ from memora.application.installations import (
     InstallationBusy,
     InstallationService,
 )
+from memora.infrastructure.project_storage import UserStorage, ensure_user_layout
 from memora.infrastructure.runtime import packages
 
 
@@ -99,11 +101,13 @@ class InstallationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.service.current.status, "succeeded")
 
     async def test_runtime_lookup_does_not_queue_behind_installer(self):
+        storage = UserStorage.for_owner(self.root, str(uuid4()))
+        ensure_user_layout(storage)
         lock = asyncio.Lock()
         with patch.object(manager, "_install_lock", lock):
             async with lock:
                 result = await asyncio.wait_for(
-                    manager.ensure_api_server(self.root, self.root), 0.5
+                    manager.ensure_api_server(storage, self.root), 0.5
                 )
                 self.assertTrue(result["installing"])
                 self.assertFalse(result["running"])

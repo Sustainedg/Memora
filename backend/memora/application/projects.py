@@ -1,8 +1,9 @@
 """Workspace-scoped Project lifecycle use cases."""
 
 import asyncio
+import logging
 import os
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -11,7 +12,11 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from memora.domain.projects import validate_project_name
+from memora.domain.projects import (
+    agent_project_name,
+    directory_key,
+    validate_project_name,
+)
 from memora.infrastructure.config import workspace_configs
 from memora.infrastructure.db.models import (
     Agent,
@@ -20,14 +25,27 @@ from memora.infrastructure.db.models import (
     ProjectAgentGrant,
     Workspace,
 )
-from memora.infrastructure.project_storage import project_directory
+from memora.infrastructure.notes.views import read_project_registry, registry_key
+from memora.infrastructure.project_storage import (
+    ProjectDirectoryMissing,
+    SharedEngineStorage,
+    StorageConflict,
+    StoragePathViolation,
+    UserStorage,
+    create_project_directory,
+    resolve_project_root,
+    unmanaged_project_directories,
+)
 from memora.infrastructure.runtime.layout import (
     SharedEngine,
-    engine_home,
     shared_engine,
+    user_storage,
+    workspace_storage,
 )
 from memora.infrastructure.runtime.registry import sync_registry
 from memora.manager import provision_workspace_database
+
+logger = logging.getLogger(__name__)
 
 
 class ProjectNotFound(Exception):
@@ -75,7 +93,7 @@ class ProjectService:
         self,
         session_factory: async_sessionmaker[AsyncSession],
         data_root: Path,
-        runtime_ensure: Callable[[Path, Path], Awaitable[dict[str, object]]]
+        runtime_ensure: Callable[[object, Path], Awaitable[dict[str, object]]]
         | None = None,
     ) -> None:
         self._sessions = session_factory
@@ -99,44 +117,45 @@ class ProjectService:
             finally:
                 self._owner = None
 
-    def home(self, workspace: Workspace) -> Path:
-        return engine_home(self._data_root, Path(workspace.data_dir))
+    def storage(self, workspace: Workspace) -> UserStorage | SharedEngineStorage:
+        """The storage that owns the engine serving this Workspace right now."""
+        return workspace_storage(self._data_root, workspace)
+
+    def user_storage(self, workspace: Workspace) -> UserStorage:
+        """This Workspace's own user storage, independent of the engine mode."""
+        return user_storage(self._data_root, workspace)
 
     async def maintenance_workspaces(self) -> list[Workspace]:
         async with self._sessions() as session:
             return list(await session.scalars(select(Workspace).order_by(Workspace.id)))
 
     async def prepare_engine(self) -> None:
-        """Rebuild the shared registry before serving requests, never merge user secrets."""
-        marker = self._data_root / "shared-engine" / "active"
+        """Republish the authorized registry before any engine process starts."""
+        marker = SharedEngineStorage.for_root(self._data_root).active_marker
         was_shared = await asyncio.to_thread(marker.is_file)
         shared = shared_engine()
-        if not shared and not was_shared:
-            return
         workspaces = await self.maintenance_workspaces()
         if shared:
-            home = marker.parent
-            if not await workspace_configs.read(home):
+            storage = SharedEngineStorage.for_root(self._data_root)
+            if not await workspace_configs.read(storage):
                 settings = await provision_workspace_database("shared")
                 settings.pop("database_name", None)
-                await workspace_configs.initialize(home, home / "notes", settings)
-            entries = []
-            for workspace in workspaces:
-                records = await self._all_for_workspace(workspace)
-                for item in records:
-                    if item.state in {"active", "provisioning"}:
-                        await self.project_root(workspace, item)
-                        entries.append(item)
-            await workspace_configs.sync_project_registry(
-                home, entries, shared=True, reset=True
-            )
+                await workspace_configs.initialize(storage, storage.main_root, settings)
         else:
             for workspace in workspaces:
-                home = Path(workspace.data_dir)
-                if "database_backend" not in await workspace_configs.read(home):
+                storage = self.user_storage(workspace)
+                if "database_backend" not in await workspace_configs.read(storage):
                     settings = await provision_workspace_database(workspace.owner_id)
                     settings.pop("database_name", None)
-                    await workspace_configs.update(home, dict(settings))
+                    await workspace_configs.update(storage, dict(settings))
+        if shared:
+            await self._publish_all(workspaces, shared=True, reset=True)
+        else:
+            # Independent mode publishes one workspace at a time: each user's
+            # configuration must only ever contain that user's own projects,
+            # including during a mode switch back from the shared engine.
+            for workspace in workspaces:
+                await self._publish(workspace)
         if shared != was_shared:
             async with self._sessions() as session:
                 for workspace in workspaces:
@@ -243,10 +262,12 @@ class ProjectService:
         agent_request: str | None = None,
     ) -> Project:
         async with self.coordinate(), self.lock(workspace):
-            name = validate_project_name(raw_name)
+            # Validate the caller's raw text before adding any fixed prefix.
+            validate_project_name(raw_name)
             existing = await self._all_for_workspace(workspace)
             agent = None
             if agent_request:
+                name = agent_project_name(raw_name)
                 async with self._sessions() as session:
                     previous = await session.scalar(
                         select(Agent).where(
@@ -256,48 +277,49 @@ class ProjectService:
                     )
                 if previous:
                     for item in existing:
-                        if item.owner_agent_id == previous.id and previous.name == name:
+                        if item.owner_agent_id == previous.id and item.name == name:
                             return item
                     raise ProjectNameConflict
                 agent = Agent(
                     id=str(uuid4()),
                     workspace_id=workspace.id,
-                    name=name,
+                    # The Agent keeps its own display name; only the Project
+                    # carries the fixed prefix.
+                    name=validate_project_name(raw_name),
                     status="active",
                     request_id=agent_request,
                 )
-                name = f"Agent · {name}"
-            elif request_id:
-                for item in existing:
-                    if item.request_id == request_id:
-                        if (
-                            shared != (item.visibility == "workspace_shared")
-                            or item.name != name
-                            or item.state != "active"
-                        ):
-                            raise ProjectNameConflict
-                        return item
+            else:
+                name = validate_project_name(raw_name)
+                if request_id:
+                    for item in existing:
+                        if item.request_id == request_id:
+                            if (
+                                shared != (item.visibility == "workspace_shared")
+                                or item.name != name
+                                or item.state != "active"
+                            ):
+                                raise ProjectNameConflict
+                            return item
             if any(item.name.casefold() == name.casefold() for item in existing):
                 raise ProjectNameConflict
 
             project_id = str(uuid4())
+            storage = self.user_storage(workspace)
             try:
-                root = await asyncio.to_thread(
-                    project_directory, Path(workspace.data_dir), project_id
-                )
-            except ValueError as error:
+                root = await asyncio.to_thread(create_project_directory, storage, name)
+            except StorageConflict as error:
+                raise ProjectNameConflict from error
+            except StoragePathViolation as error:
                 raise ProjectPathViolation from error
-            await asyncio.to_thread(root.mkdir, parents=True, exist_ok=False)
-            if root != await asyncio.to_thread(root.resolve):
-                raise ProjectPathViolation
-            if os.name != "nt":
-                await asyncio.to_thread(root.chmod, 0o700)
             project = Project(
                 id=project_id,
                 workspace_id=workspace.id,
                 name=name,
                 memory_project_name=f"p_{project_id}",
                 root_path=str(root),
+                directory_name=name,
+                directory_key=directory_key(name),
                 owner_agent_id=agent.id if agent else None,
                 is_default=agent is None
                 and not any(item.state == "active" for item in existing),
@@ -464,7 +486,7 @@ class ProjectService:
     async def runtime_url(self, workspace: Workspace) -> str:
         if not self._runtime_ensure:
             raise ProjectRegistryUnavailable
-        runtime = await self._runtime_ensure(self.home(workspace), self._data_root)
+        runtime = await self._runtime_ensure(self.storage(workspace), self._data_root)
         url = runtime.get("url")
         if not runtime.get("running") or not isinstance(url, str):
             raise ProjectRegistryUnavailable
@@ -473,37 +495,32 @@ class ProjectService:
     async def resolve_memory_id(
         self, workspace: Workspace, project: Project
     ) -> str | None:
-        from memora.workspace import resolve_basic_memory_project_id
+        from memora.infrastructure.notes.views import resolve_basic_memory_project_id
 
         root = await self.project_root(workspace, project)
-        return await resolve_basic_memory_project_id(self.home(workspace), root)
+        return await resolve_basic_memory_project_id(self.storage(workspace), root)
 
     async def project_root(self, workspace: Workspace, project: Project) -> Path:
         return await asyncio.to_thread(self._validate_project_root, workspace, project)
 
-    @staticmethod
-    def _validate_project_root(workspace: Workspace, project: Project) -> Path:
-        workspace_root = Path(workspace.data_dir).resolve()
-        raw_root = Path(project.root_path).absolute()
-        if raw_root.is_symlink() or raw_root.is_junction():
+    def _validate_project_root(self, workspace: Workspace, project: Project) -> Path:
+        """Derive the only permitted business root from persisted directory fields."""
+        directory_name = getattr(project, "directory_name", None)
+        key = getattr(project, "directory_key", None)
+        if not directory_name or not key:
             raise ProjectPathViolation
-        root = raw_root.resolve()
-        if root == workspace_root or not root.is_relative_to(workspace_root):
-            raise ProjectPathViolation
-        legacy_root = (workspace_root / "notes").resolve()
-        managed_root = workspace_root / "projects"
-        expected_project_root = (managed_root / project.id).resolve()
-        is_legacy_default = (
-            root == legacy_root and project.memory_project_name == "main"
-        )
-        if root != expected_project_root and not is_legacy_default:
-            raise ProjectPathViolation
-        parent = raw_root.parent
-        while parent != workspace_root:
-            if parent.is_symlink() or parent.is_junction() or parent == parent.parent:
-                raise ProjectPathViolation
-            parent = parent.parent
-        return root
+        try:
+            return resolve_project_root(
+                self.user_storage(workspace),
+                project_id=project.id,
+                directory_name=directory_name,
+                directory_key=key,
+                root_path=project.root_path,
+            )
+        except ProjectDirectoryMissing as error:
+            raise ProjectStorageMissing from error
+        except StoragePathViolation as error:
+            raise ProjectPathViolation from error
 
     async def _all_for_workspace(self, workspace: Workspace) -> list[Project]:
         async with self._sessions() as session:
@@ -517,40 +534,203 @@ class ProjectService:
                 ).all()
             )
 
-    async def _publish(self, workspace: Workspace) -> bool:
-        """Local changes are committed. A failed publication stays retryable."""
-        try:
+    async def report_unmanaged(self) -> None:
+        """Surface crash-leftover directories without claiming or deleting them."""
+        for workspace in await self.maintenance_workspaces():
+            storage = self.user_storage(workspace)
+            if not await asyncio.to_thread(storage.project_root_dir.exists):
+                continue
             records = await self._all_for_workspace(workspace)
-            for item in records:
+            registered = {
+                item.directory_name for item in records if item.directory_name
+            }
+            try:
+                orphans = await asyncio.to_thread(
+                    unmanaged_project_directories, storage, registered
+                )
+            except (OSError, StoragePathViolation):
+                logger.warning("无法检查工作区 %s 的项目目录", workspace.id)
+                continue
+            if orphans:
+                logger.warning(
+                    "工作区 %s 存在未登记的项目目录：%s",
+                    workspace.id,
+                    "、".join(orphans),
+                )
+
+    async def _publish(self, workspace: Workspace) -> bool:
+        """Publish one workspace's authorized projects. Failures stay retryable."""
+        if not shared_engine():
+            return await self._publish_all([workspace], shared=False)
+        # The shared engine serves every owner, so its map is rebuilt from all
+        # workspaces instead of dropping the other users' projects.
+        return await self._publish_all(await self.maintenance_workspaces(), shared=True)
+
+    async def _publish_all(
+        self,
+        workspaces: Sequence[Workspace],
+        *,
+        shared: bool,
+        reset: bool = False,
+    ) -> bool:
+        """Publish an authorized project map, skipping unusable directories.
+
+        A registered directory that is gone or escapes its workspace is
+        reported and left out of the engine map. It never aborts the
+        publication of the other projects, and it never gets recreated.
+        """
+        if not shared and len(workspaces) != 1:
+            # One user's configuration must never receive another user's
+            # projects, so an independent publication is always per workspace.
+            logger.error("独立模式拒绝一次发布多个工作区的项目配置")
+            return False
+        storage = (
+            SharedEngineStorage.for_root(self._data_root)
+            if shared
+            else self.user_storage(workspaces[0])
+        )
+        try:
+            records = [
+                (owner, item)
+                for owner in workspaces
+                for item in await self._all_for_workspace(owner)
+            ]
+            usable: list[Project] = []
+            unusable: list[tuple[Workspace, Project]] = []
+            for owner, item in records:
                 if item.state in {"active", "provisioning"}:
-                    await self.project_root(workspace, item)
+                    try:
+                        await self.project_root(owner, item)
+                    except (ProjectPathViolation, ProjectStorageMissing) as error:
+                        logger.warning(
+                            "项目 %s 的目录不可用，暂不登记到引擎：%s", item.id, error
+                        )
+                        unusable.append((owner, item))
+                        continue
+                usable.append(item)
             await workspace_configs.sync_project_registry(
-                self.home(workspace), records, shared=shared_engine()
+                storage,
+                usable,
+                shared=shared,
+                reset=reset,
+                main_root=storage.main_root if shared else None,
             )
-        except (OSError, ValueError, ProjectPathViolation):
+            if unusable:
+                # The remaining projects stay usable, but the durable flag keeps
+                # the workspace retryable instead of looking fully synchronized.
+                await self._mark_pending({owner.id for owner, _ in unusable})
+        except (OSError, ValueError):
             return False
         return True
+
+    async def _mark_pending(self, workspace_ids: set[str]) -> None:
+        """Record that a workspace still needs its registry synchronized."""
+        if not workspace_ids:
+            return
+        async with self._sessions() as session:
+            await session.execute(
+                update(Workspace)
+                .where(Workspace.id.in_(workspace_ids))
+                .values(sync_pending=True)
+            )
+            await session.commit()
+
+    async def _require_usable(self, workspace: Workspace) -> None:
+        """Refuse a synchronization that can not succeed yet.
+
+        A registered directory that vanished is a recoverable state, not an
+        engine failure: the workspace stays pending and the caller reports the
+        missing directory explicitly.
+        """
+        for item in await self._all_for_workspace(workspace):
+            if item.state in {"active", "provisioning"}:
+                try:
+                    await self.project_root(workspace, item)
+                except (ProjectStorageMissing, ProjectPathViolation) as error:
+                    await self._mark_pending({workspace.id})
+                    raise ProjectStorageMissing from error
+
+    async def _verify_registry(self, storage: object, resolved: dict[str, str]) -> None:
+        """The engine registry must match the published projects exactly.
+
+        A duplicated root, a missing registration or a row that points at a
+        path the platform never published keeps the workspace pending instead
+        of clearing it on a partial mapping.
+        """
+        rows = await read_project_registry(storage)
+        if rows is None:
+            raise ProjectRegistryUnavailable
+        config = await workspace_configs.read(storage)
+        entries = config.get("projects") if isinstance(config, dict) else None
+        published: set[str] = set()
+        if isinstance(entries, dict):
+            for entry in entries.values():
+                if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                    published.add(registry_key(entry["path"]))
+        # The shared engine's own empty main is published without a platform
+        # project, so it may be registered but is never required. Nothing else
+        # outside the platform's own publication may appear.
+        allowed = set(published)
+        seen: dict[str, str] = {}
+        internals: set[int] = set()
+        externals: set[str] = set()
+        for internal, external, raw in rows:
+            if not isinstance(raw, str) or type(internal) is not int or internal <= 0:
+                raise ProjectRegistryUnavailable
+            key = registry_key(raw)
+            external_text = str(external)
+            if (
+                key not in allowed
+                or key in seen
+                or internal in internals
+                or external_text in externals
+            ):
+                # Root, internal ID and external ID must all be unique: a
+                # duplicated identity would route a request to another project.
+                raise ProjectRegistryUnavailable
+            seen[key] = external_text
+            internals.add(internal)
+            externals.add(external_text)
+        # Every authorized project must be registered exactly once, and the
+        # engine must not hold a row for a path the platform never published.
+        if not set(resolved).issubset(seen):
+            raise ProjectRegistryUnavailable
+        if not set(seen).issubset(allowed):
+            raise ProjectRegistryUnavailable
+        for key, external in resolved.items():
+            if seen.get(key) != external:
+                raise ProjectRegistryUnavailable
 
     async def synchronize(self, workspace: Workspace) -> bool:
         async with self.coordinate(), self.lock(workspace):
             if not await self._publish(workspace):
                 raise ProjectRegistryUnavailable
-            home = self.home(workspace)
+            await self._require_usable(workspace)
+            storage = self.storage(workspace)
             if not self._runtime_ensure:
                 return False
-            runtime = await self._runtime_ensure(home, self._data_root)
+            runtime = await self._runtime_ensure(storage, self._data_root)
             if not runtime.get("running"):
                 return False
             try:
                 await sync_registry(runtime.get("url"))
                 records = await self._all_for_workspace(workspace)
                 ids = {}
+                resolved: dict[str, str] = {}
                 for item in records:
                     if item.state in {"active", "provisioning"}:
                         external = await self.resolve_memory_id(workspace, item)
                         if not external or external in ids.values():
                             raise ProjectRegistryUnavailable
                         ids[item.id] = external
+                        root = await self.project_root(workspace, item)
+                        resolved[registry_key(str(root))] = external
+                await self._verify_registry(storage, resolved)
+            except (ProjectStorageMissing, ProjectPathViolation) as error:
+                # A vanished or escaping directory keeps the workspace pending
+                # with an explicit, retryable error instead of a generic failure.
+                await self._mark_pending({workspace.id})
+                raise ProjectStorageMissing from error
             except (OSError, ValueError) as error:
                 raise ProjectRegistryUnavailable from error
             async with self._sessions() as session:
@@ -592,13 +772,20 @@ class ProjectService:
             )
         for workspace in pending:
             if (
-                runtime_active(self.home(workspace))
+                runtime_active(self.storage(workspace).engine_start_dir)
                 and not self.lock(workspace).locked()
             ):
                 try:
                     await self.synchronize(workspace)
-                except (ProjectRegistryUnavailable, OSError, SQLAlchemyError):
-                    # The durable flag remains set for the next pass.
+                except (
+                    ProjectRegistryUnavailable,
+                    ProjectPathViolation,
+                    ProjectStorageMissing,
+                    OSError,
+                    SQLAlchemyError,
+                ):
+                    # The durable flag remains set for the next pass. A missing
+                    # or escaping directory must never stop the background loop.
                     continue
 
     async def recover(self) -> None:

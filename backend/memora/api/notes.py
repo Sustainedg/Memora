@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from memora.api.dependencies import Action, owner_access
 from memora.auth import authenticated_user
 from memora.infrastructure.db.models import User
+from memora.infrastructure.db.session import DATA_ROOT
 from memora.infrastructure.notes.filesystem import (
     NoteAlreadyExists,
     NoteConflict,
@@ -17,6 +18,7 @@ from memora.infrastructure.notes.filesystem import (
     NotePathInvalid,
     markdown_files,
 )
+from memora.infrastructure.runtime.layout import user_storage
 from memora.schemas import NoteWrite
 
 router = APIRouter(prefix="/api/workspace", tags=["notes"])
@@ -46,7 +48,8 @@ async def _scope(
     user: User, project_id: str | None, action: Action
 ) -> tuple[Path, Path]:
     access = await owner_access(user, project_id, action)
-    return access.root, Path(access.workspace.data_dir) / "history" / access.project.id
+    history = user_storage(DATA_ROOT, access.workspace).history_dir(access.project.id)
+    return access.root, history
 
 
 @router.get("/projects/{project_id}/notes/{note_path:path}")

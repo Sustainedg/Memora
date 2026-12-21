@@ -1,3 +1,4 @@
+import os
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -6,12 +7,24 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
+from memora.infrastructure.project_storage import (
+    ProjectDirectoryMissing,
+    StoragePathViolation,
+    _ensure_directory,
+)
 
-def _path(home: Path) -> Path:
-    path = home / "vector-job.json"
-    if path.is_symlink() or path.resolve().parent != home.resolve():
+
+def _path(snapshot: Path, root: Path, *, create: bool) -> Path:
+    """Validate the parent chain, then the snapshot itself, before any access."""
+    try:
+        _ensure_directory(snapshot.parent, root, create=create)
+    except ProjectDirectoryMissing:
+        raise
+    except StoragePathViolation as error:
+        raise OSError("Invalid snapshot path") from error
+    if snapshot.is_symlink():
         raise OSError("Invalid snapshot path")
-    return path
+    return snapshot
 
 
 class IndexJob(BaseModel):
@@ -31,12 +44,14 @@ class IndexJob(BaseModel):
     total: int = 0
 
 
-def _save(home: Path, job: IndexJob) -> None:
-    path = _path(home)
-    temp = home / f".vector-{uuid4().hex}.tmp"
+def _save(snapshot: Path, job: IndexJob, root: Path) -> None:
+    path = _path(snapshot, root, create=True)
+    temp = snapshot.parent / f".vector-{uuid4().hex}.tmp"
     try:
         with temp.open("x", encoding="utf8") as stream:
             stream.write(job.model_dump_json())
+        if os.name != "nt":
+            temp.chmod(0o600)
         # A concurrent Windows reader can hold the old snapshot open briefly.
         for attempt in range(5):
             try:
@@ -50,13 +65,16 @@ def _save(home: Path, job: IndexJob) -> None:
         temp.unlink(missing_ok=True)
 
 
-def _last(home: Path, active: bool = False) -> IndexJob | None:
-    path = _path(home)
+def _last(snapshot: Path, root: Path, active: bool = False) -> IndexJob | None:
+    try:
+        path = _path(snapshot, root, create=False)
+    except ProjectDirectoryMissing:
+        return None
     if not path.exists():
         return None
     job = IndexJob.model_validate_json(path.read_bytes())
     if not active and job.status == "running":
         job.status = "interrupted"
         job.finished_at = datetime.now(UTC)
-        _save(home, job)
+        _save(snapshot, job, root)
     return job

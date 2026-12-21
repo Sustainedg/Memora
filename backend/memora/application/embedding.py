@@ -4,7 +4,7 @@ import asyncio
 import json
 from pathlib import Path
 
-from memora.manager import runtime_python, workspace_environment
+from memora.manager import RuntimeStorage, runtime_python, workspace_environment
 
 _MAX_WORKER_OUTPUT = 65_536
 _WORKER = Path(__file__).resolve().parents[1] / "worker.py"
@@ -28,7 +28,7 @@ class EmbeddingService:
     def __init__(self, data_root: Path) -> None:
         self._data_root = data_root
 
-    async def check(self, home: Path, settings: dict[str, object]) -> None:
+    async def check(self, storage: RuntimeStorage, settings: dict[str, object]) -> None:
         python = runtime_python(self._data_root)
         if not await asyncio.to_thread(python.exists):
             raise EmbeddingRuntimeUnavailable
@@ -38,7 +38,7 @@ class EmbeddingService:
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
-            env=workspace_environment(home),
+            env=workspace_environment(storage),
         )
         request = settings | {"action": "test"}
         try:
@@ -58,14 +58,14 @@ class EmbeddingService:
         if process.returncode or not stdout or len(stdout) > _MAX_WORKER_OUTPUT:
             raise EmbeddingCheckFailed
 
-    async def rebuild(self, home: Path, project: str, full: bool) -> None:
+    async def rebuild(self, storage: RuntimeStorage, project: str, full: bool) -> None:
         process = await asyncio.create_subprocess_exec(
             str(runtime_python(self._data_root)),
             str(_WORKER),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
-            env=workspace_environment(home),
+            env=workspace_environment(storage),
         )
         try:
             payload = {"action": "index", "project": project, "full": full}

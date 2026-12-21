@@ -15,6 +15,7 @@ from memora.infrastructure.notes.adapter import (
     scoped_search,
 )
 from memora.infrastructure.notes.views import resolve_project_bindings
+from memora.infrastructure.project_storage import UserStorage, ensure_user_layout
 from memora.manager import ensure_api_server, stop_workspace_apis
 
 
@@ -59,10 +60,14 @@ class ChineseSearchTests(unittest.IsolatedAsyncioTestCase):
         runtime_root = await asyncio.to_thread(
             Path(os.environ["MEMORA_TEST_RUNTIME_ROOT"]).resolve
         )
-        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        config = home / "config"
-        config.mkdir()
-        roots = {name: home / name for name in ("main", "garden", "private")}
+        data_root = Path(
+            self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
+        )
+        home = UserStorage.for_owner(data_root, str(uuid4()))
+        ensure_user_layout(home)
+        roots = {
+            name: home.project_root(name) for name in ("main", "garden", "private")
+        }
         for name, root in roots.items():
             root.mkdir()
             note = (
@@ -79,7 +84,7 @@ class ChineseSearchTests(unittest.IsolatedAsyncioTestCase):
             semantic_min_similarity=0.35,
             semantic_embedding_cache_dir=str(runtime_root / "fastembed_cache"),
         )
-        (config / "config.json").write_text(json.dumps(settings), encoding="utf-8")
+        home.config_file.write_text(json.dumps(settings), encoding="utf-8")
         self.addAsyncCleanup(stop_workspace_apis)
         runtime = await ensure_api_server(home, runtime_root)
         self.assertTrue(runtime["running"], runtime.get("reason"))
@@ -91,7 +96,9 @@ class ChineseSearchTests(unittest.IsolatedAsyncioTestCase):
         ids = {k: str(uuid4()) for k in roots}
         targets = {
             bindings[root][1]: SearchTarget(
-                ids[name], bindings[root][0], BasicMemoryAdapter(root, home / "history")
+                ids[name],
+                bindings[root][0],
+                BasicMemoryAdapter(root, home.history_root),
             )
             for name, root in roots.items()
             if name != "private"

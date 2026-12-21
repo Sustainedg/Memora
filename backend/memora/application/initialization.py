@@ -11,9 +11,9 @@ from pwdlib import PasswordHash
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, SecretStr, field_validator
 from sqlalchemy import URL, inspect
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from memora.application.provisioning import create_workspace
+from memora.application.provisioning import add_workspace_rows, publish_workspace_files
 from memora.infrastructure.config import WorkspaceConfigStore
 from memora.infrastructure.db.initialization import (
     OccupiedDatabase,
@@ -25,9 +25,14 @@ from memora.infrastructure.db.migrations import upgrade
 from memora.infrastructure.db.models import User
 from memora.infrastructure.deployment import (
     Deployment,
+    PendingInstallation,
     job_state,
     private_write,
     save_state,
+)
+from memora.infrastructure.project_storage import (
+    SharedEngineStorage,
+    ensure_shared_layout,
 )
 
 
@@ -123,6 +128,24 @@ def engine_requirement(settings: InitialSettings) -> str | None:
     return "本地模型不需要 API 密钥。" if key else None
 
 
+async def _committed(engine: AsyncEngine, root: Path) -> bool:
+    """Whether the platform database already holds committed tables.
+
+    The question is asked of the database the installation actually targets,
+    so a PostgreSQL attempt is never judged by the local SQLite file.
+    """
+    try:
+        async with engine.connect() as connection:
+            tables = await connection.run_sync(
+                lambda conn: inspect(conn).get_table_names()
+            )
+    except (SQLAlchemyError, OSError):
+        # An unreadable database is treated as already holding state, which is
+        # the safe direction: the retry is refused instead of overwriting it.
+        return True
+    return bool(tables)
+
+
 async def initialize(root: Path, settings: InitialSettings) -> None:
     if await recover_publication(root):
         return
@@ -134,38 +157,70 @@ async def initialize(root: Path, settings: InitialSettings) -> None:
     engine = initial_engine(root, saved)
     store = WorkspaceConfigStore()
     pending = root / "deployment.pending"
+    record = PendingInstallation(
+        secret=saved.secret,
+        database_url=saved.database_url,
+        admin_id=saved.admin_id,
+        engine=settings.engine_values(),
+    )
     try:
-        async with engine.begin() as connection:
-            if connection.dialect.name == "sqlite":
-                await connection.exec_driver_sql("BEGIN IMMEDIATE")
-            if await connection.run_sync(lambda conn: inspect(conn).get_table_names()):
-                raise OccupiedDatabase
-            await connection.run_sync(upgrade)
-            async with AsyncSession(bind=connection) as session:
-                password_hash = await asyncio.to_thread(
-                    PasswordHash.recommended().hash,
-                    settings.password.get_secret_value(),
+        try:
+            async with engine.begin() as connection:
+                dialect = connection.dialect.name
+                if dialect == "sqlite":
+                    await connection.exec_driver_sql("BEGIN IMMEDIATE")
+                if await connection.run_sync(
+                    lambda conn: inspect(conn).get_table_names()
+                ):
+                    raise OccupiedDatabase
+                # Nothing has changed yet: the record is written only once the
+                # connection succeeded, so a failed connect can be retried with
+                # a different configuration instead of being resumed.
+                await asyncio.to_thread(
+                    private_write, pending, record.model_dump_json()
                 )
-                user = User(
-                    id=saved.admin_id,
-                    email=settings.email.lower(),
-                    password_hash=password_hash,
-                    is_admin=True,
-                )
-                session.add(user)
-                await session.flush()
-                await create_workspace(session, root, user, store, {})
-                await session.commit()
-            home = root / "shared-engine"
-            database = await shared_database(root, saved.database_url)
-            await store.initialize(home, home / "notes", database)
-            await store.update(home, settings.engine_values())
-            await asyncio.to_thread(private_write, pending, saved.model_dump_json())
-            if connection.dialect.name == "sqlite":
-                await asyncio.to_thread((root / "platform.db").chmod, 0o600)
+                await connection.run_sync(upgrade)
+                async with AsyncSession(bind=connection) as session:
+                    password_hash = await asyncio.to_thread(
+                        PasswordHash.recommended().hash,
+                        settings.password.get_secret_value(),
+                    )
+                    user = User(
+                        id=saved.admin_id,
+                        email=settings.email.lower(),
+                        password_hash=password_hash,
+                        is_admin=True,
+                    )
+                    session.add(user)
+                    await session.flush()
+                    storage, project_root = await add_workspace_rows(
+                        session, root, user
+                    )
+                    await session.commit()
+        except OccupiedDatabase:
+            # The record describes an installation that never started.
+            await asyncio.to_thread(pending.unlink, True)
+            raise
+        except (SQLAlchemyError, OSError) as error:
+            # The connection or the transaction failed before anything was
+            # committed, so the record must not lock the next attempt.
+            if not await _committed(engine, root):
+                await asyncio.to_thread(pending.unlink, True)
+            raise error
+        await publish_workspace_files(store, storage, project_root, {})
+        shared = SharedEngineStorage.for_root(root)
+        await asyncio.to_thread(ensure_shared_layout, shared)
+        database = await shared_database(root, saved.database_url)
+        await store.initialize(shared, shared.main_root, database)
+        await store.update(shared, settings.engine_values())
+        if dialect == "sqlite":
+            await asyncio.to_thread((root / "platform.db").chmod, 0o600)
     finally:
         await engine.dispose()
-    await asyncio.to_thread(pending.replace, root / "deployment.json")
+    await asyncio.to_thread(
+        private_write, root / "deployment.json", saved.model_dump_json()
+    )
+    await asyncio.to_thread(pending.unlink, True)
 
 
 class InitializationService:

@@ -6,7 +6,7 @@ import { useVectorJob } from "../src/vectorJob";
 
 const data = {
   job: { id: "a", status: "running" },
-  vectors: { ready: 0, total: 56, pending: 56 },
+  vectors: { ready: 0, total: 56, pending: 56, available: true },
 };
 let scope = effectScope();
 beforeEach(() => {

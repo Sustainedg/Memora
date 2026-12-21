@@ -35,6 +35,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
 
     await projects.prepare_engine()
     await projects.recover()
+    await projects.report_unmanaged()
     from memora.application.indexing import IndexService
     from memora.application.installations import InstallationService
     from memora.application.updates import UpdateService

@@ -1,0 +1,259 @@
+# Memora 知识库全新重建与 Basic Memory 升级兼容执行方案
+
+**交付给实现者 · 基于仓库 1c6c5d8 · 状态为设计，尚未实施或验收**
+
+用户要在 NAS 上只配置一次 `users/<用户UUID>/project/` 同步。用户打开目录可按名称识别知识库，切换默认、重启、换容器和升级引擎都应保留该路径。下文 BM 指 Basic Memory。所有新命令、字段、接口和界面均为待实现项。本次只修改方案，实施阶段仅用隔离环境演练。
+
+**本次重建范围**　现有部署没有需要保留的数据。按全新安装处理，使用空数据根、空平台库和全新 BM 库，从首次初始化开始。无需搬运或导入任何旧账号、项目、配置、历史或索引。不开发旧目录读取分支、目录转换工具、迁移向导或一键清空按钮。保留已有数据库建表机制及其历史测试。B 批处理未来的改名，C 批保护重建后新增的有效数据。
+
+**重建只做一次。** 全新安装会产生新的用户 UUID 和项目 ID，需重新创建管理员、用户、Agent 与凭证，重新配置引擎和 NAS 同步路径。此后重启、重建容器及 BM 升级必须复用同一持久卷和数据库，不得重新初始化。
+
+## 1. 执行方式
+
+把下列内容连同本文交给执行模型。
+
+> 在当前仓库实施本文。先读 AGENTS.md、docs/coding-standards.md、docs/architecture.md 及本文引用的决策，执行 git status --short，记录 HEAD。逐项核实调用链，保留无关改动。按 A0 至 C2 顺序做，每次只处理一个编号，先补失败测试再实现，每步验证后再向下。上下文不足时输出第 10 节交接记录，下轮从首个未通过项继续。只用新建临时目录、临时数据库、隔离引擎和合成笔记。不要扫描 NAS、读取真实部署配置或密钥、清空正式环境、发布或推送。不要删测试、关规则、改 BM 源码或改已发布迁移。发现上游行为与方案冲突时，用真实版本复现，报告受影响的版本和证据。未验证项不能标通过。不得根据本文虚构已存在的命令或 API。
+
+| 交付批次 | 包含步骤 | 可交付成果 | 禁止混做 |
+| --- | --- | --- | --- |
+| A 全新重建 | A0–A5 | 空库初始化、新目录创建、重启持久化、目录展示和同步验收 | 不升级 BM，不切引擎模式 |
+| B 项目维护 | B1–B2 | 项目显示名修改、可选目录改名、外部改名后重新关联 | 不扫描后自动认领目录 |
+| C 引擎升级 | C1–C2 | 候选环境预检、受控切换、恢复、兼容状态展示 | 不重置工作区，不同时换模型或换数据库 |
+
+A 批先在固定版本完成真实验收。A 批本身不提供跨版本承诺。每批独立评审、测试和回退。项目级改名对同步任务的影响在 B 批单独处理。可在临时环境连续开发三批，无须等待正式部署。
+
+### 1.1 已核对的仓库入口
+
+以下路径相对 `backend/memora/`，以执行时源码为准。
+
+| 入口 | 现状与易错点 |
+| --- | --- |
+| `application/provisioning.py:create_workspace` | 新用户也创建 `Personal`，独立模式登记名 `main`，路径 `notes`。旧库见 `migrations/versions/0003_projects.py` |
+| `application/projects.py`、`infrastructure/project_storage.py` | 新项目用 `projects/<项目UUID>`。创建、根路径校验、归档恢复、配置发布和引擎同步必须一起查。归档状态为 `deleted`，保留文件 |
+| `application/initialization.py`、`application/projects.py:prepare_engine` | 首次向导固定 shared。共享引擎有自己的空 `main`，切换模式时会重新登记。普通注册与首个管理员都需覆盖 |
+| `infrastructure/config.py`、`infrastructure/runtime/layout.py`、`manager.py` | 目前假定 `home/config`，还设置 `BASIC_MEMORY_HOME=home/notes`。不可全局替换 notes、projects 或 config |
+| `api/notes.py`、`application/agent_memory.py`、`application/search.py` | 三处拼 `history/<项目ID>`。同时核查历史版本读取、附件、导出、搜索预览和图谱 |
+| `infrastructure/notes/views.py`、`application/indexing.py`、`infrastructure/index_jobs.py` | 直接读 SQLite 路径、项目映射和向量统计，任务快照在 home。检查带缺省 `notes` 的旧入口和 `workspace.py` 兼容导出 |
+| `infrastructure/runtime/registry.py`、`worker.py`、`runtime_server.py` | 依赖 BM 登记接口、CLI 和包接口。不能仅测子进程启动 |
+| `application/installations.py`、`infrastructure/runtime/packages.py` | 原环境 pip 升级后校验已安装版本。尚无跨版本业务验收与自动回滚。平台自身升级是另一条链路 |
+
+读 [ADR-0001](decisions/0001-project-authorization-boundary.md)、[0003](decisions/0003-agent-private-projects.md)、[0004](decisions/0004-shared-projects.md)、[0005](decisions/0005-agent-search.md) 核对身份与搜索，读 [0002](decisions/0002-installation-jobs.md)、[0007](decisions/0007-vector-lifecycle.md)、[0008](decisions/0008-shared-engine.md)、[0009](decisions/0009-first-run.md)、[0010](decisions/0010-maintenance.md)、[0011](decisions/0011-platform-self-upgrade.md)、[0012](decisions/0012-memora-rename.md) 核对安装、引擎、初始化和版本切换。
+
+## 2. 目标目录与不变量
+
+`D` 是服务进程看到的 MEMORA_DATA_DIR。用户根目录 `H = D/users/<User.id>`，不使用 Workspace.id、邮箱或客户端路径。NAS 宿主机路径与容器路径可能不同。首次建成后固定卷挂载和新生成的用户 UUID。
+
+```text
+D/
+├── users/<User.id>/
+│   ├── config/
+│   │   ├── basic-memory/             独立模式的 BM 配置与本地库，保留回切所需资料
+│   │   │   ├── config.json
+│   │   │   └── memory.db             仅默认 SQLite 场景
+│   │   └── memora/
+│   │       ├── history/<Project.id>/
+│   │       ├── logs/
+│   │       └── runtime/
+│   └── project/                      同步软件只选此目录，或其中一个子目录
+│       ├── 个人知识库/
+│       ├── Python学习/
+│       ├── 家庭生活/
+│       └── Agent · 编程助手/
+└── shared-engine/                    保持部署级位置，用户同步范围外
+    ├── config/
+    └── notes/                        共享 main 的独立空目录
+```
+
+- 每个直接子目录只绑定一个平台项目。BM 逐个登记子目录，严禁把 H、project、config 或多个项目的公共父目录登记为业务项目。笔记内部相对路径、Markdown、附件、隐藏文件及空目录原样保留。不创建目录别名或符号链接。
+- 新用户首个项目显示名和文件夹均为「个人知识库」。初始项目和当前默认项目可能不同，切默认只改默认标记及相应配置，不搬文件。
+- 独立模式首个项目的 `memory_project_name` 为 `main`，其余使用 `p_<完整平台UUID>`。共享模式每个业务项目统一用 `p_<完整平台UUID>`，共享 `main` 不绑定真实用户。shared 不合并个人密钥、配置或数据库。PostgreSQL 使用新建的空平台库及按模式分配的独立引擎库。
+- 平台 Project.id、Workspace、Agent 绑定、授权、撤销状态、request_id、默认状态均保持。BM 的内部数字 ID 和 external_id 可能变化，需重新核对。显式 ID 查不到、已归档或无权均终止，不回落默认。只有原有允许省略 ID 的人类接口可以使用默认。
+- 归档沿用现状，保留目录和名称占用，不重新授权。**归档文件、Agent 私有项目和共享项目都可能随整个 project 同步。** 平台撤权无法追回已同步副本。界面和运维说明提示只同步到可信设备，需要筛选时按子目录同步。同步不替代备份。
+- 用户根只建 config 和 project。遇到不属于本次初始化的内容不得自动清空或接管。正常重启不得生成用户级 notes、projects、日志或任务快照。BM 自身的临时文件行为按真实版本检查。
+
+## 3. A 批第一部分 · 路径与创建
+
+### A0 固定基线，补回归夹具
+
+1. 记录平台版本、提交、操作系统、Python、Node、pnpm、合成部署模式和 BM 版本。查阅 `docs/vector-index.md`，先在独立虚拟环境执行第 9 节基线。记录既有失败，不把未启用的真实测试算通过。
+2. 在 `tests/` 从空临时目录和空库建立夹具。两用户各有初始项目、自建同名项目、相同相对路径 `日记/今天.md`，正文带不同随机标记。另建同工作区双 Agent、显式共享授权、已撤权项目、已归档项目、历史版本、中文附件及空目录。先切换默认到自建项目。让测试能在重启后复用同一个临时根。
+3. 记录文件清单与内容摘要、项目 ID、授权关系、BM 映射和各读写结果。特意构造跨用户 ID、坏路径、缺失目录和运行时离线。为全新初始化、启动重试和持久化添加失败测试。
+4. 新增 ADR，编号取执行时下一个空号，写清全新安装范围、目录、模式、归档与升级边界。此时只标目标。不要修改既有迁移文件或把设计写成已通过。
+
+### A1 元数据与唯一路径解析
+
+1. 在 `infrastructure/db/models.py` 与新 Alembic 修订中为 Project 增加 `directory_name`、`directory_key`，对 `(workspace_id, directory_key)` 加唯一约束，保留原有名称、根路径、外键及默认唯一索引。新建项目必须同时写入两个非空字段。既有历史库测试可保留两列同为空的历史记录，运行时拒绝缺失目录字段的项目，不为其创建目录或推算旧位置。不要增加工作区布局版本、双写或历史数据回填。
+2. 空库沿用现有版本化建表链路，勿重写已发布修订，勿在请求或常规启动中隐式改表。以已验证 H、固定 project、独立保存的目录名推导绝对路径，核对 `root_path` 和目录键。任一项不符即失败。用户业务路径只允许 `H/project/<合法单段目录名>`，绝不回落到 `H/notes` 或 `H/projects/<UUID>`。
+3. 在 `domain/projects.py` 放纯名称规则，文件系统操作集中到 `infrastructure/project_storage.py`。由服务端验证 owner_id 对应 H，逐级拒绝软链接、junction、越界、相对穿越和项目根互换，包含 users、H 和 project 本身。先检查原路径组件再解析，写入前重验，避免检查后替换。创建必须排他，不接管已有空目录。已登记目录缺失时报告异常，不自动补空库。
+4. 新增明确的工作区和引擎路径对象，显式区分用户目录与部署级共享引擎目录，提供项目根、配置目录、数据库位置、历史、日志、快照和引擎启动目录。shared 使用独立路径对象。为分散拼接路径增加自动检查及正反例，历史建表修订和引擎专用空目录限定豁免范围。
+
+**名称规则**　沿用原显示名规则及长度上限，先检查原输入中的控制字符和非法分隔符，再做 Unicode NFC 与约定的空白规范化。拒绝空值、点段、绝对路径、末尾点或空格、Windows 设备名及其带扩展名形式、跨平台非法字符。目录键按 NFC 加 casefold 后再次 NFC，独立校验字节数、完整路径长度和数据库列容量。检查实际文件系统已有项和归档占用。Agent 先验证原始名称，再由服务端加固定 `Agent · ` 前缀，检查最终长度，不能把完整前缀交给现有普通名称正则。禁止静默截断、拼 UUID、覆盖或自动合并。
+
+**验收**　空库建表后，目录键唯一约束生效。篡改 root_path 指向同用户另一个项目也拒绝。覆盖中文、大小写、组合字符、保留名、前缀、碰撞、并发、软链接和缺失目录。拒绝授权的请求不得访问存储或 BM。
+
+### A2 打通所有创建、读写和引擎路径
+
+1. 先接入读取，再开放创建。按 1.1 表逐项改调用方，同时查 `api/settings.py`、`api/admin.py`、`api/workspace.py`、`application/embedding.py`、`manager.py`、`worker.py`。明确区分个人项目根和 shared 引擎目录。对真实业务调用显式传入已授权项目根，禁止隐式落到 notes。嵌套日志、快照父目录在写入前校验并创建，维持原权限、原子写和脱敏行为。
+2. 统一首个管理员、普通注册、个人项目、共享项目及 Agent 私有项目创建。按现有顺序获取协调锁和工作区锁，先处理 request_id 重试，再校验冲突、排他建目录、同事务持久化项目及关联对象和 sync_pending。数据库结果不明时先回查，仅清理本次创建且已确认回滚的空目录。崩溃遗留目录显式报告。配置发布失败可重试，不重复建 Agent、项目或凭证。
+3. 由 `infrastructure/config.py` 和 `infrastructure/runtime/` 统一发布配置。用 BM 支持的 `BASIC_MEMORY_CONFIG_DIR` 指向配置目录。核实对应版本为何设置 `BASIC_MEMORY_HOME`、首次启动和 main 归档行为。若需要占位，用受控非业务空目录，绝不把 project 父目录当 fallback。独立模式的 main 归档后不得因 BM 启动再次登记归档目录。保留未知顶层和有效项目的非托管字段，校验并替换受管路径、模式、默认值，隔离冲突或未知项目条目，不能让 BM 扫描未授权路径。shared 重建只用活动业务项目和空 main。
+4. 将 `/v2/projects/config/sync`、映射读取、统计查询、搜索及重建调用按能力封装。优先使用能提供足够校验证据的公开接口。当前 `views.py` 对 SQLite 和 PostgreSQL 读取 `project(id,external_id,path)`，先保留受控只读适配，按版本与字段能力检测。禁止直接更新 BM 内部表。确认根路径、期望登记、内部 ID、外部 ID 一一对应，无重复或残留错误映射才清 pending。统计不可用需标未知，不能伪造零值。
+5. 复查 `application/search.py` 和 Agent REST/MCP。先鉴权再访问根与引擎。映射过期时拒绝索引检索并提示同步，结果编号不一致拒绝整次请求。普通文件读取不触发全工作区修复。独立模式下验证人类兼容代理，shared 及 Agent 仍拒绝通用代理。
+6. 验证首个管理员、普通注册及后续创建的所有项目均走同一规则。补首次启动中断、同卷重启、新增用户、归档恢复、配置发布中断的回归。引擎模式回切只用单独的隔离夹具演练。
+
+**验收**　新建后只有 config、project 两个用户一级目录。新建、重启、切默认、重建索引均不改变目录。独立和共享两种模式分别检查实际 BM 配置及真实检索结果。
+
+## 4. A 批第二部分 · 空环境重建与验收
+
+### A3 复用首次初始化流程
+
+不新增重置命令。检查 `cli.py`、`infrastructure/deployment.py`、`application/initialization.py`、`application/provisioning.py` 和注册调用链。把以下步骤写入部署手册，并在独立测试环境从零演练。
+
+1. **隔离旧部署。** 选用全新空卷或独立空数据目录和空数据库。检查容器实际挂载、有效数据根及数据库目标。注意 `data_root()` 在新根为空时可能回退到旧挂载 `/var/lib/basic-memory-platform`。不要把旧卷同时挂进新实例，不删除已有卷，不在应用启动时自动清库。暂停原同步任务，避免客户端把旧目录回传。
+2. **按部署模式初始化。** 首次向导模式用空目录运行 `memora`，不传与向导冲突的密钥、数据库或引擎模式覆盖值。按现有向导创建首个管理员、平台库及 shared 引擎库。另用独立临时根测试显式 isolated 配置，按仓库要求先对空平台库运行 `memora db upgrade`，再启动并注册。不要把两种部署配置混用。PostgreSQL 测试用独立可丢弃集群，不能复用同名旧库。
+3. **核对目录。** 管理员和第二个新用户各自只有一个初始私有项目。验证 `users/<新User.id>/project/个人知识库/` 已存在，config 与 project 同级，用户目录没有 notes 和 projects。通过平台再建中文项目、共享项目和 Agent，检查生成的目录与登记。没有 BM 时仍允许本地笔记操作。
+4. **安装并验证 BM。** 按现有后台流程安装固定测试版本，配置引擎并同步项目。核对共享空 main、真实项目映射及文件监听。写入合成笔记、附件和历史版本。保存本轮新生成的 ID 和内容摘要用于后续比对。
+5. **验证持久化。** 用相同卷和相同数据库重启进程、重建容器。管理员能登录，不再次进入向导，不生成重复账号、项目、目录或新 UUID。模拟首次提交中断，沿用已有恢复逻辑重试，不覆盖未知部署。遇到旧目录、错误挂载或缺失部署凭据时停止并报告，不能自动清空或静默接管。
+6. **建立同步。** 从新用户的实际 ID 取得相对路径，映射到 NAS 宿主机。新建同步任务，首次下行到空客户端目录并核对差异，再测试双向编辑。严禁将 config、数据库、共享引擎目录或整个 users 选为同步源。
+
+**通过条件**　能在两个互相隔离的全新环境分别完成初始化。原实例重启时 ID 不变，第二次全新安装生成独立 ID。无需读取旧文件、复制数据库或填写旧项目映射。
+
+### A4 前端与同步说明
+
+- 建议新增只读人类接口 `GET /api/workspace/storage`。响应含本人相对同步根 `users/<User.id>/project/`、项目 ID、相对路径、目录状态和登记状态。区分 missing、conflict、ready 和 sync_pending。不得向通用 `project_payload`、Agent、MCP、管理概览、异常或日志添加绝对路径。宿主机映射没有可靠来源时只显示相对路径。
+- 在 `frontend/src/api/contracts.ts`、`api/client.ts`、`state.ts`、`Projects.vue` 接入，提供复制和缺失提示。账号切换清空，过期响应丢弃，失败可重试。禁止客户端提交任意根路径。文案明确复制的是相对路径，整库同步包含归档和 Agent 项目。
+- 更新 README、架构文档和首次部署手册。给出空环境重建、实际目录示例、持久卷核验和首次同步步骤。提示旧同步任务不能与新任务同时写。外部新增文件夹不自动创建项目。只下载与双向同步分别说明测试边界。
+
+### A5 批次验收
+
+固定一个真实 BM 版本完成空库初始化 → 注册 → 建库与写入 → 索引 → 重启 → 同卷重建容器 → 再次检索。另用空根演练初始化中断与重试。附目录、ID、文件摘要、映射对比和四种部署组合的实测情况，标明未验证项。
+
+## 5. B 批 · 改名与外部目录异常
+
+### B1 显示名与目录名分开操作
+
+- 仅工作区所有者可操作，使用现有项目路由前缀，建议 `PATCH /api/workspace/projects/{project_id}/name`。请求含 name、显式 move_directory、预期版本及 request_id。服务端维护独立修订号，新增字段另建迁移，不复用授权版本。普通改名默认不动文件夹，界面展示现在和完成后的两个名称。Agent 私有项目名称沿用 Agent 生命周期约束，不能绕过 Agent 逻辑改变归属。
+- 如果选择同步改目录，提示影响单库同步路径，预检占用、大小写变化和外部同步。采用可恢复任务，先冻结该项目入口并等待读写排空，停止相关监听，记录操作意图，同卷排他改名，事务更新名称、目录及映射状态，再登记、校验、恢复服务。仅大小写变化用任务独占的临时中间名。在 shared 下遵守实例锁顺序并提示引擎短暂停用范围。在项目改名任务中持久化源名、目标名、任务阶段及数据库版本。中断后核实两端目录和事务结果，未提交时复原原名，已提交时重试登记。归属不明、两端同时存在或出现新写入时停止，禁止覆盖。
+- 同一请求重复提交返回原结果，旧版本或目标占用返回 409。原 ID、文件内容、权限、历史及默认关系不变。并发创建、归档、改名、写入、撤权和服务重启均需覆盖。
+
+### B2 外部改名后重新关联
+
+- 原目录缺失时禁止自动创建、自动扫描认领或按相似名称匹配。阻止 BM 重新生成空目录或将缺失目录解释为批量删除。服务端只列本人 project 下未被占用的直接子目录，排除归档、链接和非法项。用户确认具体原项目和候选项，客户端传短期候选 ID，服务端复验，禁止原始路径参数。
+- 核实同工作区和该项目此前保留的文件摘要等归属证据。不能证明是原项目时，不把未知内容挂到已有 Agent 授权下，保留离线恢复路径。重新关联沿用 B1 的维护流程。测试其他用户、已绑定目录、候选过期、选择后目录被替换和 BM 离线。
+- 若引擎会自动补目录或其监听无法安全暂停，先实现离线维护入口并报告在线操作未通过，不能用轮询猜测替代验证。
+
+## 6. C 批 · BM 升级保护
+
+### C1 候选版本与适配能力
+
+1. 保留原 `basic-memory-runtime` 作为未设置新指针时的兼容环境。在部署级非同步目录为每个候选创建独立环境，使用最终路径创建 venv，不移动已创建的 venv。引擎专用活动指针以原子替换保存已验证的版本和受控环境 ID。指针存在但非法时拒绝启动引擎，不能误选旧环境。禁止复用平台 `releases/current.json`。
+2. 统一 `runtime_python`、安装版本读取、API 启动、模型探测、重建 worker 和维护命令的解释器来源。安装候选不得改变当前环境，保护安装、索引、重启、平台升级及存储维护的互斥。临时端口、进程和配置完全分离，启动命令使用参数数组。核查 `manager.py` 的环境白名单、子进程退出与超时回收。
+3. 预检先用合成双用户数据。跨版本测试用旧版本真实创建的临时库及其副本，重写所有绝对路径、配置、数据库连接和回环端口并核验，禁止候选实例写到原目录、原数据库或继承个人密钥。PostgreSQL 必须是单独可丢弃实例或测试库，不能与旧实例共用写目标。没有可验证的隔离条件就中止预检。
+4. 明确适配能力和证据。读取有效配置，登记中文、空格及 Agent 前缀目录，按项目写读合成文件，检查项目路径与双编号，测试外部增改删、全文、向量、混合、重排及重建，检查旧文件、附件、元数据和索引变化。未启用的能力记录“不适用”及原因，未能实测记录“未验证”。安装包版本一致、HTTP 200 或 OpenAPI 存在都不足以放行。
+5. 兼容记录至少按平台版本、BM 来源和目标版本、模式、数据库、操作系统及功能配置区分。PyPI 可安装列表不等于已验证列表。区分首次安装与升级，首次安装也要检查必要能力。引擎安装或启动失败时保留本地文件能力，索引失败明确报错，不越权或静默换项目。
+
+### C2 切换、回滚与管理界面
+
+- 用现有 `application/installations.py` 的任务模型扩展阶段，候选安装 → 能力验证 → 备份核验 → 停旧进程 → 切换 → 业务复验 → 完成或恢复。202 返回任务，状态持久化且禁止缓存，重复请求按幂等键处理，资源竞争 409。GET 不启动引擎。重启中断后报告阶段并按持久记录恢复，不能自动重放安装或迁库。
+- 候选安装和预检期间保持现有本地读写。涉及正式库迁移的短切换窗口需明确显示维护范围，阻止与快照不一致的写入。按当前环境和版本生成可验证恢复点。预检失败不切换。切换失败先停止新进程，同时恢复旧解释器、兼容的库和配置、被改写的文件及映射，再验证旧版可用。若无法完整恢复，保持维护状态并显示恢复指引。没有恢复点禁止执行有迁移风险的切换。
+- 管理员页面 `frontend/src/admin/Engine.vue`、`installation.ts`、`InstallProgress.vue` 显示运行版本、候选版本、兼容范围、最近验证结果及失败阶段。按现有 client 和 contracts 扩展。管理员限定，刷新、切页、断网重连、切账号、重复提交、后台失败和重启均回归。不得向普通用户暴露其他用户项目路径。
+- 真实演练至少一组不同且明确记录的 BM 版本，以及一次切换后的失败恢复。使用仓库曾验证过的 1.1.0 作为可选基线，不能据此推定用户安装版本。只测一个版本时标记“跨版本未验证”，不得给该升级组合展示“已验证”。
+
+## 7. 实施时使用的外部契约
+
+- [BM 官方配置说明](https://docs.basicmemory.com/reference/configuration) 支持独立配置目录、结构化项目条目、路径和默认项目。对目标安装版本再核查，不能把未列明的环境变量行为当成长期承诺。
+- [BM 官方 CLI 说明](https://docs.basicmemory.com/reference/cli-reference) 中的 `bm project move` 更新登记路径，文件由调用方搬运。不要同时让 CLI 和平台配置发布器竞争写同一配置。实际版本不存在该命令时不要调用。
+- [BM 项目与文件夹](https://docs.basicmemory.com/concepts/projects-and-folders) 用于核对项目粒度。文档只说明设计依据，运行结果以候选版本实测为准。
+
+## 8. 必测矩阵与失败判定
+
+以下均待执行。测试文件名含“新增”的由实现者创建，复用仓库 unittest、Vitest 和真实集成入口。
+
+| 验收项 | 建议文件 | 通过条件 |
+| --- | --- | --- |
+| T01 路径与约束 | 新增 test_storage_layout.py、test_architecture.py | 规范名与反例、同名跨用户、前缀、超长、保留名、Unicode、软链接、junction、路径替换、禁止散落拼接 |
+| T02 数据库 | test_migrations.py、test_initialization.py | 空库建表、首个管理员、约束与外键、初始化中断重试。保留仓库既有历史修订测试 |
+| T03 业务隔离 | test_app.py、test_workspace.py、test_scoped_search.py、test_shared_engine.py | 两用户、同用户两项目同路径、双 Agent、授权及撤销，详情、列表、历史、写删、预览、图谱、附件、导出、REST/MCP 和代理均不能串库 |
+| T04 生命周期 | test_concurrency.py、test_manager.py | 重试不重复创建，默认切换不搬目录，归档恢复保留 ID，恢复不恢复已撤授权，缺失根不自动建空目录 |
+| T05 全新重建 | test_initialization.py、新增 test_fresh_storage.py | 空目录建库、误挂旧卷、目标占用、凭据缺失、无权限、首次提交中断、同卷重启不重复初始化 |
+| T06 BM 真实运行 | test_live_runtime.py、test_vector_engine.py、test_index_jobs.py | 中文路径、两用户同名项目、模式回切、路径登记、检索、向量重建和监听均有真实证据。保留原有引擎测试，新增全新目录实测 |
+| T07 同步软件 | 新增手工验收记录 | 临时 NAS 测试目录和独立客户端只同步 project。初次下载、新建项目、修改、移动、附件、删除、双端冲突和重启可解释。无真实客户端时标未验证 |
+| T08 改名与重新关联 | 新增 test_project_relocation.py | 只改显示名、改目录、大小写、原目录消失、未知目录、抢占、任务中断、拒绝跨用户认领 |
+| T09 升级 | test_installations.py、新增 test_live_engine_upgrade.py | 旧环境可用，候选失败不污染，版本对实测，指针损坏、库已升级、切换异常、重启和恢复均可验证 |
+| T10 前端 | frontend/tests/workspace.test.ts、installation.test.ts、新增项目存储测试 | 新用户同步根、复制路径、异常、禁用、重复提交、切账号和迟到响应。运行真实浏览器，刷新后状态正确 |
+| T11 部署 | 新增临时集成记录 | SQLite 和 PostgreSQL 分别覆盖 isolated、shared。Linux 容器重建后同卷同路径，Windows 客户端中文目录可用。缺哪项写明哪项 |
+
+A 批需 T01–T07、T10–T11 的相关部分。B 批增加 T08，C 批增加 T09，后批重跑前批关键回归。对每种模式记录成功、失败、跳过和未验证。某个组合未通过时不得把它标为支持。测试可模拟单个故障点，不能用模拟替代真实 BM、数据库、浏览器或同步软件验收。
+
+**最小可人工复核场景**　甲乙各建“工作资料”，各写一份 `周报/本周.md`，分别含唯一标记。甲另建个人库、两个 Agent 和一个有显式成员的共享库。甲切默认，归档一个非默认项目，重启并用原卷重建容器。验证甲只搜到正确项目标记，乙数据逐字不变，撤权 Agent 看不到原共享文件，归档目录可恢复。用临时客户端修改一篇笔记，分别验证磁盘、平台读取、索引命中。升级后复做，核对同步根和相对路径完全相同。
+
+## 9. 命令与证据
+
+在仓库根目录使用独立虚拟环境。先确认测试变量均未指向真实部署。仓库检查脚本首次失败即停止，后续步骤必须标未运行，修复后从头重跑。以下为现有命令，新增测试文件要在创建后再运行。
+
+```powershell
+git status --short
+git rev-parse --short HEAD
+python --version
+node --version
+pnpm --version
+
+# 首次在独立环境运行或依赖变化
+python scripts/check.py --install
+
+# 排查用，确保导入当前工作树
+$env:PYTHONPATH = (Resolve-Path .\backend).Path
+$env:PYTHONUTF8 = "1"
+python -m unittest discover -s tests -p "test_migrations.py" -v
+python -m unittest discover -s tests -p "test_shared_engine.py" -v
+python -m unittest discover -s tests -p "test_storage*.py" -v
+
+# 每批交付前
+python scripts/check.py
+git diff --check
+git status --short
+```
+
+**单独启用真实 BM 测试**　新开测试终端，仅在临时父目录中安装明确版本的官方 BM。以下为 Windows 示例，变量 `$BmVersion` 设为本次待测确切版本。不要复制现有用户运行目录。`test_live_runtime.py` 会在指定根目录创建 integration-workspace。Linux 使用对应虚拟环境 bin/python。不同版本用不同临时根。
+
+```powershell
+$ErrorActionPreference = "Stop"
+$BmVersion = "1.1.0"  # 示例基线，按本轮实测版本修改
+$TestRoot = Join-Path ([IO.Path]::GetTempPath()) ("memora-test-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $TestRoot -ErrorAction Stop | Out-Null
+$Runtime = Join-Path $TestRoot "basic-memory-runtime"
+python -m venv $Runtime
+if ($LASTEXITCODE -ne 0) { throw "创建临时环境失败" }
+$BmPython = Join-Path $Runtime "Scripts\python.exe"
+& $BmPython -m pip install "basic-memory==$BmVersion"
+if ($LASTEXITCODE -ne 0) { throw "安装候选版本失败" }
+$env:PYTHONPATH = (Resolve-Path .\backend).Path
+$env:PYTHONUTF8 = "1"
+$env:MEMORA_TEST_RUNTIME_ROOT = $TestRoot
+try {
+    python -m unittest discover -s tests -p "test_live_runtime.py" -v
+    if ($LASTEXITCODE -ne 0) { throw "真实引擎测试失败" }
+} finally {
+    Remove-Item Env:MEMORA_TEST_RUNTIME_ROOT -ErrorAction SilentlyContinue
+}
+```
+
+这只运行现有真实测试文件及后续加入该文件的测试，不代表已执行跨版本升级。实现 C 批时另写双版本夹具和完整命令，先断言两个解释器、数据库、端口及项目路径均隔离。PostgreSQL 参考 ADR-0009 的独立测试集群要求，先确认可丢弃，使用 `MEMORA_TEST_SETUP_POSTGRES_URL` 时会有建库操作。不得把连接串或令牌写进报告。真实同步客户端、Docker、PostgreSQL、模型不可用时，继续完成其余独立项，逐项标未验证及原因。
+
+## 10. 分批交接与最终报告
+
+给执行模型的续接提示词，按需要替换编号。
+
+> 按全新安装执行，不开发旧数据迁移功能。读取 docs/storage-bm-execution-plan.md 和上一轮交接记录，核对当前 diff 和测试证据。从尚未完成的编号开始，在临时数据中实现并验证该步骤。不要修改其他批次来绕过失败，不能把未运行的测试写成通过。按第 10 节回报，并明确下一步。
+
+每步输出下表，避免长对话丢失关键约束。
+
+| 字段 | 应填写内容 |
+| --- | --- |
+| 当前进度 | 基线提交、批次编号、已完成与下一项 |
+| 实际变更 | 文件、入口、兼容行为、数据库修订、升级与回滚影响 |
+| 执行证据 | 命令、退出码、通过数、失败数、跳过数、未执行原因；区分既有失败和本次回归 |
+| 真实集成 | 平台和 BM 版本对、模式、数据库、系统、浏览器、同步工具，写明模拟边界 |
+| 数据校验 | 文件和附件计数、内容差异、映射唯一性、权限负例、重启和恢复结果，不附用户内容 |
+| 风险和下一步 | 未验证项、复现条件、能否开放该部署组合、恢复入口 |
+
+最终同步更新 ADR、架构说明、README、运维手册和版本兼容记录。交付范围为代码、测试、文档、隔离演练和证据。正式 NAS 重建、切换生产 BM、清空已有卷及发布均为独立运维操作，不属于执行模型本次授权。

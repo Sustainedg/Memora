@@ -1,7 +1,5 @@
 """HTTP routes for Project-scoped dashboards, graphs, and Basic Memory APIs."""
 
-from pathlib import Path
-
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
@@ -23,15 +21,15 @@ from memora.application.projects import ProjectPathViolation
 from memora.auth import authenticated_user, user_workspace
 from memora.infrastructure.db.models import Project, User, Workspace
 from memora.infrastructure.db.session import DATA_ROOT
+from memora.infrastructure.notes.views import (
+    workspace_graph,
+    workspace_summary,
+)
 from memora.infrastructure.runtime.layout import shared_engine
 from memora.manager import (
     ensure_api_server,
     restart_workspace,
     runtime_active,
-)
-from memora.workspace import (
-    workspace_graph,
-    workspace_summary,
 )
 
 router = APIRouter(prefix="/api", tags=["workspace"])
@@ -71,7 +69,7 @@ async def vector_status(
     response.headers["Cache-Control"] = "no-store"
     access = await owner_access(user, project_id, Action.SUMMARY)
     workspace, project = access.workspace, access.project
-    home = projects.home(workspace)
+    storage = projects.storage(workspace)
     job = (
         None if shared_engine() else await request.app.state.indexing.current(workspace)
     )
@@ -79,12 +77,12 @@ async def vector_status(
     if project.memory_project_id and project.memory_project_id != external:
         external = None
     stats = await workspace_summary(
-        home, access.root, external, include_previews=False, vectors_only=True
+        storage, access.root, external, include_previews=False, vectors_only=True
     )
     return {
         "job": job,
         "vectors": stats["vectors"],
-        "running": runtime_active(home),
+        "running": runtime_active(storage.engine_start_dir),
         "sync_pending": workspace.sync_pending or not external,
     }
 
@@ -108,8 +106,8 @@ async def dashboard_status(
 ) -> dict[str, object]:
     access = await owner_access(user, project_id, Action.SUMMARY)
     workspace, project = access.workspace, access.project
-    home = projects.home(workspace)
-    runtime = await ensure_api_server(home, DATA_ROOT)
+    storage = projects.storage(workspace)
+    runtime = await ensure_api_server(storage, DATA_ROOT)
     root = access.root
     memory_project_id = (
         await projects.resolve_memory_id(workspace, project)
@@ -118,7 +116,7 @@ async def dashboard_status(
     )
     if project.memory_project_id and project.memory_project_id != memory_project_id:
         memory_project_id = None
-    summary = await workspace_summary(home, root, memory_project_id)
+    summary = await workspace_summary(storage, root, memory_project_id)
     return {
         **summary,
         "project": project_payload(project),
@@ -136,7 +134,7 @@ async def graph_data(
     project_id: str | None = None, user: User = Depends(authenticated_user)
 ) -> dict[str, object]:
     access = await owner_access(user, project_id, Action.GRAPH)
-    return await workspace_graph(Path(access.workspace.data_dir), access.root)
+    return await workspace_graph(access.root)
 
 
 async def _proxy_project_memory(
@@ -149,8 +147,8 @@ async def _proxy_project_memory(
         or any(segment in {".", ".."} for segment in path.split("/"))
     ):
         raise HTTPException(404, "Basic Memory route not found")
-    home = projects.home(workspace)
-    runtime = await ensure_api_server(home, DATA_ROOT)
+    storage = projects.storage(workspace)
+    runtime = await ensure_api_server(storage, DATA_ROOT)
     if not runtime.get("running"):
         raise HTTPException(
             503, str(runtime.get("reason", "Basic Memory is unavailable"))
@@ -230,4 +228,4 @@ async def memory_api_proxy(
 async def restart(user: User = Depends(authenticated_user)) -> dict[str, bool]:
     workspace = await user_workspace(user)
     _require_private_engine()
-    return {"running": await restart_workspace(Path(workspace.data_dir), DATA_ROOT)}
+    return {"running": await restart_workspace(projects.storage(workspace), DATA_ROOT)}

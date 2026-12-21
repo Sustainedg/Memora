@@ -18,14 +18,20 @@ from memora.application.installations import (
 from memora.auth import administrator, authenticated_user
 from memora.infrastructure.db.models import Project, User, Workspace
 from memora.infrastructure.db.session import DATA_ROOT, sessions
+from memora.infrastructure.notes.views import (
+    known_vector_counts,
+    unknown_vector_counts,
+    workspace_summary,
+)
+from memora.infrastructure.project_storage import SharedEngineStorage
 from memora.infrastructure.runtime.layout import (
     SharedEngine,
-    engine_home,
+    scope_storage,
     shared_engine,
+    shared_scope,
 )
 from memora.infrastructure.runtime.packages import installation_status
 from memora.manager import runtime_active
-from memora.workspace import workspace_summary
 
 router = APIRouter(prefix="/api", tags=["platform administration"])
 
@@ -82,7 +88,7 @@ async def platform_overview(
     ) -> dict[str, object]:
         async with limit:
             return await workspace_summary(
-                engine_home(DATA_ROOT, Path(workspace.data_dir)),
+                scope_storage(DATA_ROOT, workspace),
                 root,
                 project.memory_project_id,
                 include_previews=False,
@@ -92,21 +98,33 @@ async def platform_overview(
     installation = await installation_status(DATA_ROOT, local_only=True)
 
     vector_counts = {"total": 0, "ready": 0, "pending": 0}
+    unknown = False
     for summary in summaries:
         vectors = summary.get("vectors")
-        if isinstance(vectors, dict):
-            for key in vector_counts:
-                vector_counts[key] += int(vectors.get(key, 0))
+        if not isinstance(vectors, dict) or not vectors.get("available", False):
+            # A missing statistic is unknown, never a fabricated zero.
+            unknown = True
+            continue
+        for key in vector_counts:
+            vector_counts[key] += int(vectors.get(key) or 0)
 
     return {
         "users": user_count,
         "workspaces": len(workspaces),
         "projects": len(projects),
-        "notes": sum(int(summary.get("notes", 0)) for summary in summaries),
-        "storage_bytes": sum(
-            int(summary.get("storage_bytes", 0)) for summary in summaries
+        "notes": (
+            None
+            if any(summary.get("notes") is None for summary in summaries)
+            else sum(int(summary["notes"]) for summary in summaries)
         ),
-        "vectors": vector_counts,
+        "storage_bytes": sum(
+            int(summary.get("storage_bytes") or 0) for summary in summaries
+        ),
+        "vectors": (
+            unknown_vector_counts()
+            if unknown
+            else known_vector_counts(vector_counts["total"], vector_counts["ready"])
+        ),
         "basic_memory": installation,
     }
 
@@ -131,7 +149,7 @@ async def start_installation(
 def _shared_scope(_: User = Depends(administrator)) -> SharedEngine:
     if not shared_engine():
         raise HTTPException(404, "Shared engine disabled")
-    return SharedEngine(str(DATA_ROOT / "shared-engine"))
+    return shared_scope(DATA_ROOT)
 
 
 @router.get("/admin/engine/vector-job")
@@ -141,7 +159,9 @@ async def shared_status(
     response.headers["Cache-Control"] = "no-store"
     return {
         "job": await request.app.state.indexing.current(scope),
-        "running": runtime_active(Path(scope.data_dir)),
+        "running": runtime_active(
+            SharedEngineStorage.for_root(DATA_ROOT).engine_start_dir
+        ),
     }
 
 

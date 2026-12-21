@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import shutil
 import sqlite3
 import tempfile
 import time
@@ -9,7 +10,7 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
 
@@ -32,6 +33,31 @@ def setUpModule() -> None:
     from memora.app import app as platform_app
 
     app = platform_app
+
+
+def project_directory(project_id: str) -> Path:
+    """Read the persisted, independently stored directory for one Project."""
+    with closing(sqlite3.connect(_root / "platform.db")) as database:
+        row = database.execute(
+            "SELECT root_path FROM project WHERE id = ?", (UUID(project_id).hex,)
+        ).fetchone()
+    if row is None:
+        raise AssertionError(f"Missing project row: {project_id}")
+    return Path(row[0])
+
+
+def workspace_directory(email: str) -> Path:
+    """Read the persisted storage home of one user's workspace."""
+    with closing(sqlite3.connect(_root / "platform.db")) as database:
+        row = database.execute(
+            "SELECT w.data_dir FROM workspace w"
+            " JOIN user_account u ON u.id = w.owner_id"
+            " WHERE u.email = ?",
+            (email,),
+        ).fetchone()
+    if row is None:
+        raise AssertionError(f"Missing workspace row: {email}")
+    return Path(row[0])
 
 
 class PlatformAuthTests(unittest.TestCase):
@@ -159,12 +185,30 @@ class PlatformAuthTests(unittest.TestCase):
         )
 
         with tempfile.TemporaryDirectory() as root:
+            snapshot = Path(root) / "vector-job.json"
             job = IndexJob(full=True)
-            _save(Path(root), job)
-            restored = _last(Path(root))
+            _save(snapshot, job, Path(root))
+            restored = _last(snapshot, Path(root))
             self.assertEqual(restored.id, job.id)
             self.assertEqual(restored.status, "interrupted")
-            self.assertEqual(_last(Path(root)), restored)
+            self.assertEqual(_last(snapshot, Path(root)), restored)
+
+    def test_unmanaged_project_directory_is_reported_and_left_untouched(self) -> None:
+        from memora.api.dependencies import projects
+
+        orphan = workspace_directory("member@example.com") / "project" / "崩溃遗留"
+        orphan.mkdir(parents=True, exist_ok=True)
+        (orphan / "note.md").write_text("kept", "utf8")
+        self.addCleanup(shutil.rmtree, orphan, True)
+        with self.assertLogs(
+            "memora.application.projects", level="WARNING"
+        ) as captured:
+            self.client.portal.call(projects.report_unmanaged)
+        messages = "\n".join(captured.output)
+        self.assertIn("崩溃遗留", messages)
+        self.assertIn("存在未登记的项目目录", messages)
+        # Reporting never claims or removes the leftover.
+        self.assertEqual((orphan / "note.md").read_text("utf8"), "kept")
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -501,6 +545,37 @@ class PlatformAuthTests(unittest.TestCase):
         self.assertTrue(
             self.client.get("/api/dashboard", headers=headers).json()["sync_pending"]
         )
+
+    def test_missing_directory_keeps_workspace_pending_and_sync_is_recoverable(
+        self,
+    ) -> None:
+        headers = {"Authorization": f"Bearer {self.member_token}"}
+        base = "/api/workspace/projects"
+        created = self.client.post(
+            base, headers=headers, json={"name": "临时项目", "request_id": "2" * 36}
+        )
+        self.assertEqual(created.status_code, 201)
+        root = Path(workspace_directory("member@example.com")) / "project" / "临时项目"
+        self.assertTrue(root.is_dir())
+        root.rmdir()
+        # Restore the directory so this test leaves the shared fixture usable.
+        self.addCleanup(lambda: root.mkdir(exist_ok=True))
+
+        # Synchronizing reports a recoverable conflict instead of a 500.
+        result = self.client.post(base + "/sync", headers=headers)
+        self.assertEqual(result.status_code, 409)
+        self.assertIn("missing", result.json()["detail"].lower())
+        # The workspace stays pending so the next attempt retries it.
+        with closing(sqlite3.connect(_root / "platform.db")) as database:
+            pending = database.execute(
+                "SELECT w.sync_pending FROM workspace w"
+                " JOIN user_account u ON u.id = w.owner_id"
+                " WHERE u.email = ?",
+                ("member@example.com",),
+            ).fetchone()
+        self.assertEqual(pending, (1,))
+        # The healthy projects stay usable while the broken one is pending.
+        self.assertEqual(self.client.get(base, headers=headers).status_code, 200)
 
     def test_revision_read_restore_and_project_scope(self) -> None:
         headers = {"Authorization": f"Bearer {self.member_token}"}
@@ -1105,7 +1180,8 @@ class PrivateAgentTests(unittest.TestCase):
             ).status_code,
             422,
         )
-        root = next((_root / "users").glob(f"*/projects/{a}"))
+        root = project_directory(a)
+        sibling = project_directory(b)
         (root / "example.pdf").write_bytes(b"private")
         self.assertEqual(
             self.client.get(base + "/attachments/example.pdf", headers=auth).content,
@@ -1113,7 +1189,7 @@ class PrivateAgentTests(unittest.TestCase):
         )
         escape = "escape.md"
         try:
-            (root / escape).symlink_to(root.parent / b / "same.md")
+            (root / escape).symlink_to(sibling / "same.md")
             self.addCleanup((root / escape).unlink)
         except OSError as error:
             if os.name != "nt" or error.winerror != 1314:
@@ -1123,13 +1199,11 @@ class PrivateAgentTests(unittest.TestCase):
             import _winapi
 
             link = root / "escape"
-            _winapi.CreateJunction(str(root.parent / b), str(link))
+            _winapi.CreateJunction(str(sibling), str(link))
             self.addCleanup(link.rmdir)
             self.assertTrue(link.is_junction())
             escape = "escape/same.md"
-        self.assertEqual(
-            (root / escape).resolve(), (root.parent / b / "same.md").resolve()
-        )
+        self.assertEqual((root / escape).resolve(), (sibling / "same.md").resolve())
         self.assertEqual(
             self.client.get(base + "/notes/" + escape, headers=auth).status_code, 422
         )
@@ -1139,7 +1213,7 @@ class PrivateAgentTests(unittest.TestCase):
 
     def test_creation_rollback_and_retry(self):
         data = {"name": "Transactional", "request_id": str(uuid4())}
-        before = set((_root / "users").glob("*/projects/*"))
+        before = set((_root / "users").glob("*/project/*"))
         with closing(sqlite3.connect(_root / "platform.db")) as db, db:
             db.execute("""CREATE TRIGGER abort_private BEFORE INSERT ON project
             WHEN NEW.visibility='agent_private' BEGIN SELECT RAISE(ABORT,'test rollback'); END""")
@@ -1159,7 +1233,7 @@ class PrivateAgentTests(unittest.TestCase):
                     ).fetchone()[0],
                     0,
                 )
-                self.assertEqual(set((_root / "users").glob("*/projects/*")), before)
+                self.assertEqual(set((_root / "users").glob("*/project/*")), before)
             finally:
                 db.execute("DROP TRIGGER abort_private")
         with patch(
@@ -1228,7 +1302,7 @@ class PrivateAgentTests(unittest.TestCase):
                 401,
             )
             root.assert_not_called()
-        folder = next((_root / "users").glob(f"*/projects/{pid}"))
+        folder = project_directory(pid)
         folder.rmdir()
         self.assertEqual(
             self.client.post(control + "/enable", headers=self.owner).status_code, 409

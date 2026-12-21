@@ -19,6 +19,16 @@ class Deployment(BaseModel):
     admin_id: str
 
 
+class PendingInstallation(BaseModel):
+    """The private record written before an installation changes anything."""
+
+    model_config = ConfigDict(extra="forbid")
+    secret: str = Field(min_length=48)
+    database_url: str | None
+    admin_id: str
+    engine: dict[str, object] = Field(default_factory=dict)
+
+
 def private_write(path: Path, value: str) -> None:
     with NamedTemporaryFile(
         mode="w", encoding="utf8", dir=path.parent, delete=False
@@ -38,6 +48,13 @@ def private_write(path: Path, value: str) -> None:
 def read_deployment(path: Path) -> Deployment:
     try:
         return Deployment.model_validate_json(path.read_bytes())
+    except ValueError:
+        raise RuntimeError("Invalid installation file. Restore your backup.") from None
+
+
+def read_pending(path: Path) -> PendingInstallation:
+    try:
+        return PendingInstallation.model_validate_json(path.read_bytes())
     except ValueError:
         raise RuntimeError("Invalid installation file. Restore your backup.") from None
 

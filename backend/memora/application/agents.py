@@ -14,6 +14,7 @@ from memora.application.projects import (
     ProjectNotFound,
     ProjectPathViolation,
     ProjectService,
+    ProjectStorageMissing,
     search_ids,
 )
 from memora.domain.agents import (
@@ -148,7 +149,7 @@ class AgentService:
                     root = await self.projects.project_root(workspace, project)
                     if not await asyncio.to_thread(root.is_dir):
                         raise AgentConflict
-                except (OSError, ProjectPathViolation) as error:
+                except (OSError, ProjectPathViolation, ProjectStorageMissing) as error:
                     raise AgentConflict from error
                 agent.status = "active"
                 agent.disabled_at = None

@@ -85,20 +85,25 @@ async function run(action: "sync" | "restart" | "full" | "repair") {
     <template v-if="snapshot && summary">
       <p>
         {{ summary.project.name }} · 存储 {{ size(summary.storage_bytes) }} ·
-        向量就绪 {{ snapshot.vectors.ready }} /
-        {{ snapshot.vectors.total }} 个文本分块
+        <template v-if="snapshot.vectors.available">
+          向量就绪 {{ snapshot.vectors.ready }} /
+          {{ snapshot.vectors.total }} 个文本分块
+        </template>
+        <template v-else>向量统计暂不可用，请先同步项目登记。</template>
       </p>
       <progress
-        v-if="snapshot.vectors.total"
-        :max="snapshot.vectors.total"
-        :value="snapshot.vectors.ready"
+        v-if="snapshot.vectors.available && snapshot.vectors.total"
+        :max="snapshot.vectors.total ?? 0"
+        :value="snapshot.vectors.ready ?? 0"
       ></progress>
-      <p v-if="snapshot.vectors.pending">
+      <p v-if="snapshot.vectors.available && snapshot.vectors.pending">
         还有
         {{ snapshot.vectors.pending }}
         个分块未就绪。若进度没有变化，请补齐向量。
       </p>
-      <p v-else-if="!snapshot.vectors.total">尚未统计到向量分块。</p>
+      <p v-else-if="snapshot.vectors.available && !snapshot.vectors.total">
+        尚未统计到向量分块。
+      </p>
     </template>
     <div v-if="job" role="status">
       <p v-if="job.status === 'running'">

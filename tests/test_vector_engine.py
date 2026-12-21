@@ -10,6 +10,7 @@ import unittest
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from uuid import uuid4
 
 
 class Provider(BaseHTTPRequestHandler):
@@ -48,6 +49,10 @@ class VectorEngineTest(unittest.IsolatedAsyncioTestCase):
             EmbeddingService,
         )
         from memora.infrastructure.config import workspace_configs
+        from memora.infrastructure.project_storage import (
+            UserStorage,
+            ensure_user_layout,
+        )
         from memora.manager import (
             ensure_api_server,
             index_maintenance,
@@ -58,21 +63,27 @@ class VectorEngineTest(unittest.IsolatedAsyncioTestCase):
             Path(os.environ["MEMORA_VECTOR_RUNTIME_ROOT"]).resolve
         )
         total = 0
-        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        data_root = Path(
+            self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
+        )
+        home = UserStorage.for_owner(data_root, str(uuid4()))
+        ensure_user_layout(home)
+        project_root = home.project_root("个人知识库")
+        project_root.mkdir()
         server = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), Provider))
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addAsyncCleanup(asyncio.to_thread, server.shutdown)
         self.addAsyncCleanup(stop_workspace_apis)
         await workspace_configs.initialize(
-            home, home / "notes", {"database_backend": "sqlite"}
+            home, project_root, {"database_backend": "sqlite"}
         )
-        (home / "notes" / "demo.md").write_text(
+        (project_root / "demo.md").write_text(
             "# Demo\n\nFresh fruit in a basket.", encoding="utf8"
         )
         service = EmbeddingService(root)
 
         def counts():
-            with closing(sqlite3.connect(home / "config" / "memory.db")) as db:
+            with closing(sqlite3.connect(home.database)) as db:
                 return db.execute(
                     "SELECT count(*), sum(embedding_status='ready') FROM search_vector_chunks"
                 ).fetchone()

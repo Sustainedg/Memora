@@ -17,7 +17,7 @@ type Platform = {
   projects: number;
   notes: number;
   storage_bytes: number;
-  vectors: { ready: number; total: number };
+  vectors: { ready: number | null; total: number | null; available: boolean };
   basic_memory: { version: string | null };
 };
 const { data, error, loading, load } = useResource<Platform>("admin/overview");
@@ -64,9 +64,11 @@ const { data, error, loading, load } = useResource<Platform>("admin/overview");
         存储占用<strong>{{ size(data.storage_bytes) }}</strong>
       </div>
       <div>
-        向量就绪<strong
-          >{{ data.vectors.ready }} / {{ data.vectors.total }}</strong
-        >
+        向量就绪<strong>{{
+          data.vectors.available
+            ? `${data.vectors.ready} / ${data.vectors.total}`
+            : "未知"
+        }}</strong>
       </div>
     </div>
     <InstallProgress />

@@ -1,7 +1,5 @@
 """HTTP routes for user-scoped Basic Memory settings."""
 
-from pathlib import Path
-
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
 from memora.application.embedding import (
@@ -25,8 +23,9 @@ from memora.auth import administrator, authenticated_user, user_workspace
 from memora.infrastructure.config import workspace_configs
 from memora.infrastructure.db.models import User
 from memora.infrastructure.runtime.layout import (
-    SharedEngine,
+    scope_storage,
     shared_engine,
+    shared_scope,
 )
 from memora.schemas import EmbeddingSettings, SettingsUpdate
 from memora.settings import DATA_ROOT
@@ -43,8 +42,12 @@ async def settings_scope(
     response.headers["Cache-Control"] = "no-store"
     if shared_engine():
         await administrator(user)
-        return SharedEngine(str(DATA_ROOT / "shared-engine"))
+        return shared_scope(DATA_ROOT)
     return await user_workspace(user)
+
+
+def _storage(scope: IndexScope):
+    return scope_storage(DATA_ROOT, scope)
 
 
 @router.post("/embedding/test")
@@ -122,7 +125,7 @@ async def _save(
 async def embedding_settings(
     workspace: IndexScope = Depends(settings_scope),
 ) -> dict[str, object]:
-    config = await workspace_configs.read(Path(workspace.data_dir))
+    config = await workspace_configs.read(_storage(workspace))
     if not config:
         return {
             "configured": False,
@@ -144,7 +147,7 @@ async def embedding_settings(
 async def workspace_settings(
     workspace: IndexScope = Depends(settings_scope),
 ) -> dict[str, object]:
-    config = await workspace_configs.read(Path(workspace.data_dir))
+    config = await workspace_configs.read(_storage(workspace))
     values = {
         key: config.get(key, default)
         for key, default in WORKSPACE_SETTING_DEFAULTS.items()

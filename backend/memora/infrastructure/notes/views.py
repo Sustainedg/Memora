@@ -2,14 +2,43 @@
 
 import asyncio
 import heapq
+import os
 import re
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from typing import Protocol
 
 from memora.infrastructure.config import workspace_configs
 
 WIKILINK = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]")
+
+
+def known_vector_counts(total: int, ready: int) -> dict[str, object]:
+    """Report counted vector chunks."""
+    return {
+        "total": int(total),
+        "ready": int(ready),
+        "pending": int(total - ready),
+        "available": True,
+    }
+
+
+def unknown_vector_counts() -> dict[str, object]:
+    """Report that the statistics could not be read instead of faking zeros."""
+    return {"total": None, "ready": None, "pending": None, "available": False}
+
+
+def registry_key(raw: str) -> str:
+    """Normalize one engine path so registrations can be compared exactly."""
+    return os.path.normcase(str(Path(raw).resolve()))
+
+
+class ViewStorage(Protocol):
+    """Explicit storage paths for the engine that owns one Workspace's data."""
+
+    config_file: Path
+    database: Path
 
 
 def safe_markdown_files(notes_dir: Path) -> list[Path]:
@@ -26,16 +55,26 @@ def safe_markdown_files(notes_dir: Path) -> list[Path]:
 
 
 def _summary(
-    home: Path,
+    storage: ViewStorage,
     project_root: Path | None,
     memory_project_id: str | None,
     include_previews: bool = True,
+    *,
+    scan_notes: bool = True,
 ) -> dict[str, object]:
-    config_dir = home / "config"
-    database = config_dir / "memory.db"
+    database = storage.database
     note_files = safe_markdown_files(project_root) if project_root else []
-    vectors_total = 0
-    vectors_ready = 0
+    if not memory_project_id:
+        # Without a confirmed engine mapping the statistics are unknown, and
+        # must never be presented as an empty index.
+        vectors = unknown_vector_counts()
+    else:
+        counted = _sqlite_vector_counts(database, memory_project_id)
+        vectors = (
+            known_vector_counts(*counted)
+            if counted is not None
+            else unknown_vector_counts()
+        )
     note_files.sort(key=lambda file: file.stat().st_mtime_ns, reverse=True)
     previews = [
         {
@@ -43,10 +82,36 @@ def _summary(
             "modified": int(file.stat().st_mtime * 1000),
             "preview": file.read_text("utf-8", errors="replace")[:800],
         }
-        for file in (note_files[:5] if include_previews else [])
+        for file in (note_files[:5] if include_previews and project_root else [])
     ]
 
-    if database.is_file() and memory_project_id:
+    safe_root = project_root.resolve() if project_root else None
+    storage_bytes = (
+        sum(
+            file.stat().st_size
+            for file in project_root.rglob("*")
+            if file.is_file()
+            and not file.is_symlink()
+            and file.resolve().is_relative_to(safe_root)
+        )
+        if scan_notes and project_root and project_root.exists()
+        else 0
+    )
+    return {
+        "notes": len(note_files) if scan_notes else None,
+        "storage_bytes": storage_bytes if scan_notes else None,
+        "vectors": vectors,
+        "previews": previews,
+    }
+
+
+def _sqlite_vector_counts(
+    database: Path, memory_project_id: str
+) -> tuple[int, int] | None:
+    """Count vector chunks of one project; None when the engine cannot report."""
+    if not database.is_file():
+        return None
+    try:
         with closing(
             sqlite3.connect(f"file:{database.as_posix()}?mode=ro", uri=True)
         ) as connection:
@@ -56,68 +121,56 @@ def _summary(
                     "SELECT name FROM sqlite_master WHERE type='table'"
                 )
             }
-            if {"project", "search_vector_chunks"} <= tables:
-                columns = {
-                    row[1]: row[2].upper()
-                    for row in connection.execute(
-                        "PRAGMA table_info(search_vector_chunks)"
-                    )
-                }
-                if "project_id" in columns:
-                    project_join = (
-                        "p.id=s.project_id"
-                        if "INT" in columns["project_id"]
-                        else "p.external_id=s.project_id"
-                    )
-                    row = connection.execute(
-                        "SELECT count(*), coalesce(sum(s.embedding_status='ready'), 0) "
-                        f"FROM search_vector_chunks s JOIN project p ON {project_join} "
-                        "WHERE p.external_id=?",
-                        (memory_project_id,),
-                    ).fetchone()
-                    vectors_total, vectors_ready = row or (0, 0)
-
-    safe_root = project_root.resolve() if project_root else home
-    storage_bytes = (
-        sum(
-            file.stat().st_size
-            for file in project_root.rglob("*")
-            if file.is_file()
-            and not file.is_symlink()
-            and file.resolve().is_relative_to(safe_root)
-        )
-        if project_root and project_root.exists()
-        else 0
-    )
-    return {
-        "notes": len(note_files),
-        "storage_bytes": storage_bytes,
-        "vectors": {
-            "total": int(vectors_total),
-            "ready": int(vectors_ready),
-            "pending": int(vectors_total - vectors_ready),
-        },
-        "previews": previews,
-    }
+            if not {"project", "search_vector_chunks"} <= tables:
+                return None
+            columns = {
+                row[1]: row[2].upper()
+                for row in connection.execute("PRAGMA table_info(search_vector_chunks)")
+            }
+            if "project_id" not in columns:
+                return None
+            project_join = (
+                "p.id=s.project_id"
+                if "INT" in columns["project_id"]
+                else "p.external_id=s.project_id"
+            )
+            row = connection.execute(
+                "SELECT count(*), coalesce(sum(s.embedding_status='ready'), 0) "
+                f"FROM search_vector_chunks s JOIN project p ON {project_join} "
+                "WHERE p.external_id=?",
+                (memory_project_id,),
+            ).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return (0, 0)
+    return (int(row[0]), int(row[1]))
 
 
 async def workspace_summary(
-    home: Path,
+    storage: ViewStorage,
     project_root: Path | None = None,
     memory_project_id: str | None = None,
     *,
     include_previews: bool = True,
     vectors_only: bool = False,
 ) -> dict[str, object]:
+    """Summarize one authorized Project root; never infer a default notes path."""
+    scan_notes = not vectors_only
     root = (
-        None
-        if vectors_only
-        else await asyncio.to_thread((project_root or home / "notes").resolve)
+        await asyncio.to_thread(project_root.resolve)
+        if scan_notes and project_root is not None
+        else None
     )
     summary = await asyncio.to_thread(
-        _summary, home, root, memory_project_id, include_previews
+        _summary,
+        storage,
+        root,
+        memory_project_id,
+        include_previews,
+        scan_notes=scan_notes,
     )
-    config = await workspace_configs.read(home)
+    config = await workspace_configs.read(storage)
     if config:
         summary["database_backend"] = config.get("database_backend", "sqlite")
         database_url = config.get("database_url")
@@ -126,51 +179,65 @@ async def workspace_summary(
             and isinstance(database_url, str)
             and database_url
         ):
-            import asyncpg
-
-            connection = await asyncpg.connect(
-                database_url.replace("postgresql+asyncpg://", "postgresql://", 1)
+            summary["vectors"] = await _postgres_vector_counts(
+                database_url, memory_project_id
             )
-            try:
-                if memory_project_id and await connection.fetchval(
-                    "SELECT to_regclass('public.project')"
-                ):
-                    project_db_id = await connection.fetchval(
-                        "SELECT id FROM project WHERE external_id=$1", memory_project_id
-                    )
-                    if project_db_id is not None and await connection.fetchval(
-                        "SELECT to_regclass('public.search_vector_chunks')"
-                    ):
-                        project_column_type = await connection.fetchval(
-                            "SELECT data_type FROM information_schema.columns "
-                            "WHERE table_schema='public' AND table_name='search_vector_chunks' "
-                            "AND column_name='project_id'"
-                        )
-                        if project_column_type:
-                            project_filter_value = (
-                                project_db_id
-                                if project_column_type
-                                in {"integer", "bigint", "smallint"}
-                                else memory_project_id
-                            )
-                            total, ready = await connection.fetchrow(
-                                "SELECT count(*), count(*) FILTER (WHERE embedding_status='ready') "
-                                "FROM search_vector_chunks WHERE project_id=$1",
-                                project_filter_value,
-                            )
-                            summary["vectors"] = {
-                                "total": int(total),
-                                "ready": int(ready),
-                                "pending": int(total - ready),
-                            }
-            finally:
-                await connection.close()
     return summary
 
 
-async def resolve_basic_memory_project_id(home: Path, project_root: Path) -> str | None:
+async def _postgres_vector_counts(
+    database_url: str, memory_project_id: str | None
+) -> dict[str, object]:
+    """Count vector chunks from the Postgres engine; unknown when unreadable."""
+    import asyncpg
+
+    if not memory_project_id:
+        return unknown_vector_counts()
+    try:
+        connection = await asyncpg.connect(
+            database_url.replace("postgresql+asyncpg://", "postgresql://", 1)
+        )
+    except (asyncpg.PostgresError, OSError):
+        return unknown_vector_counts()
+    try:
+        if not await connection.fetchval("SELECT to_regclass('public.project')"):
+            return unknown_vector_counts()
+        project_db_id = await connection.fetchval(
+            "SELECT id FROM project WHERE external_id=$1", memory_project_id
+        )
+        if project_db_id is None or not await connection.fetchval(
+            "SELECT to_regclass('public.search_vector_chunks')"
+        ):
+            return unknown_vector_counts()
+        project_column_type = await connection.fetchval(
+            "SELECT data_type FROM information_schema.columns "
+            "WHERE table_schema='public' AND table_name='search_vector_chunks' "
+            "AND column_name='project_id'"
+        )
+        if not project_column_type:
+            return unknown_vector_counts()
+        project_filter_value = (
+            project_db_id
+            if project_column_type in {"integer", "bigint", "smallint"}
+            else memory_project_id
+        )
+        total, ready = await connection.fetchrow(
+            "SELECT count(*), count(*) FILTER (WHERE embedding_status='ready') "
+            "FROM search_vector_chunks WHERE project_id=$1",
+            project_filter_value,
+        )
+    except (asyncpg.PostgresError, OSError):
+        return unknown_vector_counts()
+    finally:
+        await connection.close()
+    return known_vector_counts(int(total), int(ready))
+
+
+async def resolve_basic_memory_project_id(
+    storage: ViewStorage, project_root: Path
+) -> str | None:
     """Resolve a configured local path to Basic Memory's stable external UUID."""
-    bindings = await resolve_project_bindings(home, {project_root})
+    bindings = await resolve_project_bindings(storage, {project_root})
     return bindings[project_root][0] if project_root in bindings else None
 
 
@@ -192,9 +259,10 @@ def _match_projects(
     return matches
 
 
-def _sqlite_registry(database_path: Path) -> list[tuple[int, str, str]]:
+def _sqlite_registry(database_path: Path) -> list[tuple[int, str, str]] | None:
+    """Read the engine project registry; None when the engine cannot report."""
     if not database_path.is_file():
-        return []
+        return None
     try:
         with closing(
             sqlite3.connect(database_path.as_uri() + "?mode=ro", uri=True)
@@ -203,38 +271,48 @@ def _sqlite_registry(database_path: Path) -> list[tuple[int, str, str]]:
                 "SELECT id,external_id,path FROM project"
             ).fetchall()
     except sqlite3.Error:
-        return []
+        return None
 
 
-async def resolve_project_bindings(
-    home: Path, roots: set[Path]
-) -> dict[Path, tuple[str, int]]:
-    """Read routing metadata once per request, never note content."""
+async def read_project_registry(
+    storage: ViewStorage,
+) -> list[tuple[int, str, str]] | None:
+    """Read Basic Memory's project registry once, in a controlled read only way."""
     try:
-        config = await workspace_configs.read(home)
+        config = await workspace_configs.read(storage)
     except (OSError, ValueError):
-        return {}
+        return None
     if config.get("database_backend") == "postgres":
-        import asyncpg
-
         url = config.get("database_url")
         if not isinstance(url, str) or not url:
-            return {}
+            return None
+        import asyncpg
+
         try:
             connection = await asyncpg.connect(
                 url.replace("postgresql+asyncpg://", "postgresql://", 1), timeout=10
             )
-            try:
-                records = await connection.fetch(
-                    "SELECT id,external_id,path FROM project", timeout=10
-                )
-                rows = [(r["id"], str(r["external_id"]), r["path"]) for r in records]
-            finally:
-                await connection.close()
         except (asyncpg.PostgresError, OSError):
-            return {}
-    else:
-        rows = await asyncio.to_thread(_sqlite_registry, home / "config" / "memory.db")
+            return None
+        try:
+            records = await connection.fetch(
+                "SELECT id,external_id,path FROM project", timeout=10
+            )
+        except (asyncpg.PostgresError, OSError):
+            return None
+        finally:
+            await connection.close()
+        return [(row["id"], str(row["external_id"]), row["path"]) for row in records]
+    return await asyncio.to_thread(_sqlite_registry, storage.database)
+
+
+async def resolve_project_bindings(
+    storage: ViewStorage, roots: set[Path]
+) -> dict[Path, tuple[str, int]]:
+    """Read routing metadata once per request, never note content."""
+    rows = await read_project_registry(storage)
+    if rows is None:
+        return {}
     return await asyncio.to_thread(_match_projects, rows, roots)
 
 
@@ -298,8 +376,7 @@ def _file_graph(
     }
 
 
-async def workspace_graph(
-    home: Path, project_root: Path | None = None
-) -> dict[str, list[dict[str, object]]]:
-    root = await asyncio.to_thread((project_root or home / "notes").resolve)
+async def workspace_graph(project_root: Path) -> dict[str, list[dict[str, object]]]:
+    """Build the graph of one explicit, authorized Project root."""
+    root = await asyncio.to_thread(project_root.resolve)
     return await asyncio.to_thread(_graph, root)
