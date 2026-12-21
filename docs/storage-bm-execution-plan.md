@@ -256,4 +256,15 @@ try {
 | 数据校验 | 文件和附件计数、内容差异、映射唯一性、权限负例、重启和恢复结果，不附用户内容 |
 | 风险和下一步 | 未验证项、复现条件、能否开放该部署组合、恢复入口 |
 
+### A3 交接记录（2026-12-21，基线 de2941f）
+
+| 字段 | 记录 |
+| --- | --- |
+| 当前进度 | A0–A2 已提交（de2941f）；本次完成 A3 复用首次初始化流程；下一项 A4 前端与同步说明。 |
+| 实际变更 | 未新增任何命令、API 或迁移 —— A3 只补测试与文档。新增 `tests/test_fresh_install_drill.py`（19 个测试）；README 新增「全新部署演练手册」章节（六步：隔离旧部署、按模式初始化、核对目录、安装 BM、验证持久化、建立同步，含 `data_root()` 遗留目录回退警告与显式 isolated 的 `memora db upgrade` 流程），目录表新增对应跳转，ADR 索引补入 0013。无数据库修订，无升级/回滚影响。 |
+| 执行证据 | `python -m unittest tests.test_fresh_install_drill`：19 通过、0 失败、0 跳过（23–30s）。全量 `unittest discover -s tests`（与 check.py 相同入口、PYTHONPATH=backend）：191 通过、0 失败、11 跳过。`ruff check` / `ruff format --check`：通过。期间发现并修复一次本次回归：drill 测试类在父进程调用 `configure()` 前未清理 `MEMORA_*` 环境变量，全量发现时被早导入模块（test_app）泄漏的变量干扰 —— 已按仓库既有 `patch.dict(os.environ)` + 显式 pop 模式修复；基线（stash 后）验证该失败仅由新测试引入且修复后消失。 |
+| 真实集成 | 模拟边界：全部演练在 Windows 10 临时目录 + 临时 SQLite（`sqlite+aiosqlite:///`）中以 TestClient/子进程完成；向导模式用 `bootstrap_app` HTTP 演练（管理员登录 + 第二账号注册），显式模式用 `python -m memora.cli db upgrade` 子进程演练。未覆盖：真实浏览器向导、Docker、PostgreSQL（无 `MEMORA_TEST_SETUP_POSTGRES_URL`）、真实 BM 安装与 NAS 同步工具 —— 均未运行，不得标为已验证。 |
+| 数据校验 | 两个隔离环境各自完成初始化且 ID 独立（admin/member id 不同、project UUID 集合不相交）；每账号恰好 1 个默认项目；用户根仅 `config/`+`project/`；初始目录 `project/个人知识库/` 存在且无 `notes/`、`projects/`；用户自身 config.json 的 `projects.main` 指向初始目录；shared 模式下 `shared-engine/config/config.json` 的 `main` 指向 `shared-engine/notes`；显式模式不生成 `deployment.json`/`setup.code`；向导交接（无覆盖项时）返回码 2 并提示浏览器初始化。重启持久化与中断恢复由既有测试（test_initialization、test_fresh_storage）覆盖，本次未重复演练真实容器重建。 |
+| 风险和下一步 | 未验证项：① PostgreSQL 初始化组合（缺独立可丢弃集群，复现条件：设置 `MEMORA_TEST_SETUP_POSTGRES_URL` 后运行 test_initialization 的 postgres 用例）；② 真实 BM 安装 + 同卷容器重建 + 再次检索（A5 验收范围，需固定 BM 版本与 Docker）；③ NAS 同步工具实测（无同步客户端）。可开放组合：SQLite × isolated/shared 的临时演练环境。恢复入口：`configure()` 拒绝非空目录并要求还原 deployment.json，不自动清空。下一步进入 A4：新增 `GET /api/workspace/storage` 只读接口（仅相对路径）并接入前端四处文件。 |
+
 最终同步更新 ADR、架构说明、README、运维手册和版本兼容记录。交付范围为代码、测试、文档、隔离演练和证据。正式 NAS 重建、切换生产 BM、清空已有卷及发布均为独立运维操作，不属于执行模型本次授权。

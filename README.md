@@ -40,6 +40,7 @@
 | 我是新手，想快点跑起来 | [🚀 三分钟上手](#-三分钟上手) |
 | 我不太懂"工作区""项目"是什么 | [🧩 核心概念](#-核心概念) |
 | 我已经部署过了，要升级 | [🔄 从旧版本升级](#-从旧版本升级) |
+| 我要做全新重建 / 迁移演练 | [🧪 全新部署演练手册](#-全新部署演练手册) |
 | 我想把 AI（Claude Code / Codex 等）接进来 | [🤖 接 Agent](#-接-agent) |
 | 我要放到服务器上长期跑 | [🐳 Docker 部署](#-docker-部署) |
 | 我要改代码 / 参与开发 | [👨‍💻 开发者指南](#-开发者指南) |
@@ -373,6 +374,80 @@ memora
 
 ---
 
+## 🧪 全新部署演练手册
+
+本节面向**全新重建 / 数据目录迁移**场景：把平台部署到一个新的空数据目录（或新卷、新数据库），而不是复用旧目录。目标布局见 [ADR-0013](docs/decisions/0013-fresh-storage-layout.md)。演练全程在**隔离环境**进行（临时目录 + 临时数据库），不要在正式环境上直接操作。
+
+### 第 1 步：隔离旧部署
+
+- **暂停旧实例**：停掉旧服务进程和所有旧同步任务，演练期间不要让新旧两套平台同时写同一批目录。
+- **新实例用全新的空数据目录 + 空数据库**，不要把旧卷挂进新实例。
+- ⚠️ **遗留目录回退行为**：当 `MEMORA_DATA_DIR` 指向的目录**完全为空**，而旧版遗留目录 `/var/lib/basic-memory-platform` 里存在完整安装（`deployment.json` 或 `platform.db`）时，平台会**自动回退到遗留目录**（见 `data_root()` 的遗留回退逻辑）。所以：
+  - 演练目录不要与遗留目录并存于同一台机器上未做隔离时直接启动；
+  - 只要新目录里有任何安装痕迹（哪怕只有 `deployment.json`），就以新目录为准；
+  - 拿不准时先显式设置 `MEMORA_DATA_DIR`，再核对启动日志中的数据目录路径。
+- **平台永远不会自动清空数据库或目录**。遇到旧目录、挂载错误、凭据缺失等情况会直接停止并报错，需要人工处理 —— 不要指望重启会"自愈"。
+
+### 第 2 步：按部署模式初始化
+
+**方式 A：初始化向导（推荐）**
+
+在一个空数据目录里直接运行 `memora`（不设置 `MEMORA_SECRET_KEY` / `MEMORA_DATABASE_URL` / `MEMORA_ENGINE_MODE` 等覆盖项），打开网页输入安装码（`setup.code`），按向导三步完成。注意：
+
+- 向导创建的部署固定使用 **shared 引擎模式**；
+- 数据目录**非空**（除了 `lost+found`）时向导拒绝启动，报 "Data directory is not empty"；
+- 向导凭据与环境变量覆盖项**不能混用**，同时提供会报 "Do not mix wizard credentials with deployment overrides"。
+
+**方式 B：显式隔离配置（脚本化部署）**
+
+先准备好空数据库（PostgreSQL 用户请使用独立的临时实例，例如 `MEMORA_TEST_SETUP_POSTGRES_URL` 指向的一次性测试库），然后：
+
+```bash
+export MEMORA_DATA_DIR=/srv/memora-data          # 全新空目录
+export MEMORA_DATABASE_URL=...                   # 平台数据库连接串
+export MEMORA_SECRET_KEY=...                     # 至少 32 字节的签名密钥
+
+memora db upgrade                                # 在空库上建立全部表结构
+memora                                           # 启动平台并注册账号
+```
+
+显式配置**不会**生成 `deployment.json` 或 `setup.code`；缺 `MEMORA_SECRET_KEY` 但给了其他覆盖项时会报 "Existing deployment requires MEMORA_SECRET_KEY"，`MEMORA_ENGINE_MODE` 只接受 `isolated` / `shared`。
+
+### 第 3 步：核对目录布局
+
+初始化完成后逐项检查（`$DATA` 是数据目录，`$UID` 是用户 ID）：
+
+| 检查项 | 期望 |
+| --- | --- |
+| 用户根 `$DATA/users/$UID/` | 只有 `config/` 和 `project/` 两项，无 `notes/`、`projects/` |
+| 首个项目 | 每个账号（管理员和第二个注册用户）各自恰好一个默认项目，目录为 `$DATA/users/$UID/project/个人知识库/` |
+| 用户配置 | `$DATA/users/$UID/config/basic-memory/config.json` 中 `projects.main` 指向自己的初始项目目录 |
+| 共享引擎（shared 模式） | `$DATA/shared-engine/config/config.json` 中 `main` 指向 `$DATA/shared-engine/notes`，业务项目以 `p_<Project UUID>` 登记 |
+| 配置与项目 | `config/` 与 `project/` 是同级目录，项目目录全部在同步根 `project/` 之下 |
+
+### 第 4 步：安装并验证 Basic Memory
+
+用平台既有流程安装引擎（**系统管理后台 → 引擎管理**），固定一个真实 BM 版本：
+
+1. 安装完成后确认共享引擎或各独立引擎正常启动；
+2. 共享模式下确认共享 `main` 绑定到空的 `shared-engine/notes`，每个业务项目都登记为独立条目；
+3. 记录本次安装的引擎版本和各项目 ID / 目录摘要，供第 5 步对比。
+
+### 第 5 步：验证持久化
+
+- **同卷重启**：停服后用同一个数据目录 + 同一个数据库重新启动 —— 不应再次进入向导，不产生重复账号、重复项目、重复目录或新 UUID。
+- **中断恢复**：初始化中途被打断（例如首次提交事务前进程退出）后重新启动，平台依靠既有恢复逻辑继续完成初始化，不重建已存在的结构。
+- 任何"旧目录被误挂载 / 凭据缺失 / 数据目录非空"的情况都会**启动失败并明确报错**，此时先修正配置再启动，永远不要手动删库"解决"。
+
+### 第 6 步：建立同步
+
+- 同步根是**相对路径** `users/<User.id>/project/`，实际绝对路径由部署端把该相对路径映射到宿主机（NAS）目录。
+- 首次同步先做**只下载**（客户端目录为空 → 拉取全部内容），验证一致后再开启**双向同步**。
+- ⚠️ **绝不同步**：`config/`、任何数据库文件（`memory.db`、`platform.db` 等）、`shared-engine/`、整个 `users/` —— 同步范围只能是每个用户自己的 `project/` 子目录。
+- 外部新建的文件夹**不会**自动变成项目；归档项目目录保留在磁盘上但不出现在有效项目映射里，恢复必须走平台内的恢复流程。
+
+---
+
 ## 🐳 Docker 部署
 
 首次部署**不需要 `.env`**，默认映射 `127.0.0.1:8787`，数据存在命名卷 `platform-data` 里。
@@ -516,6 +591,7 @@ python scripts/check.py             # 日常运行
 | [0010](docs/decisions/0010-maintenance.md) | 维护任务与幂等 |
 | [0011](docs/decisions/0011-platform-self-upgrade.md) | 平台原地升级 |
 | [0012](docs/decisions/0012-memora-rename.md) | 平台更名为 Memora 与兼容层 |
+| [0013](docs/decisions/0013-fresh-storage-layout.md) | 全新安装的存储布局与 Basic Memory 升级边界 |
 
 ---
 
