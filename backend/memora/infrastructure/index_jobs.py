@@ -72,7 +72,17 @@ def _last(snapshot: Path, root: Path, active: bool = False) -> IndexJob | None:
         return None
     if not path.exists():
         return None
-    job = IndexJob.model_validate_json(path.read_bytes())
+    # A concurrent Windows writer can replace the snapshot while it is read;
+    # the writer side already retries, so the reader mirrors that tolerance.
+    for attempt in range(5):
+        try:
+            payload = path.read_bytes()
+            break
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.05)
+    job = IndexJob.model_validate_json(payload)
     if not active and job.status == "running":
         job.status = "interrupted"
         job.finished_at = datetime.now(UTC)

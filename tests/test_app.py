@@ -4,6 +4,7 @@ import asyncio
 import os
 import shutil
 import sqlite3
+import subprocess
 import tempfile
 import time
 import unittest
@@ -849,7 +850,25 @@ class PlatformAuthTests(unittest.TestCase):
 
 
 def tearDownModule() -> None:
-    _data_directory.cleanup()
+    try:
+        # A live engine test may leave a real Basic Memory process holding the
+        # workspace database open; stop it before the directory is removed.
+        from memora.manager import stop_workspace_apis
+
+        asyncio.run(stop_workspace_apis())
+    except BaseException:  # noqa: BLE001 - teardown must never mask test results
+        pass
+    # On Windows, terminate_process returns before the OS releases the
+    # engine's memory.db handle; retrying the removal for a few seconds
+    # reliably clears it (verified: attempt 1 always succeeds).
+    for attempt in range(10):
+        try:
+            _data_directory.cleanup()
+            return
+        except (PermissionError, OSError):
+            if attempt == 9:
+                raise
+            time.sleep(0.5)
 
 
 class PrivateAgentTests(unittest.TestCase):
@@ -1531,12 +1550,22 @@ class PrivateAgentTests(unittest.TestCase):
                 cache, Path(home) / "config" / "fastembed_cache", dirs_exist_ok=True
             )
         runtime = _root / "basic-memory-runtime"
-        runtime.symlink_to(
-            Path(os.environ["MEMORA_TEST_RUNTIME_ROOT"]).resolve()
-            / "basic-memory-runtime",
-            target_is_directory=True,
+        target = Path(os.environ["MEMORA_TEST_RUNTIME_ROOT"]).resolve() / (
+            "basic-memory-runtime"
         )
-        self.addCleanup(runtime.unlink)
+        try:
+            runtime.symlink_to(target, target_is_directory=True)
+        except OSError:
+            # Unprivileged Windows accounts cannot create symlinks; a junction
+            # provides the same visibility for the engine start directory.
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(runtime), str(target)],
+                check=True,
+                capture_output=True,
+            )
+            self.addCleanup(lambda: os.path.islink(runtime) or runtime.unlink())
+        else:
+            self.addCleanup(runtime.unlink)
         sync = self.client.post(self.projects + "/sync", headers=self.owner)
         self.assertEqual(sync.json(), {"synced": True})
         with closing(sqlite3.connect(_root / "platform.db")) as db, db:

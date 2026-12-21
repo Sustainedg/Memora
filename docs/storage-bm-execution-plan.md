@@ -278,4 +278,33 @@ try {
 | 数据校验 | 响应断言：sync_root == `users/<uid>/project`，项目 path 前缀为 sync_root + "/"，path 全部唯一且无反斜杠；missing 演练（新建项目 → rmdir → 再取）报告 missing 且 path/hint 不含绝对路径、不含数据根前缀；response.text 不含数据根绝对路径、不含 "E:"/"C:"、不含 "\\\\"；未认证 401；admin/member 两侧 user_id 与 sync_root 互不相同（workspace 作用域）；请求 GET 无任何客户端路径输入。登记状态在引擎未运行时仍可读取（只读 registry 文件，不触发 ensure_api_server）。 |
 | 风险和下一步 | 未验证项：① 真实浏览器复制与面板交互（无浏览器环境，复现条件：在可运行 Playwright/真实浏览器的环境打开 /app/settings/projects 核对复制与提示）；② NAS 同步实测（无客户端）；③ PostgreSQL/Docker 组合（同 A3）。安全隐患复核：`project_payload` 未改动（仍 pathless）；Agent/MCP/管理概览/异常消息/日志均未引入绝对路径；架构守卫 `test_paths_are_built_only_by_storage_objects` 强制相对路径只能由 UserStorage 属性 + relative_to 派生。可开放组合：SQLite × isolated/shared。恢复入口：storage 接口为纯只读，失败时前端"重试"重新拉取即可。下一步进入 A5 批次验收：固定真实 BM 版本做空库初始化→注册→建库写入→索引→重启→同卷重建容器→再次检索，另演练初始化中断与重试，附四种部署组合实测表（环境不可用项标未验证）。 |
 
+### A5 交接记录（2026-12-21，基线 acf315c）
+
+**版本固定**　basic-memory==1.1.0，安装于临时运行目录 `%TEMP%/memora-a5-runtime/basic-memory-runtime`（独立 venv，`pip install basic-memory==1.1.0`；`import basic_memory` 核对为 1.1.0）。测试经 `MEMORA_TEST_RUNTIME_ROOT` 注入，`test_app.py` 与新验收测试在各自临时数据根内做 `basic-memory-runtime` 目录联接（Windows junction，非管理员用 `mklink /J` 回退）指向该 venv。
+
+**验收链路实测（SQLite × isolated，Windows 10，全部为临时目录/临时库/隔离引擎/合成笔记）**
+
+新增 `tests/test_a5_acceptance.py`（子进程分阶段编排，等价"同卷重建容器"：同一数据根 + 同一 platform.db + 全新解释器进程）：
+
+1. **seed 阶段**（空库初始化 → 注册 → 建库写入 → 索引）：全新空目录初始化 → 注册管理员 a5-admin@example.org 与成员 a5-member@example.org（2 用户、1 管理员）→ 双方各建同名项目"工作资料"（不同用户）并写入 `周报/本周.md`（含 `adminmarker:`/`membermarker:` 唯一标记与合成中文句"兽医给宠物看病。"），管理员默认库写入 `个人/园艺.md` → 双方 `/api/workspace/projects/sync` 均返回 `{"synced": true}` → POST `/api/workspace/vector-job`（full=true）轮询至 succeeded，向量 available、pending=0 → 索引后检索"兽医"命中 adminmarker 标记（引擎 30s 内出结果）→ 落盘 fixture.json（目录/ID/摘要/映射）→ 停引擎进程（冷启动前提）。
+2. **restart 阶段**（同卷重建容器替代 → 再次检索）：全新进程读同一卷：仍是 1 管理员、无 setup.code、平台 2 用户 4 项目不变 → 管理员原凭据登录成功（ID 不变）→ 笔记 SHA-256 逐字不变 → root_path 与 memory_project_id 不变 → 再次检索"兽医"仍命中同一标记 → POST `/api/workspace/runtime/restart` 返回 `{"running": true}` 后第三次检索命中 → 映射对比：4 个项目映射完全一致，且两用户同名项目映射到不同引擎项目（UUID 断言不相等）→ 成员笔记摘要不变，管理员访问成员项目笔记返回 404（越界负例）。
+3. **interrupt 演练**（空根初始化中断与重试）：空根 initialize 写入 deployment.json → 模拟发布中断（deployment.json → deployment.pending）→ `recover_publication` 返回 True 恢复 → 对已完成部署重复 initialize 抛 `OccupiedDatabase`（拒绝重建）→ 管理员 ID 不变、初始项目仍在 `users/<uid>/project/个人知识库`。
+
+**目录、ID 与映射对比（fixture.json 实录，均为临时目录数据）**　数据根布局：`platform.db` + `users/<用户ID>/{config/basic-memory, project/<项目>}` + `users/<uid>/config/memora/runtime/vector-job.json`；管理员同步根 `users/f8d04706-04ff-4f48-8e9c-f76e9424b0c6/project`。管理员 `工作资料`（aa769c29-ea32-47d9-85ae-3a0bec5afd7d）→ 引擎项目 0ec02fba-4094-4647-a753-2b2045c36f58；成员同名 `工作资料`（c8bd3832-7e63-4be1-9edf-895a0a87dc71）→ 7b2bda65-ad61-4954-b05b-cc4270823c61（映射唯一、不冲突）；两个默认库映射 e0807095-… / d9e4423f-…。笔记摘要：管理员 `5065488d…16ce5`、成员 `841eaebb…147d9f`，restart 后逐字一致。引擎 memory.db（只读核对）：entity=2、search_vector_chunks=2、向量嵌入行=2，实体 permalink 含 `p-aa769c29-…/周报/本周`（中文路径经真实引擎登记）。vector-job.json 终态 succeeded（completed 2/2）。
+
+**期间发现并修复的真实缺陷（失败先行）**　`backend/memora/infrastructure/index_jobs.py` `_last` 读快照无重试：Windows 上轮询 GET `/api/workspace/vector-job` 与索引任务 `_save` 的 `temp.replace` 并发时读到被替换瞬间的文件，抛 `PermissionError [Errno 13]`（首轮验收 78s 处复现）。按 `_save` 已有写侧重试模式补了读侧 5×0.05s 重试后全链路通过；该修复对非 Windows 无行为差异。
+
+**执行证据**　`MEMORA_TEST_RUNTIME_ROOT=<临时运行根> python -m unittest tests.test_a5_acceptance`：2 通过（full 132.7s + interrupt）、0 失败。标准交付门禁 `python scripts/check.py`（未设 `MEMORA_TEST_RUNTIME_ROOT`）从头一次通过：ruff check / ruff format --check 通过，前端 lint / format / vitest（10 文件 40 测试）/ build 通过，unittest 全量 196 测试 OK、0 失败、13 跳过（gated 用例与验收演练按设计跳过）。期间一次手动直跑（未带 MEMORA_DATA_DIR 环境变量）曾误写仓库默认 `platform-data`：已从该临时库删除误建的 a5-admin 行与用户目录并还原（原有数据未动）；验收测试本身经 subprocess env 注入，不受影响。另跑带 `MEMORA_TEST_RUNTIME_ROOT` 的全量 `unittest discover`：FAILED (errors=3, skipped=6)，失败为 test_chinese_search.test_sqlite 与 test_live_runtime 两用例（均为 `sqlite3.OperationalError: unable to open database file`，系全量发现时早导入模块 ambient 环境变量的既有互相污染，与本次改动无关）；基线对照（stash 本次改动后同条件复跑）为 FAILED (errors=4, skipped=6)，多出的 1 项 test_app.test_live_indexed_search（junction 创建失败）已由本次 mklink /J 回退修复 —— 即本次改动在该条件下净改善 1 项、无回归。
+
+**四种部署组合**　① SQLite × isolated：本轮实测（验收链路 + 全部基线门禁，上表）。② SQLite × shared：实测（test_shared_engine 以真实 BM 1.1.0 跑通 shared 引擎登记与检索；test_fresh_storage 覆盖 shared 布局）。③ PostgreSQL × isolated：未验证（无独立可丢弃 PostgreSQL 集群；复现条件：提供 `MEMORA_TEST_SETUP_POSTGRES_URL` 后运行 test_initialization / test_chinese_search 的 postgres 用例与验收链路）。④ PostgreSQL × shared：未验证（同上；另需 shared 引擎在 PostgreSQL 下的组合验证）。Docker 同卷重建容器：未验证（无 Docker 环境）；替代证据为本轮"同卷 + 同库 + 全新解释器进程"的 restart 阶段，但进程级重建不等价于容器重建（镜像、入口点、卷挂载、权限位未覆盖）。NAS 同步实测：未验证（无同步客户端）；README 演练手册第 6 步的同步边界说明仅经文档评审。
+
+| 字段 | 记录 |
+| --- | --- |
+| 当前进度 | A0–A4 已提交（A4 = acf315c）；本次完成 A5 批次验收（真实 BM 1.1.0 验收链路 + 中断演练 + 四组合表 + 一处产品缺陷修复）；A0–A5 全部完成。 |
+| 实际变更 | 修复 `backend/memora/infrastructure/index_jobs.py` `_last`：读 vector-job 快照时补 5×0.05s PermissionError 重试（Windows 写者 `temp.replace` 瞬间占用，与 `_save` 已有写侧重试对称；无 schema/接口/迁移变化，无升级/回滚影响）。新增 `tests/test_a5_acceptance.py`（seed/restart/interrupt 三阶段子进程编排 + fixture 断言，564 行）。`tests/test_app.py`：tearDownModule 先 `stop_workspace_apis` 再 10×0.5s 重试 cleanup（Windows 引擎进程退出后 memory.db 句柄延迟释放）。 |
+| 执行证据 | 失败先行：验收首轮复现 `_last` PermissionError（78s 处），修复后 132.7s 全绿；`unittest tests.test_a5_acceptance` 2 通过 0 失败；标准门禁 `scripts/check.py`（无 runtime env）从头一次通过（ruff check/format + 前端 40 测试 + build + unittest 全量 196 测试 OK 0 失败 13 跳过）。带 runtime env 的全量 discover 存在既有失败（errors=3，与本次改动无关，基线同条件为 errors=4，本次净改善 1 项），已逐项标注；中断演练独立 300s 内完成。 |
+| 真实集成 | 平台（工作树，基线 acf315c）× basic-memory==1.1.0（固定版本独立 venv）× SQLite（isolated 实测、shared 实测）× Windows 10。模拟边界：容器重建以"同卷同库全新进程"替代（无 Docker）；PostgreSQL 两组合未验证；NAS 同步工具未实测。 |
+| 数据校验 | 2 用户 1 管理员 4 项目；两用户同名"工作资料"映射到不同引擎 UUID（唯一性断言）；笔记 SHA-256 重启前后逐字一致；向量任务 succeeded（completed 2/2）、引擎 memory.db 只读核对向量嵌入 2 行；越界负例（管理员读成员笔记 404）；初始化中断恢复后管理员 ID 与初始目录不变、重复初始化被 OccupiedDatabase 拒绝。未写入任何用户真实内容，全部合成笔记与临时目录。 |
+| 风险和下一步 | 未验证项：① Docker 同卷重建容器（复现条件：容器环境挂同一卷跑镜像内平台，按验收链路复核 restart 阶段）；② PostgreSQL × isolated/shared（复现条件：提供 `MEMORA_TEST_SETUP_POSTGRES_URL` 独立可丢弃集群）；③ NAS 同步实测（复现条件：按 README 演练手册第 6 步接真实同步客户端）。未验证项均不得标通过。可开放组合：SQLite × isolated（验收链路实测）、SQLite × shared（基线实测）。恢复入口：初始化中断走 deployment.pending + `recover_publication`；引擎异常走 `/api/workspace/runtime/restart`；向量任务失败快照保留 error 与 stage 可续查。全部 A0–A5 批次完成；后续属运维操作（正式 NAS 重建、切换生产 BM、清空已有卷、发布），不在执行模型本次授权内。 |
+
 最终同步更新 ADR、架构说明、README、运维手册和版本兼容记录。交付范围为代码、测试、文档、隔离演练和证据。正式 NAS 重建、切换生产 BM、清空已有卷及发布均为独立运维操作，不属于执行模型本次授权。
