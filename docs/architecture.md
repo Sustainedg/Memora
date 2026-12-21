@@ -17,7 +17,7 @@
 
 - 后端是 Python、FastAPI 和异步 SQLAlchemy，代码分层为 api（路由与依赖注入）、application（用例服务）、domain（领域规则与模型）、infrastructure（数据库、配置、笔记存储与适配器）；app.py 只负责应用组装和进程生命周期。
 - 平台元数据包含 User、Workspace、Project、Agent、AgentCredential、ProjectAgentGrant 和 AuditEvent。一个 User 通过唯一的 owner_id 拥有一个 Workspace。WorkspaceMember 尚未实现。
-- 用户数据位于 MEMORA_DATA_DIR/users/{user_id}/，包括 config、旧 notes 默认项目和 projects/{project_id} 新项目目录。独立模式传入个人配置目录，共享模式传入 MEMORA_DATA_DIR/shared-engine/config。
+- 用户数据位于 MEMORA_DATA_DIR/users/{user_id}/，只包含 config/ 与 project/ 两类内容；每个项目是 project/ 下的一个以项目名命名的目录（初始项目为 project/个人知识库/）。相对同步根为 users/{user_id}/project/。独立模式传入个人配置目录，共享模式传入 MEMORA_DATA_DIR/shared-engine/config。GET /api/workspace/storage 只向本人返回这些相对路径与目录状态（missing、conflict、ready、待同步登记），绝不返回绝对路径，也不允许客户端提交根路径。
 - MEMORA_DATABASE_URL 决定部署数据库类型。独立模式按 Workspace 创建 SQLite 文件或 PostgreSQL 数据库。共享模式每个部署使用一个引擎库，与平台库分开。
 - 平台更名为 Memora：发行包、命令、Python 包和环境变量前缀分别是 `memora`、`memora`、`memora` 和 `MEMORA_`。旧命令、`BMP_` 变量、旧包名和旧数据目录通过 `compat/` 与回退读取保留，见 [ADR-0012](decisions/0012-memora-rename.md)。
 - Basic Memory 作为独立安装包运行。独立模式为每个活跃 Workspace 启动一个回环 API 子进程。共享模式由后台启动一个回环 API 子进程，禁止通用代理。
@@ -31,7 +31,7 @@
 - [前端架构图](frontend-architecture.html) 与 [ADR-0006](decisions/0006-frontend-spaces.md) 说明双入口和权限边界。Vue Router 以 /app 和 /admin 区分个人空间和管理后台。/app 打开笔记工作台，/admin 仅通过独立地址进入。设置中心的空间统计 GET /api/workspace/overview 只统计所属工作区的活动项目、笔记、已解析链接以及工作区未撤销凭据。GET /api/admin/overview 增加活动项目数，仍仅向管理员提供平台汇总。
 - GET /api/me/profile 与 PUT /api/me/profile 按已认证用户 ID 读取和保存个人资料。迁移 0007_profile 增加 account_profile 表，头像只保存固定尺寸像素数据。资料版本冲突返回 409。
 - 设置中心「项目管理」支持共享项目创建、成员授权。「我的 Agent」和「访问凭据」分别管理生命周期和凭据。顶部搜索框支持当前项目离线查找，以及选择多个项目进行全文、语义和混合检索。设置接口只允许白名单内的标量参数。
-- 注册锁、运行时安装锁和 API 子进程登记是进程内状态；部署文档要求单实例运行。平台元数据使用 Alembic 版本化迁移，并将旧 notes 路径回填为默认 Project。
+- 注册锁、运行时安装锁和 API 子进程登记是进程内状态；部署文档要求单实例运行。平台元数据使用 Alembic 版本化迁移，注册时把旧 notes 目录回填为默认 Project（历史部署仍保留其原始目录）。
 
 [Agent MCP 接入指南](agent-mcp.md) 介绍客户端配置。平台在 /mcp/agent 提供无状态 Streamable HTTP。MCP 和 REST 共用 AgentMemory 应用服务，MCP 仅开放项目发现、笔记列表、读取、创建、更新、删除、搜索和图谱。
 
@@ -167,7 +167,7 @@ Agent API 不提供任意 URL 转发、项目路径、配置文件或工具名�
 
 - 平台元数据数据库负责 User、Workspace、Project、Agent、凭证及授权关系。
 - isolated 模式下每个 Workspace 有独立 Basic Memory 配置目录、API 子进程和数据库。一个 Workspace 内的多个 Project 共享该 Workspace 的上游运行时与数据库；Basic Memory 按 Project ID 隔离知识图谱和搜索数据，不需要为每个 Agent 复制一套数据。
-- 新项目根目录位于 Workspace 管理的目录下，例如 MEMORA_DATA_DIR/users/{user_id}/projects/{project_id}/。不能让 Agent 传任意服务器路径。如支持挂载已有目录，只允许管理员配置的受控映射目录；普通用户和 Agent 不能提交任意服务器路径。
+- 新项目根目录位于用户自己的同步根下，例如 MEMORA_DATA_DIR/users/{user_id}/project/{项目名}/，目录名由平台从项目名派生并校验。不能让 Agent 或客户端传任意服务器路径；挂载已有目录只允许管理员配置的受控映射，普通用户和 Agent 不能提交根路径。GET /api/workspace/storage 面向本人只输出相对路径。
 - 现有 notes 目录迁移为默认 Project 的根路径，避免迁移时改写笔记内容。
 - 文件读写优先通过项目作用域明确的 BasicMemoryAdapter，以保持 Markdown、索引和向量状态一致。文件系统适配器仍负责安全路径处理、受控导入和兼容迁移。
 - 搜索、图谱和向量查询在 Project ID 上执行。缓存键至少包含 workspace_id、project_id、actor_id、查询和授权版本。

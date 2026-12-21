@@ -17,7 +17,7 @@ from memora.application.overview import (
     KnowledgeOverview,
     knowledge_overview,
 )
-from memora.application.projects import ProjectPathViolation
+from memora.application.projects import ProjectPathViolation, ProjectStorageMissing
 from memora.auth import authenticated_user, user_workspace
 from memora.infrastructure.db.models import Project, User, Workspace
 from memora.infrastructure.db.session import DATA_ROOT
@@ -25,6 +25,7 @@ from memora.infrastructure.notes.views import (
     workspace_graph,
     workspace_summary,
 )
+from memora.infrastructure.project_storage import StoragePathViolation, UserStorage
 from memora.infrastructure.runtime.layout import shared_engine
 from memora.manager import (
     ensure_api_server,
@@ -85,6 +86,91 @@ async def vector_status(
         "running": runtime_active(storage.engine_start_dir),
         "sync_pending": workspace.sync_pending or not external,
     }
+
+
+@router.get("/workspace/storage")
+async def workspace_storage_view(
+    response: Response, user: User = Depends(authenticated_user)
+) -> dict[str, object]:
+    """Human-only read-only view of one workspace's own relative storage layout.
+
+    Every path is relative to MEMORA_DATA_DIR and derived from storage objects;
+    the response never contains absolute paths and never starts an engine.
+    """
+    response.headers["Cache-Control"] = "no-store"
+    workspace = await user_workspace(user)
+    storage = projects.user_storage(workspace)
+    try:
+        sync_root = storage.project_root_dir.relative_to(storage.data_root).as_posix()
+    except ValueError as error:  # pragma: no cover - storage invariant
+        raise HTTPException(503, "存储布局暂不可用，请重试") from error
+    projects_list: list[dict[str, object]] = []
+    all_rows = [(item, False) for item in await projects.list_active(workspace)] + [
+        (item, True) for item in await projects.list_archived(workspace)
+    ]
+    for item, archived in all_rows:
+        status = "ready"
+        hint = ""
+        try:
+            root = await projects.project_root(workspace, item)
+        except ProjectStorageMissing:
+            status = "missing"
+            hint = (
+                "目录缺失：可在原位置重建该文件夹（相对路径见下），或删除登记后重建项目"
+            )
+        except ProjectPathViolation as error:
+            status = "conflict"
+            hint = f"目录状态异常，无法安全访问：{error}"
+        relative = ""
+        if status == "ready":
+            relative = root.relative_to(storage.data_root).as_posix()
+        else:
+            relative = _relative_directory(storage, item)
+        registration = "unregistered"
+        if status == "ready":
+            try:
+                external = await projects.resolve_memory_id(workspace, item)
+            except (ProjectPathViolation, ProjectStorageMissing):
+                external = None
+            registration = (
+                "registered"
+                if external and item.memory_project_id == external
+                else "unregistered"
+            )
+        projects_list.append(
+            {
+                "id": item.id,
+                "name": item.name,
+                "path": relative,
+                "directory_status": status,
+                "registration": registration,
+                "is_default": bool(item.is_default and not archived),
+                "archived": archived,
+                "hint": hint,
+            }
+        )
+    return {
+        "users": f"users/{storage.owner_id}",
+        "user_id": storage.owner_id,
+        "sync_root": sync_root,
+        "shared_engine": shared_engine(),
+        "sync_pending": bool(workspace.sync_pending),
+        "projects": projects_list,
+    }
+
+
+def _relative_directory(storage: UserStorage, item: Project) -> str:
+    """Best-effort relative directory for entries whose root cannot be validated."""
+    if not item.directory_name:
+        return ""
+    try:
+        return (
+            storage.project_root(item.directory_name)
+            .relative_to(storage.data_root)
+            .as_posix()
+        )
+    except (ValueError, StoragePathViolation):
+        return ""
 
 
 @router.get("/workspace/overview")

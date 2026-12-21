@@ -76,3 +76,22 @@ export type Agent = {
     last_used_at: string | null;
   }[];
 };
+
+export type WorkspaceStorageEntry = {
+  id: string;
+  name: string;
+  path: string;
+  directory_status: "ready" | "missing" | "conflict";
+  registration: "registered" | "unregistered";
+  is_default: boolean;
+  archived: boolean;
+  hint: string;
+};
+
+export type WorkspaceStorage = {
+  user_id: string;
+  sync_root: string;
+  shared_engine: boolean;
+  sync_pending: boolean;
+  projects: WorkspaceStorageEntry[];
+};

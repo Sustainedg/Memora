@@ -9,9 +9,11 @@ import {
   RotateCcw,
   Star,
   ArrowUpRight,
+  ClipboardCopy,
 } from "@lucide/vue";
-import type { Project } from "./api/contracts";
-import { api, send, projectsUrl } from "./api/client";
+import type { Project, WorkspaceStorage } from "./api/contracts";
+import { api, send, projectsUrl, storageUrl } from "./api/client";
+import { useResource } from "./api/resource";
 import { projects, current, choose, refresh, toast } from "./state";
 const archived = ref<Project[]>([]),
   shared = ref(false),
@@ -21,6 +23,23 @@ const archived = ref<Project[]>([]),
   error = ref("");
 let alive = true;
 onBeforeUnmount(() => (alive = false));
+const storage = useResource<WorkspaceStorage>(storageUrl);
+const copied = ref("");
+async function copyPath(path: string) {
+  try {
+    await navigator.clipboard.writeText(path);
+    copied.value = path;
+    setTimeout(() => {
+      if (copied.value === path) copied.value = "";
+    }, 2000);
+  } catch {
+    toast("复制失败，请手动选择文本复制");
+  }
+}
+const statusLabel: Record<string, string> = {
+  missing: "目录缺失",
+  conflict: "目录异常",
+};
 let key = "",
   last = "";
 async function list() {
@@ -82,7 +101,7 @@ async function act(
           ? "已恢复项目"
           : "已更新默认项目",
     );
-    await Promise.all([list(), refresh()]);
+    await Promise.all([list(), refresh(), storage.load()]);
   } catch (e) {
     if (alive) toast(e);
   } finally {
@@ -161,5 +180,69 @@ async function act(
     <div class="empty" v-if="show && !archived.length">
       <Archive />暂无归档项目
     </div>
+  </section>
+  <section class="panel">
+    <div class="head">
+      <h2><FolderOpen />同步根目录</h2>
+      <button
+        class="outline"
+        :disabled="storage.loading.value"
+        @click="storage.load"
+      >
+        {{ storage.loading.value ? "加载中…" : "刷新" }}
+      </button>
+    </div>
+    <p class="error" v-if="storage.error.value" role="alert">
+      {{ storage.error.value }}<button @click="storage.load">重试</button>
+    </p>
+    <template v-if="storage.data.value">
+      <p>
+        本账号相对同步根：<code>{{ storage.data.value.sync_root }}/</code>
+        <button
+          class="outline"
+          @click="copyPath(storage.data.value!.sync_root + '/')"
+        >
+          <ClipboardCopy />{{
+            copied === storage.data.value.sync_root + "/"
+              ? "已复制"
+              : "复制相对路径"
+          }}
+        </button>
+      </p>
+      <p>
+        复制的只是相对路径，需拼接在你的 MEMORA_DATA_DIR
+        数据目录下使用。整库同步包含归档项目与 Agent
+        项目的文件夹；外部新增的文件夹不会自动创建项目。
+      </p>
+      <p v-if="storage.data.value.sync_pending" class="error">
+        存在待同步的登记变更，请在版本管理页完成同步后再次核对目录状态。
+      </p>
+      <div
+        class="projectrow row wrap"
+        v-for="p in storage.data.value.projects"
+        :key="p.id"
+      >
+        <span class="avatar"
+          ><FolderOpen v-if="p.directory_status === 'ready'" /><Archive v-else
+        /></span>
+        <div class="truncate">
+          <b>{{ p.name }}</b>
+          <small v-if="p.archived">已归档</small>
+          <small v-if="statusLabel[p.directory_status]" class="error">{{
+            statusLabel[p.directory_status]
+          }}</small>
+          <small v-else-if="p.registration === 'unregistered'">待同步</small>
+          <p>
+            <code>{{ p.path }}</code>
+          </p>
+          <p class="error" v-if="p.hint">{{ p.hint }}</p>
+        </div>
+        <div class="spacer"></div>
+        <button v-if="p.path" class="outline" @click="copyPath(p.path)">
+          <ClipboardCopy />{{ copied === p.path ? "已复制" : "复制相对路径" }}
+        </button>
+      </div>
+    </template>
+    <p class="empty" v-else-if="!storage.error.value">正在读取存储信息…</p>
   </section>
 </template>

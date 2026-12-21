@@ -762,6 +762,91 @@ class PlatformAuthTests(unittest.TestCase):
         )
         self.assertEqual(forbidden.status_code, 403)
 
+    def _storage_headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self.member_token}"}
+
+    def test_workspace_storage_reports_relative_paths_and_statuses(self) -> None:
+        """The human storage view never leaks absolute paths and never starts engines."""
+        from memora.manager import runtime_active
+
+        workspace = workspace_directory("member@example.com")
+        response = self.client.get(
+            "/api/workspace/storage", headers=self._storage_headers()
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        body = response.json()
+        # Registration state is observable without starting the engine.
+        self.assertFalse(runtime_active(workspace / "config" / "basic-memory"))
+        self.assertTrue(body["sync_pending"])
+        entries = body["projects"]
+        self.assertTrue(entries)
+        entry = next(item for item in entries if item["name"] == "个人知识库")
+        self.assertTrue(entry["is_default"])
+        self.assertEqual(entry["archived"], False)
+        expected_root = f"users/{body['user_id']}/project/个人知识库"
+        self.assertEqual(body["sync_root"], f"users/{body['user_id']}/project")
+        self.assertEqual(entry["path"], expected_root)
+        self.assertEqual(entry["directory_status"], "ready")
+        self.assertIn(entry["registration"], {"registered", "unregistered"})
+        self.assertFalse(body["shared_engine"])
+        self.assertEqual(len({item["path"] for item in entries}), len(entries))
+        for item in entries:
+            self.assertTrue(item["path"].startswith(body["sync_root"] + "/"))
+            self.assertIn(item["directory_status"], {"ready", "missing", "conflict"})
+            self.assertIn(item["registration"], {"registered", "unregistered"})
+        # No absolute path anywhere in the payload.
+        self.assertNotIn(str(workspace), response.text)
+        self.assertNotIn(_root.as_posix(), response.text)
+        self.assertNotIn("\\\\", response.text)
+        self.assertNotIn("E:", response.text)
+        self.assertNotIn("C:", response.text)
+
+    def test_workspace_storage_flags_missing_directory(self) -> None:
+        headers = self._storage_headers()
+        created = self.client.post(
+            "/api/workspace/projects", headers=headers, json={"name": "演练缺失"}
+        )
+        self.assertEqual(created.status_code, 201)
+        directory = created.json()["id"]
+        before = self.client.get("/api/workspace/storage", headers=headers).json()
+        entry = next(item for item in before["projects"] if item["id"] == directory)
+        self.assertEqual(entry["directory_status"], "ready")
+        absolute = _root / Path(entry["path"])
+        self.assertTrue(absolute.is_dir())
+        absolute.rmdir()
+        self.addCleanup(lambda: absolute.mkdir(exist_ok=True))
+        after = self.client.get("/api/workspace/storage", headers=headers).json()
+        target = next(item for item in after["projects"] if item["id"] == directory)
+        self.assertEqual(target["directory_status"], "missing")
+        self.assertTrue(target["path"])
+        self.assertTrue(after["sync_pending"])
+        hint = target.get("hint")
+        self.assertIn("相对路径", hint)
+        self.assertNotIn(str(absolute), hint)
+        self.assertNotIn(str(after["projects"][0]["path"]), hint)
+
+    def test_workspace_storage_requires_authentication_and_scopes_to_owner(
+        self,
+    ) -> None:
+        anonymous = self.client.get("/api/workspace/storage")
+        self.assertEqual(anonymous.status_code, 401)
+        admin = self.client.get(
+            "/api/workspace/storage",
+            headers={"Authorization": f"Bearer {self.admin_token}"},
+        )
+        self.assertEqual(admin.status_code, 200)
+        admin_body = admin.json()
+        self.assertTrue(admin_body["projects"])
+        member_body = self.client.get(
+            "/api/workspace/storage", headers=self._storage_headers()
+        ).json()
+        self.assertNotEqual(admin_body["user_id"], member_body["user_id"])
+        self.assertNotEqual(admin_body["sync_root"], member_body["sync_root"])
+        self.assertTrue(admin_body["sync_root"].startswith("users/"))
+        for item in admin_body["projects"]:
+            self.assertTrue(item["path"].startswith(admin_body["sync_root"] + "/"))
+
 
 def tearDownModule() -> None:
     _data_directory.cleanup()

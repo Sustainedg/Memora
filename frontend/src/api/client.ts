@@ -39,6 +39,7 @@ export function send<T>(url: string, method: string, data?: unknown) {
   return api<T>(url, { method, body: JSON.stringify(data) });
 }
 export const projectsUrl = "workspace/projects";
+export const storageUrl = "workspace/storage";
 export const noteUrl = (id: string, path: string) =>
   projectsUrl +
   "/" +
