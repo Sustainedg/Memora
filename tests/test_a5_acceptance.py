@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import json
 import os
+import secrets
 import sqlite3
 import subprocess
 import sys
@@ -18,12 +19,15 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from typing import NoReturn
 from uuid import UUID, uuid4
 
 PASSWORD = "{{SECRET_a5drill9w2m4}}"
 SECRET = "{{SECRET_a5drill4h7qz}}"
 PROJECTS = "/api/workspace/projects"
 INITIAL_PROJECT_NAME = "个人知识库"
+DRILL_TOKEN_ENV = "MEMORA_TEST_A5_DRILL_TOKEN"
+DRILL_MARKER = "a5-drill.json"
 
 
 def _clean_env() -> dict[str, str]:
@@ -40,16 +44,34 @@ def _runtime_root() -> Path:
     return Path(os.environ["MEMORA_TEST_RUNTIME_ROOT"]).resolve()
 
 
-def _stage_env(root: Path) -> dict[str, str]:
+def _drill_env(
+    root: Path,
+    token: str,
+    *,
+    data_dir: Path | None = None,
+    database: Path | None = None,
+    mode: str = "isolated",
+) -> dict[str, str]:
     env = _clean_env()
+    target_data = data_dir if data_dir is not None else root
+    target_database = database if database is not None else root / "platform.db"
     env.update(
-        MEMORA_DATA_DIR=str(root),
-        MEMORA_DATABASE_URL=f"sqlite+aiosqlite:///{(root / 'platform.db').as_posix()}",
+        MEMORA_DATA_DIR=str(target_data),
+        MEMORA_DATABASE_URL=f"sqlite+aiosqlite:///{target_database.as_posix()}",
         MEMORA_SECRET_KEY=SECRET,
+        MEMORA_ENGINE_MODE=mode,
+        MEMORA_TEST_A5_DRILL_TOKEN=token,
         PYTHONPATH=str(Path(__file__).resolve().parents[1] / "backend"),
         PYTHONUTF8="1",
-        MEMORA_TEST_RUNTIME_ROOT=str(_runtime_root()),
     )
+    return env
+
+
+def _stage_env(root: Path, token: str) -> dict[str, str]:
+    env = _drill_env(root, token)
+    runtime = os.environ.get("MEMORA_TEST_RUNTIME_ROOT")
+    if runtime:
+        env["MEMORA_TEST_RUNTIME_ROOT"] = str(Path(runtime).resolve())
     return env
 
 
@@ -67,6 +89,88 @@ def _write_json(path: Path, value: dict[str, object]) -> None:
 
 def _read_json(path: Path) -> dict[str, object]:
     return json.loads(path.read_text("utf-8"))
+
+
+def _claim_drill_root(root: Path) -> str:
+    """Mark a directory as this drill's own target before spawning a phase."""
+    root.mkdir(parents=True, exist_ok=True)
+    token = secrets.token_hex(16)
+    _write_json(root / DRILL_MARKER, {"token": token, "root": str(root.resolve())})
+    return token
+
+
+def _guard_phase_target(root: Path, phase: str) -> None:
+    """Refuse to touch anything except this drill's own explicit installation."""
+    from memora.infrastructure import environment
+    from memora.infrastructure.deployment import data_root, load_config
+    from sqlalchemy.engine import make_url
+
+    def refuse(message: str) -> NoReturn:
+        raise SystemExit(f"A5 drill target check failed ({phase}): {message}")
+
+    target = root.resolve()
+    if not target.is_dir():
+        refuse("target directory does not exist")
+    token = os.environ.get(DRILL_TOKEN_ENV, "")
+    marker = target / DRILL_MARKER
+    if not token or not marker.is_file():
+        refuse("target is not owned by this drill")
+    try:
+        owner = _read_json(marker)
+    except (OSError, ValueError) as error:
+        refuse(f"invalid drill marker: {error}")
+    if (
+        owner.get("token") != token
+        or Path(str(owner.get("root", ""))).resolve() != target
+    ):
+        refuse("drill marker does not match the target")
+    actual = data_root().resolve()
+    if actual != target:
+        refuse(f"active data root is {actual}, expected {target}")
+    for name in ("deployment.json", "setup.code"):
+        if (target / name).exists():
+            refuse(f"unexpected wizard file: {name}")
+    expected_database = (target / "platform.db").resolve()
+    raw_database = environment.get("DATABASE_URL")
+    if raw_database:
+        parsed = make_url(raw_database)
+        if (
+            parsed.get_backend_name() != "sqlite"
+            or not parsed.database
+            or parsed.database == ":memory:"
+            or Path(parsed.database).resolve() != expected_database
+        ):
+            refuse("database URL does not target the drill database")
+    if phase == "interrupt":
+        for name in ("platform.db", "deployment.pending"):
+            if (target / name).exists():
+                refuse(f"interrupt drill requires an empty target, found {name}")
+        return
+    config = load_config(target)
+    if config is None:
+        refuse("drill requires explicit deployment configuration")
+    if config.root.resolve() != target:
+        refuse("deployment configuration root does not match the target")
+    if config.shared:
+        refuse("drill requires isolated engine mode")
+    parsed = make_url(config.database_url)
+    if (
+        parsed.get_backend_name() != "sqlite"
+        or not parsed.database
+        or parsed.database == ":memory:"
+        or Path(parsed.database).resolve() != expected_database
+    ):
+        refuse("deployment database does not target the drill database")
+    if phase == "seed":
+        for name in ("platform.db", "fixture.json"):
+            if (target / name).exists():
+                refuse(f"seed drill requires a fresh target, found {name}")
+    elif phase == "restart":
+        for name in ("platform.db", "fixture.json"):
+            if not (target / name).is_file():
+                refuse(f"restart drill requires seed output, missing {name}")
+    else:
+        refuse(f"unknown phase: {phase}")
 
 
 def _file_digest(path: Path) -> str:
@@ -91,6 +195,14 @@ def _mappings(root: Path) -> dict[str, str | None]:
     with closing(sqlite3.connect(root / "platform.db")) as database:
         rows = database.execute("SELECT id, memory_project_id FROM project").fetchall()
     return {str(row[0]): row[1] for row in rows}
+
+
+def _project_paths(root: Path) -> dict[str, str]:
+    with closing(sqlite3.connect(root / "platform.db")) as database:
+        rows = database.execute(
+            "SELECT id, root_path FROM project ORDER BY id"
+        ).fetchall()
+    return {str(UUID(str(row[0]))): row[1] for row in rows}
 
 
 def _ids(root: Path) -> dict[str, object]:
@@ -183,9 +295,10 @@ def _index_job(
 def _search_until(
     client,
     headers: dict[str, str],
-    project_ids: list[str],
+    project_id: str,
     query: str,
     marker: str,
+    forbidden: str,
     check: unittest.TestCase,
 ) -> list[dict[str, object]]:
     import time
@@ -194,22 +307,37 @@ def _search_until(
     for _ in range(60):
         response = client.post(
             f"{PROJECTS}/search",
-            json={"project_ids": project_ids, "q": query, "mode": "indexed"},
+            json={"project_ids": [project_id], "q": query, "mode": "indexed"},
             headers=headers,
         )
         check.assertEqual(response.status_code, 200, response.text)
         hits = response.json()
         if any(
-            marker in str(hit.get("preview", "")) + str(hit.get("path", ""))
+            hit.get("project_id") == project_id and marker in _hit_text(hit)
             for hit in hits
         ):
             break
         time.sleep(0.5)
+    else:
+        raise AssertionError(
+            "indexed search did not return the expected marker "
+            f"{marker} for project {project_id}: {hits!r}"
+        )
+    matched = [hit for hit in hits if marker in _hit_text(hit)]
+    check.assertEqual(len(matched), 1, matched)
+    for hit in hits:
+        check.assertEqual(hit.get("project_id"), project_id, hit)
+        check.assertNotIn(forbidden, _hit_text(hit))
     return hits
+
+
+def _hit_text(hit: dict[str, object]) -> str:
+    return str(hit.get("preview", "")) + str(hit.get("path", ""))
 
 
 def _seed_phase(root: Path) -> None:
     """空库初始化 → 注册 → 建库与写入 → 索引 → 保存目录/ID/摘要/映射。"""
+    _guard_phase_target(root, "seed")
     from fastapi.testclient import TestClient
     from memora.app import app
     from memora.infrastructure.db.session import upgrade_database
@@ -308,7 +436,13 @@ def _seed_phase(root: Path) -> None:
 
         # 检索命中（重启前基线）。
         hits = _search_until(
-            client, admin, [work_id], "兽医", f"adminmarker:{admin_marker}", check
+            client,
+            admin,
+            work_id,
+            "兽医",
+            f"adminmarker:{admin_marker}",
+            f"membermarker:{member_marker}",
+            check,
         )
         check.assertTrue(hits, "indexed search returned nothing before restart")
 
@@ -332,6 +466,7 @@ def _seed_phase(root: Path) -> None:
                 "admin_note": _file_digest(admin_note),
                 "member_note": _file_digest(member_note),
             },
+            "project_paths": _project_paths(root),
             "mappings": _mappings(root),
         }
         external = state["mappings"][UUID(work_id).hex]
@@ -358,6 +493,7 @@ def _seed_phase(root: Path) -> None:
 
 def _restart_phase(root: Path) -> None:
     """同卷重建容器（同卷同库全新进程替代）→ 再次检索 + 映射对比。"""
+    _guard_phase_target(root, "restart")
     from fastapi.testclient import TestClient
     from memora.app import app
     from memora.infrastructure.db.session import upgrade_database
@@ -402,24 +538,26 @@ def _restart_phase(root: Path) -> None:
         note = _project_root(root, work_id) / "周报" / "本周.md"
         check.assertEqual(_file_digest(note), state["note_digests"]["admin_note"])
 
-        # 同卷同路径：项目 root_path 与重启前完全一致。
+        # 同卷同路径：所有项目 root_path 与重启前快照逐项一致。
+        check.assertEqual(_project_paths(root), state["project_paths"])
+        for project_id, expected_path in state["project_paths"].items():
+            check.assertTrue(Path(expected_path).is_dir(), project_id)
         with closing(sqlite3.connect(root / "platform.db")) as database:
             row = database.execute(
                 "SELECT root_path, memory_project_id FROM project WHERE id = ?",
                 (UUID(work_id).hex,),
             ).fetchone()
-        check.assertEqual(
-            Path(row[0]).resolve(), _project_root(root, work_id).resolve()
-        )
+        check.assertEqual(row[0], state["project_paths"][work_id])
         check.assertEqual(row[1], state["memory_project_id"])
 
         # 再次检索：重启后索引仍命中同一标记。
         hits = _search_until(
             client,
             admin,
-            [work_id],
+            work_id,
             "兽医",
             f"adminmarker:{state['admin']['marker']}",
+            f"membermarker:{state['member']['marker']}",
             check,
         )
         check.assertTrue(hits, "indexed search returned nothing after restart")
@@ -431,9 +569,10 @@ def _restart_phase(root: Path) -> None:
         hits_after = _search_until(
             client,
             admin,
-            [work_id],
+            work_id,
             "兽医",
             f"adminmarker:{state['admin']['marker']}",
+            f"membermarker:{state['member']['marker']}",
             check,
         )
         check.assertTrue(hits_after, "indexed search failed after engine restart")
@@ -469,6 +608,7 @@ def _restart_phase(root: Path) -> None:
 
 def _interrupt_phase(root: Path) -> None:
     """空根演练初始化中断与重试：不覆盖未知部署，恢复后 ID 不变。"""
+    _guard_phase_target(root, "interrupt")
     from memora.application.initialization import InitialSettings, initialize
     from memora.infrastructure.db.initialization import (
         OccupiedDatabase,
@@ -519,7 +659,8 @@ class A5AcceptanceDrill(unittest.TestCase):
     def test_full_acceptance_drill(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temporary:
             root = Path(temporary)
-            env = _stage_env(root)
+            token = _claim_drill_root(root)
+            env = _stage_env(root, token)
             for phase in ("seed", "restart"):
                 subprocess.run(
                     [sys.executable, __file__, phase, str(root)],
@@ -543,12 +684,97 @@ class A5AcceptanceDrill(unittest.TestCase):
 
     def test_interrupted_initialization_drill(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temporary:
+            root = Path(temporary)
+            token = _claim_drill_root(root)
             subprocess.run(
-                [sys.executable, __file__, "interrupt", str(temporary)],
-                env=_stage_env(Path(temporary)),
+                [sys.executable, __file__, "interrupt", str(root)],
+                env=_stage_env(root, token),
                 check=True,
                 timeout=300,
             )
+
+
+class A5DrillIsolationTests(unittest.TestCase):
+    """Mismatched targets must fail before any migration or registration."""
+
+    def _seed(
+        self, target: Path, env: dict[str, str]
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, __file__, "seed", str(target)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+    @staticmethod
+    def _names(path: Path) -> list[str]:
+        return sorted(item.name for item in path.iterdir())
+
+    def test_argument_and_environment_directory_mismatch_writes_nothing(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as target_dir,
+            tempfile.TemporaryDirectory() as env_dir,
+        ):
+            target, other = Path(target_dir), Path(env_dir)
+            token = _claim_drill_root(target)
+            result = self._seed(
+                target,
+                _drill_env(
+                    target,
+                    token,
+                    data_dir=other,
+                    database=other / "platform.db",
+                ),
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("A5 drill target check failed", result.stderr)
+            self.assertEqual(self._names(other), [])
+            self.assertEqual(self._names(target), [DRILL_MARKER])
+
+    def test_database_mismatch_writes_nothing(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as target_dir,
+            tempfile.TemporaryDirectory() as env_dir,
+        ):
+            target, other = Path(target_dir), Path(env_dir)
+            token = _claim_drill_root(target)
+            result = self._seed(
+                target,
+                _drill_env(
+                    target,
+                    token,
+                    database=other / "platform.db",
+                ),
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("A5 drill target check failed", result.stderr)
+            self.assertEqual(self._names(other), [])
+            self.assertEqual(self._names(target), [DRILL_MARKER])
+
+    def test_engine_mode_mismatch_writes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as target_dir:
+            target = Path(target_dir)
+            token = _claim_drill_root(target)
+            result = self._seed(
+                target,
+                _drill_env(target, token, mode="shared"),
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("A5 drill target check failed", result.stderr)
+            self.assertEqual(self._names(target), [DRILL_MARKER])
+
+    def test_unowned_target_writes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as target_dir:
+            target = Path(target_dir)
+            result = self._seed(
+                target,
+                _drill_env(target, secrets.token_hex(16)),
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("A5 drill target check failed", result.stderr)
+            self.assertEqual(self._names(target), [])
 
 
 if __name__ == "__main__":

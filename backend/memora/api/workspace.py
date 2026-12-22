@@ -1,5 +1,7 @@
 """HTTP routes for Project-scoped dashboards, graphs, and Basic Memory APIs."""
 
+from pathlib import Path
+
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
@@ -22,6 +24,7 @@ from memora.auth import authenticated_user, user_workspace
 from memora.infrastructure.db.models import Project, User, Workspace
 from memora.infrastructure.db.session import DATA_ROOT
 from memora.infrastructure.notes.views import (
+    resolve_project_bindings,
     workspace_graph,
     workspace_summary,
 )
@@ -108,47 +111,59 @@ async def workspace_storage_view(
     all_rows = [(item, False) for item in await projects.list_active(workspace)] + [
         (item, True) for item in await projects.list_archived(workspace)
     ]
+    prepared: list[tuple[dict[str, object], Project, Path | None, bool]] = []
+    ready_roots: set[Path] = set()
     for item, archived in all_rows:
         status = "ready"
         hint = ""
+        root: Path | None = None
         try:
             root = await projects.project_root(workspace, item)
         except ProjectStorageMissing:
             status = "missing"
             hint = (
-                "目录缺失：可在原位置重建该文件夹（相对路径见下），或删除登记后重建项目"
+                "目录缺失：请暂停同步，检查挂载并恢复原目录及其中的原始文件"
+                "（相对路径见下）；不要新建同名空文件夹，也不要删除登记来重建项目"
             )
         except ProjectPathViolation as error:
             status = "conflict"
             hint = f"目录状态异常，无法安全访问：{error}"
         relative = ""
-        if status == "ready":
+        if status == "ready" and root is not None:
             relative = root.relative_to(storage.data_root).as_posix()
+            if not archived:
+                ready_roots.add(root)
         else:
             relative = _relative_directory(storage, item)
-        registration = "unregistered"
-        if status == "ready":
-            try:
-                external = await projects.resolve_memory_id(workspace, item)
-            except (ProjectPathViolation, ProjectStorageMissing):
-                external = None
-            registration = (
+        entry: dict[str, object] = {
+            "id": item.id,
+            "name": item.name,
+            "path": relative,
+            "directory_status": status,
+            "registration": "archived" if archived else "unregistered",
+            "is_default": bool(item.is_default and not archived),
+            "archived": archived,
+            "hint": hint,
+        }
+        prepared.append((entry, item, root if status == "ready" else None, archived))
+    # Read the engine registry at most once per request instead of once per
+    # ready project, so a PostgreSQL-backed engine never opens a connection
+    # for every row in the storage view.
+    bindings = (
+        await resolve_project_bindings(projects.storage(workspace), ready_roots)
+        if ready_roots
+        else {}
+    )
+    for entry, item, root, archived in prepared:
+        if not archived and root is not None:
+            binding = bindings.get(root)
+            external = binding[0] if binding else None
+            entry["registration"] = (
                 "registered"
                 if external and item.memory_project_id == external
                 else "unregistered"
             )
-        projects_list.append(
-            {
-                "id": item.id,
-                "name": item.name,
-                "path": relative,
-                "directory_status": status,
-                "registration": registration,
-                "is_default": bool(item.is_default and not archived),
-                "archived": archived,
-                "hint": hint,
-            }
-        )
+        projects_list.append(entry)
     return {
         "users": f"users/{storage.owner_id}",
         "user_id": storage.owner_id,

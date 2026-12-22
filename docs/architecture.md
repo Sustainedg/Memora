@@ -17,7 +17,7 @@
 
 - 后端是 Python、FastAPI 和异步 SQLAlchemy，代码分层为 api（路由与依赖注入）、application（用例服务）、domain（领域规则与模型）、infrastructure（数据库、配置、笔记存储与适配器）；app.py 只负责应用组装和进程生命周期。
 - 平台元数据包含 User、Workspace、Project、Agent、AgentCredential、ProjectAgentGrant 和 AuditEvent。一个 User 通过唯一的 owner_id 拥有一个 Workspace。WorkspaceMember 尚未实现。
-- 用户数据位于 MEMORA_DATA_DIR/users/{user_id}/，只包含 config/ 与 project/ 两类内容；每个项目是 project/ 下的一个以项目名命名的目录（初始项目为 project/个人知识库/）。相对同步根为 users/{user_id}/project/。独立模式传入个人配置目录，共享模式传入 MEMORA_DATA_DIR/shared-engine/config。GET /api/workspace/storage 只向本人返回这些相对路径与目录状态（missing、conflict、ready、待同步登记），绝不返回绝对路径，也不允许客户端提交根路径。
+- 用户数据位于 MEMORA_DATA_DIR/users/{user_id}/，只包含 config/ 与 project/ 两类内容；每个项目是 project/ 下的一个以项目名命名的目录（初始项目为 project/个人知识库/）。相对同步根为 users/{user_id}/project/。独立模式传入个人配置目录，共享模式传入 MEMORA_DATA_DIR/shared-engine/config。GET /api/workspace/storage 只向本人返回这些相对路径与目录状态（missing、conflict、ready）和登记状态（registered、unregistered；归档项目为 archived），绝不返回绝对路径，也不允许客户端提交根路径。
 - MEMORA_DATABASE_URL 决定部署数据库类型。独立模式按 Workspace 创建 SQLite 文件或 PostgreSQL 数据库。共享模式每个部署使用一个引擎库，与平台库分开。
 - 平台更名为 Memora：发行包、命令、Python 包和环境变量前缀分别是 `memora`、`memora`、`memora` 和 `MEMORA_`。旧命令、`BMP_` 变量、旧包名和旧数据目录通过 `compat/` 与回退读取保留，见 [ADR-0012](decisions/0012-memora-rename.md)。
 - Basic Memory 作为独立安装包运行。独立模式为每个活跃 Workspace 启动一个回环 API 子进程。共享模式由后台启动一个回环 API 子进程，禁止通用代理。

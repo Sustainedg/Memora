@@ -795,7 +795,10 @@ class PlatformAuthTests(unittest.TestCase):
         for item in entries:
             self.assertTrue(item["path"].startswith(body["sync_root"] + "/"))
             self.assertIn(item["directory_status"], {"ready", "missing", "conflict"})
-            self.assertIn(item["registration"], {"registered", "unregistered"})
+            if item["archived"]:
+                self.assertEqual(item["registration"], "archived")
+            else:
+                self.assertIn(item["registration"], {"registered", "unregistered"})
         # No absolute path anywhere in the payload.
         self.assertNotIn(str(workspace), response.text)
         self.assertNotIn(_root.as_posix(), response.text)
@@ -824,8 +827,62 @@ class PlatformAuthTests(unittest.TestCase):
         self.assertTrue(after["sync_pending"])
         hint = target.get("hint")
         self.assertIn("相对路径", hint)
+        self.assertIn("暂停同步", hint)
+        self.assertIn("挂载", hint)
+        self.assertIn("恢复原目录", hint)
+        self.assertIn("原始文件", hint)
+        self.assertNotIn("可在原位置重建该文件夹", hint)
+        self.assertNotIn("删除登记后重建项目", hint)
         self.assertNotIn(str(absolute), hint)
         self.assertNotIn(str(after["projects"][0]["path"]), hint)
+
+    def test_workspace_storage_marks_archived_projects_as_archived(self) -> None:
+        headers = self._storage_headers()
+        created = self.client.post(
+            "/api/workspace/projects", headers=headers, json={"name": "归档目录"}
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        project_id = created.json()["id"]
+        archived = self.client.delete(
+            f"/api/workspace/projects/{project_id}", headers=headers
+        )
+        self.assertEqual(archived.status_code, 200, archived.text)
+        body = self.client.get("/api/workspace/storage", headers=headers).json()
+        target = next(item for item in body["projects"] if item["id"] == project_id)
+        self.assertTrue(target["archived"])
+        self.assertEqual(target["registration"], "archived")
+        self.assertEqual(target["directory_status"], "ready")
+        self.assertFalse(target["is_default"])
+        self.assertEqual(target["hint"], "")
+
+    def test_workspace_storage_reads_the_engine_registry_once_per_request(
+        self,
+    ) -> None:
+        headers = self._storage_headers()
+        for name in ("批量读取一", "批量读取二"):
+            created = self.client.post(
+                "/api/workspace/projects", headers=headers, json={"name": name}
+            )
+            self.assertEqual(created.status_code, 201, created.text)
+        from memora.infrastructure.notes import views
+
+        calls = 0
+        original = views.read_project_registry
+
+        async def counting(storage):
+            nonlocal calls
+            calls += 1
+            return await original(storage)
+
+        with patch.object(views, "read_project_registry", side_effect=counting):
+            body = self.client.get("/api/workspace/storage", headers=headers).json()
+        ready = [
+            item
+            for item in body["projects"]
+            if item["directory_status"] == "ready" and not item["archived"]
+        ]
+        self.assertGreaterEqual(len(ready), 2)
+        self.assertEqual(calls, 1)
 
     def test_workspace_storage_requires_authentication_and_scopes_to_owner(
         self,

@@ -231,7 +231,9 @@ async function act(
           <small v-if="statusLabel[p.directory_status]" class="error">{{
             statusLabel[p.directory_status]
           }}</small>
-          <small v-else-if="p.registration === 'unregistered'">待同步</small>
+          <small v-else-if="!p.archived && p.registration === 'unregistered'"
+            >待同步</small
+          >
           <p>
             <code>{{ p.path }}</code>
           </p>

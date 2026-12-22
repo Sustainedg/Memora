@@ -82,7 +82,7 @@ export type WorkspaceStorageEntry = {
   name: string;
   path: string;
   directory_status: "ready" | "missing" | "conflict";
-  registration: "registered" | "unregistered";
+  registration: "registered" | "unregistered" | "archived";
   is_default: boolean;
   archived: boolean;
   hint: string;

@@ -307,4 +307,15 @@ try {
 | 数据校验 | 2 用户 1 管理员 4 项目；两用户同名"工作资料"映射到不同引擎 UUID（唯一性断言）；笔记 SHA-256 重启前后逐字一致；向量任务 succeeded（completed 2/2）、引擎 memory.db 只读核对向量嵌入 2 行；越界负例（管理员读成员笔记 404）；初始化中断恢复后管理员 ID 与初始目录不变、重复初始化被 OccupiedDatabase 拒绝。未写入任何用户真实内容，全部合成笔记与临时目录。 |
 | 风险和下一步 | 未验证项：① Docker 同卷重建容器（复现条件：容器环境挂同一卷跑镜像内平台，按验收链路复核 restart 阶段）；② PostgreSQL × isolated/shared（复现条件：提供 `MEMORA_TEST_SETUP_POSTGRES_URL` 独立可丢弃集群）；③ NAS 同步实测（复现条件：按 README 演练手册第 6 步接真实同步客户端）。未验证项均不得标通过。可开放组合：SQLite × isolated（验收链路实测）、SQLite × shared（基线实测）。恢复入口：初始化中断走 deployment.pending + `recover_publication`；引擎异常走 `/api/workspace/runtime/restart`；向量任务失败快照保留 error 与 stage 可续查。全部 A0–A5 批次完成；后续属运维操作（正式 NAS 重建、切换生产 BM、清空已有卷、发布），不在执行模型本次授权内。 |
 
+### 复审修复记录（2026-12-22，基线 51aed0b）
+
+| 字段 | 记录 |
+| --- | --- |
+| 当前进度 | 针对 A3–A5 复审的 3 个 P1、4 个 P2 修复；等待复审复核，暂不宣称 A0–A5 验收完成。 |
+| 实际变更 | ① `tests/test_a5_acceptance.py`：seed/restart/interrupt 阶段先校验演练目录归属标记（父进程写入随机 token）、实际 `data_root()`、SQLite 数据库文件、isolated 引擎模式、无向导文件，校验通过前不 import app/session 也不执行迁移或注册；`_search_until` 超时直接失败，并断言命中唯一预期标记、每条结果 `project_id` 为目标项目、不含另一用户唯一标记；seed 保存全部项目 `root_path` 快照，restart 逐项比较；新增 4 个目录/库/模式/归属不一致时零写入反例测试。② `backend/memora/api/workspace.py`：缺失目录提示改为暂停同步、检查挂载、恢复原目录及原始文件，不再引导新建空文件夹或删除登记重建；归档项目登记状态改为 `archived`（不参与待同步展示）；存储视图用一次 `resolve_project_bindings()` 批量解析登记表，不再逐项目读取。③ `frontend/src/Projects.vue`、`contracts.ts`：归档项目不再显示待同步；补充 `@vue/test-utils` 与 `happy-dom` 开发依赖，重写 `frontend/tests/storage.test.ts` 为真实组件挂载测试（归档/缺失渲染、创建请求不含路径、复制相对路径与失败提示、账号切换中止旧请求并丢弃迟到响应）。④ `README.md` 修正遗留目录回退条件（`setup.code` 不算安装痕迹）、初始化中断需重新提交触发恢复、缺失目录恢复指引、归档状态说明；`docs/architecture.md` 同步存储视图登记状态。 |
+| 执行证据 | `python scripts/check.py`：ESLint / Prettier / vue-tsc / Vite 构建通过；Vitest 10 文件 42 测试通过（storage.test.ts 5 测试）；Ruff check/format 通过；unittest 全量 202 测试通过、13 跳过、0 失败（新增 6 个测试）。`tests.test_a5_acceptance.A5DrillIsolationTests` 4 测试通过（确认参数目录与环境目录/数据库/引擎模式/归属不一致时零写入）。 |
+| 真实集成 | 本轮未重跑真实 BM 1.1.0 全链路验收（未设置 `MEMORA_TEST_RUNTIME_ROOT`）；Docker 同卷重建、PostgreSQL 两组合、NAS 同步、真实浏览器交互仍未验证，原交接记录中的真实 BM 证据保留但需重新执行验收链路复核。 |
+| 数据和隔离 | 所有新增测试仅使用临时目录、临时 SQLite 与合成数据；A5 演练零写入反例确认环境指定的其他目录保持空。 |
+| 风险和下一步 | 复核修复后重新执行标准门禁与固定版本真实 BM 验收；通过前不将 A0–A5 标记为全部验收完成。 |
+
 最终同步更新 ADR、架构说明、README、运维手册和版本兼容记录。交付范围为代码、测试、文档、隔离演练和证据。正式 NAS 重建、切换生产 BM、清空已有卷及发布均为独立运维操作，不属于执行模型本次授权。
