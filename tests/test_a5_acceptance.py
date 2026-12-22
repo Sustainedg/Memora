@@ -276,6 +276,8 @@ def _index_job(
     )
     check.assertEqual(response.status_code, 202, response.text)
     job = response.json()
+    payload: dict[str, object] = {}
+    current: dict[str, object] = {}
     for _ in range(600):
         snapshot = client.get(
             "/api/workspace/vector-job",
@@ -283,13 +285,18 @@ def _index_job(
             headers=headers,
         )
         check.assertEqual(snapshot.status_code, 200, snapshot.text)
-        current = snapshot.json()["job"]
+        payload = snapshot.json()
+        current = payload["job"]
         check.assertIsNotNone(current)
-        if current["id"] != job["id"] or current["status"] != "running":
+        check.assertEqual(current["id"], job["id"], current)
+        if current["status"] != "running":
             break
         time.sleep(0.2)
+    else:
+        check.fail(f"vector job {job['id']} did not finish in time: {current}")
+    check.assertEqual(current["id"], job["id"], current)
     check.assertEqual(current["status"], "succeeded", current)
-    return snapshot.json()
+    return payload
 
 
 def _search_until(
@@ -312,10 +319,7 @@ def _search_until(
         )
         check.assertEqual(response.status_code, 200, response.text)
         hits = response.json()
-        if any(
-            hit.get("project_id") == project_id and marker in _hit_text(hit)
-            for hit in hits
-        ):
+        if _validate_search_hits(hits, project_id, marker, forbidden, check):
             break
         time.sleep(0.5)
     else:
@@ -325,10 +329,26 @@ def _search_until(
         )
     matched = [hit for hit in hits if marker in _hit_text(hit)]
     check.assertEqual(len(matched), 1, matched)
+    return hits
+
+
+def _validate_search_hits(
+    hits: list[dict[str, object]],
+    project_id: str,
+    marker: str,
+    forbidden: str,
+    check: unittest.TestCase,
+) -> bool:
+    """Validate one poll response before waiting for a later one."""
+    matched = 0
     for hit in hits:
         check.assertEqual(hit.get("project_id"), project_id, hit)
-        check.assertNotIn(forbidden, _hit_text(hit))
-    return hits
+        text = _hit_text(hit)
+        check.assertNotIn(forbidden, text)
+        if marker in text:
+            matched += 1
+    check.assertLessEqual(matched, 1, hits)
+    return matched == 1
 
 
 def _hit_text(hit: dict[str, object]) -> str:
@@ -775,6 +795,132 @@ class A5DrillIsolationTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("A5 drill target check failed", result.stderr)
             self.assertEqual(self._names(target), [])
+
+
+class _JsonResponse:
+    def __init__(self, payload: object, status_code: int = 200) -> None:
+        self._payload = payload
+        self.status_code = status_code
+        self.text = json.dumps(payload, ensure_ascii=False)
+
+    def json(self) -> object:
+        return self._payload
+
+
+class _SearchClient:
+    def __init__(self, responses: list[list[dict[str, object]]]) -> None:
+        self.responses = iter(responses)
+        self.calls = 0
+
+    def post(self, *_args: object, **_kwargs: object) -> _JsonResponse:
+        self.calls += 1
+        return _JsonResponse(next(self.responses))
+
+
+class _IndexJobClient:
+    def __init__(self, job_id: str, snapshots: list[dict[str, object]]) -> None:
+        self.job_id = job_id
+        self.snapshots = iter(snapshots)
+        self.get_calls = 0
+
+    def post(self, *_args: object, **_kwargs: object) -> _JsonResponse:
+        return _JsonResponse({"id": self.job_id}, status_code=202)
+
+    def get(self, *_args: object, **_kwargs: object) -> _JsonResponse:
+        self.get_calls += 1
+        return _JsonResponse(next(self.snapshots))
+
+
+class A5DrillAssertionTests(unittest.TestCase):
+    """Counterexamples for the acceptance polling helpers themselves."""
+
+    def test_search_poll_rejects_other_project_on_an_early_response(self) -> None:
+        client = _SearchClient(
+            [
+                [
+                    {
+                        "project_id": "other",
+                        "preview": "adminmarker:abc",
+                        "path": "a.md",
+                    }
+                ],
+                [
+                    {
+                        "project_id": "target",
+                        "preview": "adminmarker:abc",
+                        "path": "b.md",
+                    }
+                ],
+            ]
+        )
+        with self.assertRaises(AssertionError):
+            _search_until(
+                client,
+                {},
+                "target",
+                "兽医",
+                "adminmarker:abc",
+                "membermarker:xyz",
+                unittest.TestCase(),
+            )
+        self.assertEqual(client.calls, 1)
+
+    def test_search_poll_rejects_forbidden_marker_on_an_early_response(self) -> None:
+        client = _SearchClient(
+            [
+                [
+                    {
+                        "project_id": "target",
+                        "preview": "adminmarker:abc",
+                        "path": "a.md",
+                    },
+                    {
+                        "project_id": "target",
+                        "preview": "membermarker:xyz",
+                        "path": "b.md",
+                    },
+                ],
+                [
+                    {
+                        "project_id": "target",
+                        "preview": "adminmarker:abc",
+                        "path": "a.md",
+                    }
+                ],
+            ]
+        )
+        with self.assertRaises(AssertionError):
+            _search_until(
+                client,
+                {},
+                "target",
+                "兽医",
+                "adminmarker:abc",
+                "membermarker:xyz",
+                unittest.TestCase(),
+            )
+        self.assertEqual(client.calls, 1)
+
+    def test_index_job_rejects_a_different_succeeded_job(self) -> None:
+        client = _IndexJobClient(
+            "expected",
+            [{"job": {"id": "other", "status": "succeeded"}}],
+        )
+        with self.assertRaises(AssertionError):
+            _index_job(client, {}, "project", unittest.TestCase())
+        self.assertEqual(client.get_calls, 1)
+
+    def test_index_job_accepts_its_own_succeeded_job(self) -> None:
+        client = _IndexJobClient(
+            "expected",
+            [
+                {"job": {"id": "expected", "status": "running"}},
+                {"job": {"id": "expected", "status": "succeeded"}},
+            ],
+        )
+        result = _index_job(client, {}, "project", unittest.TestCase())
+        self.assertEqual(result["job"], {"id": "expected", "status": "succeeded"})
+        self.assertEqual(client.get_calls, 2)
 
 
 if __name__ == "__main__":
