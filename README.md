@@ -538,6 +538,7 @@ pnpm dev
 
 - Vite 开发服务器默认与平台同源发起 API 请求，本地开发请把平台跑在 8787 端口
 - 在 `frontend/` 下运行 `pnpm build` 构建静态资源
+- 前端组件测试使用 Vitest、`@vue/test-utils` 与 `happy-dom`（仅开发依赖，用于真实组件挂载、DOM 交互与账号切换回归；均为活跃维护的开源测试工具）
 - Docker 构建把前端和 Python 应用拆成了独立阶段
 
 ### 跑检查

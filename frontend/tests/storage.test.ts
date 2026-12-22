@@ -181,6 +181,34 @@ it("creates a project through the component without any client-chosen path", asy
   expect(state.choose).toHaveBeenCalledWith("new-id");
 });
 
+it("shows the storage error in the component and retries on demand", async () => {
+  let storageCalls = 0;
+  mocks.api.mockImplementation((url: string) => {
+    if (url === "workspace/projects/archived") return Promise.resolve([]);
+    if (url === "workspace/storage") {
+      storageCalls += 1;
+      if (storageCalls === 1)
+        return Promise.reject(new Error("存储接口不可用"));
+      return Promise.resolve(body());
+    }
+    return Promise.reject(new Error("unexpected request: " + url));
+  });
+  const wrapper = mountProjects();
+  await flushPromises();
+
+  const alert = wrapper.find('[role="alert"]');
+  expect(alert.exists()).toBe(true);
+  expect(alert.text()).toContain("存储接口不可用");
+  const retry = alert
+    .findAll("button")
+    .find((button) => button.text() === "重试");
+  expect(retry).toBeDefined();
+  await retry!.trigger("click");
+  await flushPromises();
+  expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+  expect(wrapper.text()).toContain("users/u1/project/");
+});
+
 it("copies relative paths from the component and reports clipboard failures", async () => {
   const writeText = vi
     .fn<(value: string) => Promise<void>>()

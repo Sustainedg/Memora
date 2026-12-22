@@ -869,7 +869,7 @@ class PlatformAuthTests(unittest.TestCase):
         calls = 0
         original = views.read_project_registry
 
-        async def counting(storage):
+        async def counting(storage: views.ViewStorage):
             nonlocal calls
             calls += 1
             return await original(storage)
