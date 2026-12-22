@@ -19,6 +19,7 @@ export type Project = {
   created_at: string;
   state: string;
   visibility: string;
+  revision: number;
 };
 
 export type VectorCounts = {

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import Members from "./Members.vue";
 
-import { ref, onMounted, onBeforeUnmount } from "vue";
+import { computed, ref, watch, onMounted, onBeforeUnmount } from "vue";
 import {
   FolderOpen,
   Plus,
@@ -10,6 +10,7 @@ import {
   Star,
   ArrowUpRight,
   ClipboardCopy,
+  Pencil,
 } from "@lucide/vue";
 import type { Project, WorkspaceStorage } from "./api/contracts";
 import { api, send, projectsUrl, storageUrl } from "./api/client";
@@ -20,11 +21,103 @@ const archived = ref<Project[]>([]),
   name = ref(""),
   pending = ref(false),
   show = ref(false),
-  error = ref("");
-let alive = true;
+  error = ref(""),
+  editing = ref<Project | null>(null),
+  renameName = ref(""),
+  renameMove = ref(false),
+  renameError = ref("");
+let alive = true,
+  renameKey = "",
+  renameSignature = "";
 onBeforeUnmount(() => (alive = false));
 const storage = useResource<WorkspaceStorage>(storageUrl);
 const copied = ref("");
+const renameTarget = computed(() => renameName.value.trim());
+const caseOnly = computed(() => {
+  const current = editing.value?.name;
+  const target = renameTarget.value;
+  return Boolean(
+    current &&
+    target &&
+    target !== current &&
+    target.toLocaleLowerCase() === current.toLocaleLowerCase(),
+  );
+});
+function requestKey() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(18)), (b) =>
+    b.toString(16).padStart(2, "0"),
+  ).join("");
+}
+function openRename(p: Project) {
+  if (pending.value) return;
+  editing.value = p;
+  renameName.value = p.name;
+  renameMove.value = false;
+  renameError.value = "";
+  renameKey = "";
+  renameSignature = "";
+}
+function closeRename() {
+  if (!pending.value) editing.value = null;
+}
+watch(projects, () => {
+  if (
+    editing.value &&
+    !projects.value.some((item) => item.id === editing.value?.id)
+  ) {
+    editing.value = null;
+    renameError.value = "";
+    renameKey = "";
+    renameSignature = "";
+  }
+});
+async function rename() {
+  if (pending.value || !editing.value) return;
+  const target = editing.value;
+  const next = renameTarget.value;
+  if (!next) {
+    renameError.value = "请输入新名称";
+    return;
+  }
+  if (next === target.name && !renameMove.value) {
+    renameError.value = "请输入与当前名称不同的名称，或选择同步修改项目目录";
+    return;
+  }
+  const signature = JSON.stringify([
+    target.id,
+    target.revision,
+    next,
+    renameMove.value,
+  ]);
+  if (signature !== renameSignature) {
+    renameSignature = signature;
+    renameKey = requestKey();
+  }
+  const requestId = renameKey;
+  const moving = renameMove.value;
+  pending.value = true;
+  renameError.value = "";
+  try {
+    await send<Project>(projectsUrl + "/" + target.id + "/name", "PATCH", {
+      name: next,
+      move_directory: moving,
+      expected_version: target.revision,
+      request_id: requestId,
+    });
+    if (!alive || !projects.value.some((item) => item.id === target.id)) return;
+    editing.value = null;
+    renameKey = "";
+    renameSignature = "";
+    toast(moving ? "已更新项目名称并移动项目目录" : "已更新项目名称");
+    await Promise.all([refresh(), storage.load()]);
+  } catch (e) {
+    if (!alive || !projects.value.some((item) => item.id === target.id)) return;
+    renameError.value = (e as Error).message;
+    toast(e);
+  } finally {
+    if (alive) pending.value = false;
+  }
+}
 async function copyPath(path: string) {
   try {
     await navigator.clipboard.writeText(path);
@@ -71,9 +164,7 @@ async function act(
       const signature = JSON.stringify([name.value, shared.value]);
       if (last !== signature) {
         last = signature;
-        key = Array.from(crypto.getRandomValues(new Uint8Array(18)), (b) =>
-          b.toString(16).padStart(2, "0"),
-        ).join("");
+        key = requestKey();
       }
       const created = await send<Project>(projectsUrl, "POST", {
         name: name.value,
@@ -125,6 +216,66 @@ async function act(
       <Plus />创建项目
     </button>
   </form>
+  <form v-if="editing" class="panel rename" @submit.prevent="rename">
+    <div class="head">
+      <h2><Pencil />修改项目名称</h2>
+      <button
+        type="button"
+        class="outline"
+        :disabled="pending"
+        @click="closeRename"
+      >
+        取消
+      </button>
+    </div>
+    <p>
+      当前名称：<b>{{ editing.name }}</b>
+    </p>
+    <p>
+      完成后名称：<b>{{ renameTarget || "（请输入）" }}</b>
+    </p>
+    <p v-if="editing.visibility === 'agent_private'">
+      Agent 私有项目会同步更新所属 Agent 名称，不改变项目归属和成员授权。
+    </p>
+    <label class="row">
+      <input
+        v-model="renameName"
+        aria-label="新项目名称"
+        maxlength="64"
+        required
+        :disabled="pending"
+      />
+      <span class="row">
+        <input
+          v-model="renameMove"
+          type="checkbox"
+          :disabled="pending"
+        />同时修改项目目录（文件夹）
+      </span>
+    </label>
+    <template v-if="renameMove">
+      <p class="warning">
+        同步修改项目目录会影响单库同步路径。系统会预检目标占用、原目录缺失和外部同步冲突，状态不明时停止且不覆盖已有内容，请先暂停同步并确认没有外部同步冲突。
+      </p>
+      <p class="warning">仅大小写变化时会使用任务独占的临时中间名完成改名。</p>
+      <p v-if="caseOnly" class="warning">
+        检测到仅大小写变化，将先使用临时中间名再完成目录改名。
+      </p>
+      <p v-if="storage.data.value?.shared_engine" class="warning">
+        共享引擎模式下会遵守实例锁顺序并短暂停用引擎，可能影响同一引擎上的其他项目访问。
+      </p>
+    </template>
+    <p v-if="renameError" class="error" role="alert">{{ renameError }}</p>
+    <div class="row">
+      <button
+        type="submit"
+        class="primary"
+        :disabled="pending || !renameTarget"
+      >
+        {{ renameMove ? "改名并移动目录" : "保存名称" }}
+      </button>
+    </div>
+  </form>
   <div class="tabs">
     <button :class="{ active: !show }" @click="show = false">
       使用中 {{ projects.length }}</button
@@ -157,6 +308,8 @@ async function act(
         <RotateCcw />恢复
       </button>
       <template v-else
+        ><button :disabled="pending" @click="openRename(p)">
+          <Pencil />改名称</button
         ><button
           v-if="!p.is_default"
           :disabled="pending"

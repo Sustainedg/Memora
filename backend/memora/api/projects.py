@@ -6,7 +6,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from memora.api.dependencies import agents, project_payload
+from memora.api.dependencies import MISSING_DIRECTORY_HINT, agents, project_payload
 from memora.api.dependencies import projects as project_service
 from memora.application.projects import (
     AgentActive,
@@ -15,7 +15,11 @@ from memora.application.projects import (
     ProjectNotFound,
     ProjectPathViolation,
     ProjectRegistryUnavailable,
+    ProjectRenameBlocked,
+    ProjectRenameUnsupported,
     ProjectStorageMissing,
+    ProjectTargetOccupied,
+    ProjectVersionConflict,
 )
 from memora.application.search import (
     IndexUnavailable,
@@ -25,7 +29,12 @@ from memora.application.search import (
 from memora.auth import authenticated_user, user_workspace
 from memora.domain.agents import AgentConflict
 from memora.infrastructure.db.models import Project, User
-from memora.schemas import ProjectCreate, ProjectResponse, ScopedSearch
+from memora.schemas import (
+    ProjectCreate,
+    ProjectRename,
+    ProjectResponse,
+    ScopedSearch,
+)
 
 router = APIRouter(prefix="/api/workspace/projects", tags=["projects"])
 
@@ -37,12 +46,28 @@ def _response(project: Project) -> ProjectResponse:
 def _raise_project_error(
     error: ProjectNotFound
     | ProjectNameConflict
+    | ProjectTargetOccupied
+    | ProjectVersionConflict
+    | ProjectRenameBlocked
+    | ProjectRenameUnsupported
     | DefaultProjectConflict
     | ProjectPathViolation
     | ProjectRegistryUnavailable,
 ) -> NoReturn:
     if isinstance(error, ProjectNotFound):
         raise HTTPException(404, "Project not found") from error
+    if isinstance(error, ProjectVersionConflict):
+        raise HTTPException(409, "项目版本已变化，请刷新后重试") from error
+    if isinstance(error, ProjectRenameBlocked):
+        raise HTTPException(409, "项目迁移任务需要处理后再重试") from error
+    if isinstance(error, ProjectStorageMissing):
+        raise HTTPException(409, MISSING_DIRECTORY_HINT) from error
+    if isinstance(error, ProjectRenameUnsupported):
+        raise HTTPException(
+            409, "当前文件系统不支持原子排他改名，项目未移动，请检查文件系统能力"
+        ) from error
+    if isinstance(error, ProjectTargetOccupied):
+        raise HTTPException(409, "目标名称或目录已被占用") from error
     if isinstance(error, ProjectNameConflict):
         raise HTTPException(409, "同名项目已存在") from error
     if isinstance(error, DefaultProjectConflict):
@@ -83,11 +108,30 @@ async def search_projects(
         authorized = await project_service.owner_search_scope(
             workspace, data.project_ids
         )
-        return await indexed_search(
-            project_service, workspace, authorized, data.q, data.mode, scoped=True
-        )
+        async with project_service.project_gates([item.id for item in authorized]):
+            authorized = await project_service.owner_search_scope(
+                workspace, data.project_ids
+            )
+            if any(
+                [
+                    item.id
+                    for item in authorized
+                    if await project_service.rename_task_pending(item.id)
+                ]
+            ):
+                raise ProjectRenameBlocked
+            return await indexed_search(
+                project_service,
+                workspace,
+                authorized,
+                data.q,
+                data.mode,
+                scoped=True,
+            )
     except ProjectNotFound as error:
         raise HTTPException(404, "所选项目已不可用，请刷新项目列表") from error
+    except ProjectRenameBlocked as error:
+        raise HTTPException(409, "项目迁移任务需要处理后再重试") from error
     except ProjectRegistryUnavailable as error:
         raise HTTPException(409, "请先在版本管理中同步所选项目") from error
     except SemanticUnavailable as error:
@@ -121,6 +165,40 @@ async def create_project(
         raise HTTPException(422, str(error)) from error
     except (
         ProjectNameConflict,
+        ProjectPathViolation,
+        ProjectRegistryUnavailable,
+    ) as error:
+        _raise_project_error(error)
+
+
+@router.patch("/{project_id}/name", response_model=ProjectResponse)
+async def rename_project(
+    project_id: str,
+    data: ProjectRename,
+    user: User = Depends(authenticated_user),
+) -> ProjectResponse:
+    workspace = await user_workspace(user)
+    try:
+        return _response(
+            await project_service.rename(
+                workspace,
+                project_id,
+                data.name,
+                move_directory=data.move_directory,
+                expected_version=data.expected_version,
+                request_id=data.request_id,
+            )
+        )
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    except (
+        ProjectNotFound,
+        ProjectNameConflict,
+        ProjectTargetOccupied,
+        ProjectVersionConflict,
+        ProjectRenameBlocked,
+        ProjectRenameUnsupported,
+        ProjectStorageMissing,
         ProjectPathViolation,
         ProjectRegistryUnavailable,
     ) as error:

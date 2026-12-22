@@ -1602,7 +1602,7 @@
           "登录凭证缺失或失效返回 401。普通用户提交管理员安装请求返回 403。项目内容另有归属检查。",
           [
             "auth.py · authenticated_user / administrator / user_workspace",
-            "api/dependencies.py · owner_access",
+            "api/dependencies.py · project_access",
             "application/agents.py · authenticate / authorize / search_scope",
           ],
         ],
@@ -1613,7 +1613,7 @@
           "一个账户拥有一个工作区。每个项目都有自己的平台编号。访问笔记时，平台只在当前工作区内找有效项目，并核验项目目录。",
           "显式指定的项目无效时，平台会停止请求。仅旧版兼容入口可以省略项目编号并选用默认项目。",
           [
-            "api/dependencies.py · owner_access",
+            "api/dependencies.py · project_access",
             "application/agents.py · authenticate / authorize / search_scope",
             "application/projects.py · get_active",
             "domain/projects.py",
@@ -1635,7 +1635,7 @@
           "note",
           "笔记与图谱",
           "在已核验的项目内读写文件",
-          "笔记路由先调用 owner_access，得到当前用户有权使用的项目根目录。文件模块检查相对路径，防止请求跑到项目目录外。",
+          "笔记路由先调用 project_access，得到当前用户有权使用的项目根目录。文件模块检查相对路径，防止请求跑到项目目录外。",
           "读取时返回内容摘要。编辑器保存时用摘要检查文件是否被别人改过，版本冲突返回 409。本地图谱也可直接从笔记生成。",
           [
             "api/notes.py · _scope / read_note",

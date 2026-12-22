@@ -16,17 +16,18 @@
 运行时有 isolated 与 shared 两种部署方式，详见 [ADR-0008](decisions/0008-shared-engine.md)。下文个人引擎配置、维护和数据库描述适用于 isolated。shared 将这些职责集中到管理员，共用一个回环 API 进程和引擎数据库。
 
 - 后端是 Python、FastAPI 和异步 SQLAlchemy，代码分层为 api（路由与依赖注入）、application（用例服务）、domain（领域规则与模型）、infrastructure（数据库、配置、笔记存储与适配器）；app.py 只负责应用组装和进程生命周期。
-- 平台元数据包含 User、Workspace、Project、Agent、AgentCredential、ProjectAgentGrant 和 AuditEvent。一个 User 通过唯一的 owner_id 拥有一个 Workspace。WorkspaceMember 尚未实现。
+- 平台元数据包含 User、Workspace、Project、ProjectRenameTask、Agent、AgentCredential、ProjectAgentGrant 和 AuditEvent。一个 User 通过唯一的 owner_id 拥有一个 Workspace。WorkspaceMember 尚未实现。
 - 用户数据位于 MEMORA_DATA_DIR/users/{user_id}/，只包含 config/ 与 project/ 两类内容；每个项目是 project/ 下的一个以项目名命名的目录（初始项目为 project/个人知识库/）。相对同步根为 users/{user_id}/project/。独立模式传入个人配置目录，共享模式传入 MEMORA_DATA_DIR/shared-engine/config。GET /api/workspace/storage 只向本人返回这些相对路径与目录状态（missing、conflict、ready）和登记状态（registered、unregistered；归档项目为 archived），绝不返回绝对路径，也不允许客户端提交根路径。
 - MEMORA_DATABASE_URL 决定部署数据库类型。独立模式按 Workspace 创建 SQLite 文件或 PostgreSQL 数据库。共享模式每个部署使用一个引擎库，与平台库分开。
 - 平台更名为 Memora：发行包、命令、Python 包和环境变量前缀分别是 `memora`、`memora`、`memora` 和 `MEMORA_`。旧命令、`BMP_` 变量、旧包名和旧数据目录通过 `compat/` 与回退读取保留，见 [ADR-0012](decisions/0012-memora-rename.md)。
 - Basic Memory 作为独立安装包运行。独立模式为每个活跃 Workspace 启动一个回环 API 子进程。共享模式由后台启动一个回环 API 子进程，禁止通用代理。
 - 人类用户 JWT 保护项目路由。项目列表、摘要、图谱、笔记读写和 Basic Memory API 代理都校验认证用户所属的 Workspace 与平台 Project ID；兼容笔记路由只访问默认项目。
 - 平台认证依赖统一处理缺失和失效的用户凭证，返回 401 和 `WWW-Authenticate: Bearer`。管理员权限不足返回 403。前端只在 401 对应当前令牌时通知登录失效。
-- 用户可创建、切换、设置默认、归档和恢复 Project。由 Workspace.sync_pending 记录待同步状态。项目变更按 Workspace 加锁，启动时重试发布配置。后台对引擎运行中的待同步工作区自动重试上游注册并逐项确认映射。POST /api/workspace/projects/sync 保留手动重试。普通项目读取不执行对账。
+- 用户可创建、切换、设置默认、改名、归档和恢复 Project。Project 维护独立于 `permission_version` 的 `revision`。改名默认只改显示名。显式移动目录时，`ProjectRenameTask` 保存源和目标、修订号、目录身份、文件清单和已核实的 BM 项目 UUID。排空读写后同卷排他移动，在数据库提交前、重新登记时及开放访问前复验目录。发现两端共存、替换、新写入或归属不明时保留现场并转为 `blocked`。未决项目禁止人类与 Agent 访问，普通发布排除这些项目。
+- 项目变更按 Workspace 加锁。`Workspace.sync_pending` 记录待同步状态。只有当前迁移可临时发布复验通过的目标。已登记项目先用原 UUID 向 BM 更新路径，再同步配置并核验映射。启动恢复、后台重试和手动 `POST /api/workspace/projects/sync` 均保护未完成登记的原 UUID，shared 下仅所属工作区能恢复该任务。普通项目读取不执行对账。详见 [ADR-0014](decisions/0014-project-rename-relocation.md)。
 - 「知识库与索引」支持模型验证、向量补齐、全量重建和任务状态恢复。先登记任务，再验证和写入候选配置。独立模式维护当前工作区的全部活动项目，共享模式由管理员在后台对所有工作区执行维护。状态轮询不扫描笔记目录。详见[向量索引运行手册](vector-index.md)和 [ADR-0007](decisions/0007-vector-lifecycle.md)。
 - 创建请求可携带 request_id，在同一 Workspace 内重试返回已创建的活动项目。数据库约束限制活动默认项目至多一个。归档保留文件和名称，原目录丢失时恢复返回 409。
-- 内容请求通过 owner_access 解析人类所有者、操作、项目和根目录。读取返回 SHA-256，平台编辑器更新时提交预期版本。history/{project_id} 下按相对路径摘要保存最多 30 份旧正文，适用于平台编辑器及 Agent 更新接口。
+- 内容请求通过 project_access 解析人类所有者、操作、项目和根目录，并在项目门内等待迁移排空后重新读取项目根。读取返回 SHA-256，平台编辑器更新时提交预期版本。history/{project_id} 下按相对路径摘要保存最多 30 份旧正文，适用于平台编辑器及 Agent 更新接口。
 - Vue 3 前端使用独立页面组件、统一请求客户端和工作区状态。工作区设置从 API 获取枚举和范围，PUT /api/setup/settings 统一验证并原子替换配置。平台版本切换由管理员执行，单工作区重启由所属用户执行。
 - [前端架构图](frontend-architecture.html) 与 [ADR-0006](decisions/0006-frontend-spaces.md) 说明双入口和权限边界。Vue Router 以 /app 和 /admin 区分个人空间和管理后台。/app 打开笔记工作台，/admin 仅通过独立地址进入。设置中心的空间统计 GET /api/workspace/overview 只统计所属工作区的活动项目、笔记、已解析链接以及工作区未撤销凭据。GET /api/admin/overview 增加活动项目数，仍仅向管理员提供平台汇总。
 - GET /api/me/profile 与 PUT /api/me/profile 按已认证用户 ID 读取和保存个人资料。迁移 0007_profile 增加 account_profile 表，头像只保存固定尺寸像素数据。资料版本冲突返回 409。

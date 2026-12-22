@@ -318,4 +318,59 @@ try {
 | 数据和隔离 | 所有新增测试仅使用临时目录、临时 SQLite 与合成数据；A5 演练零写入反例确认环境指定的其他目录保持空。 |
 | 风险和下一步 | 复核修复后重新执行标准门禁与固定版本真实 BM 验收；通过前不将 A0–A5 标记为全部验收完成。 |
 
+### B1 交接记录（2026-12-22，基线 8bb77d0）
+
+| 字段 | 记录 |
+| --- | --- |
+| 当前进度 | 基线 8bb77d0；本次完成 B1（显示名与目录名分开操作）及 T08/T10 对应测试；下一步 B2（外部改名后重新关联）。 |
+| 实际变更 | 后端：新增迁移 `0009_project_relocation.py`（未改已发布迁移）：`project.revision`（独立于 `permission_version`）与 `project_rename_task` 持久化源名、目标名、源/目标/临时目录、阶段、期望/实际修订号、目录清单与结果；迁移支持降级。`ProjectService` 新增改名流程：仅 owner 路由 `PATCH /api/workspace/projects/{project_id}/name`（`name`、显式 `move_directory`、`expected_version`、`request_id`）；默认只改显示名，显式选目录时依次执行占用/大小写/跨用户预检、同卷排他改名、清单校验、事务更新名称/目录/映射/修订号/Agent 名称、发布登记并按原运行状态恢复引擎；仅大小写用任务独占临时中间名；任务阶段为 prepared/directory_moved/committed/completed/rolled_back/blocked，重复提交返回原结果，旧版本或占用返回 409。`recover()` 处理持久任务：未提交复原原目录，已提交重试登记，两端同时存在/归属不明/新写入进入 blocked 且禁止覆盖。读写入口（笔记、搜索、概览、存储视图、管理概览、Agent 本地与索引检索）统一经 `project_gate` 排空，搜索等批量入口按项目 ID 排序取多锁避免死锁。前端：`Project.revision` 契约；`Projects.vue` 增加改名称表单、当前/完成后名称展示、默认不动目录与目录移动/大小写/共享引擎短暂停用/单库同步路径/外部同步/占用警告；提交中禁用、404/409 等错误留在表单、同签名重试复用 `request_id`、账号切换/卸载后丢弃迟到响应。 |
+| 执行证据 | 失败先行：先新增 `test_overview_waits_for_project_gate` 与 `test_search_waits_for_project_gate`，确认逻辑未加门时 `pending.done()` 为 True（2 失败），实现后通过。`PYTHONPATH=backend PYTHONUTF8=1 .venv/Scripts/python.exe -m unittest discover -s tests -p "test_project_relocation.py" -v`：23 通过、0 失败、0 跳过。`python scripts/check.py`：退出码 0；Ruff check/format、前端 lint/format/vue-tsc/Vitest（10 文件 48 测试）/构建通过，unittest 全量 240 项（227 通过、13 跳过、0 失败）。未删除测试、未关闭规则、未修改 BM 源码或已发布迁移。 |
+| 真实集成 | 隔离边界：全部新增测试使用新建临时目录、临时 SQLite、隔离 `ProjectService` 与合成笔记；未接真实 BM 引擎进程、真实 NAS/同步客户端、Docker、PostgreSQL 或真实浏览器。前端组件交互经 happy-dom/Vitest 验证；真实浏览器刷新后状态未验证。复核搜索/概览门控时以内存运行时桩与临时库验证排空顺序。 |
+| 数据和隔离 | T08 覆盖：只改显示名保持 ID、文件内容、权限版本、历史、默认关系与目录；显式目录改名更新 root/登记/内容；仅大小写经临时中间名；原目录消失阻止且不重建；未知/已占用目标与跨用户抢占被拒；任务中断未提交复原、已提交重试登记、两端/未知/新写入进入 blocked；并发创建/归档/改名/写入/撤权/重启与 shared `coordinate()` 顺序。T10 覆盖：新用户同步根相对路径与复制、存储错误与重试、缺失/归档状态、提交禁用与重复提交不重复发请求、冲突后重试复用 `request_id`、切账号卸载后丢弃迟到响应。 |
+| 风险和下一步 | 未验证项：① 真实浏览器打开项目页执行重命名、强制刷新后状态（复现条件：可用浏览器/Playwright 环境打开 `/app/settings/projects`）；② 真实 BM 1.1.0 引擎下停止监听→改名→重登记的完整链路（本轮仅隔离引擎状态桩）；③ NAS 同步工具实测、Docker 同卷重建、PostgreSQL isolated/shared 组合（与前批相同环境限制）；④ `project_rename_task` 记录的是平台数据库内的项目修订号与任务阶段，未引入独立 schema 版本列，若后续要求跨 schema 恢复需另建迁移。恢复入口：`ProjectService.recover()` 按任务阶段与目录清单决定复原/重试，blocked 任务保留现场并需人工核实两端目录；界面失败保留表单与错误信息。补充：同步更新 `docs/architecture.md`、`README.md` 与 `docs/decisions/0014-project-rename-relocation.md`；移除未使用的 `owner_access` 与测试内 lint 例外，新增账号切换时关闭旧改名表单的回归测试。可开放组合：临时 SQLite × isolated/shared 的 B1 功能路径；不得将上述未验证项标为通过。 |
+
+### B1 复审修复记录（2026-12-22，基线 8bb77d0）
+
+| 字段 | 记录 |
+| --- | --- |
+| 当前进度 | 针对 B1 复查发现的 5 个 P1、2 个 P2 全部修复并补回归测试；B1 仍待真实浏览器与真实引擎验收，暂不宣称验收完成。 |
+| 实际变更 | ① blocked/未决迁移任务不再发布到 BM 配置：`_publish_all` 跳过 blocked 任务项目并保持 `sync_pending`；`rename_task_pending` 在人类 `project_access`、Agent `scope`/索引搜索、用户 scoped search、概览和管理概览中统一拒绝或跳过，避免异常目录被当作原项目读取。② 锁序统一：`save_settings` 改为 coordinate → workspace lock → index lock；`vector_status` 在项目门前读取索引快照；`IndexService._run` 先按 Workspace 排序取工作区锁再取维护锁；改名目录迁移始终持有 `index_maintenance`（原引擎离线也持有），仅按 `was_running` 决定提交后是否恢复。③ `project_directory_state` 改用目录实际条目名判断大小写改名两端，Windows 仅大小写中断恢复不再误判 blocked。④ 移动后提交前复验源目录保持缺失、目标清单不变；committed 任务重复请求与重试前统一复验目标清单，外部写入会转为 blocked。⑤ `rename_project_directory` 在 POSIX 使用 `mkdir(target)` 原子占位后 rename，Windows 依赖 rename 不覆盖语义；避免 Linux 预检查与 rename 之间覆盖空目标。⑥ 改名路由把 `ProjectStorageMissing` 映射为 409 并复用目录恢复提示。 |
+| 执行证据 | 新增回归：blocked 任务发布隔离、blocked 项目入口 409、并发改名/设置/向量状态无死锁、离线仍取维护锁、Windows 大小写改名中断恢复、移动后源目录重建阻止完成、提交后发布失败保持 committed 可重试、提交后目标新增写入阻止重复请求、committed 重试外部写入阻止、目录缺失 API 409。`tests/test_project_relocation.py`：34 通过、0 失败。`python scripts/check.py`：退出码 0；ESLint/Prettier/vue-tsc/Vite 构建通过，Vitest 10 文件 48 测试通过，Ruff check/format 通过，unittest 全量 240 项（227 通过、13 跳过、0 失败）。此前交接中“229 通过”是测试总数表述，已按 227 通过 + 13 跳过更正。 |
+| 真实集成 | 仍仅使用临时目录、临时 SQLite、隔离服务与合成笔记；未重跑真实 BM 1.1.0 改名链路、真实浏览器刷新、Linux/Docker、PostgreSQL 两种模式和 NAS 同步。POSIX `mkdir` 原子占位路径未在 Linux 实测（仅代码审查与 Windows 分支测试），不得标为已验证。 |
+| 数据和隔离 | 断点场景断言：blocked 任务不进入 BM 配置；源目录外部重建时目标内容保留且任务 blocked；提交后目标新增文件阻止 completed；大小写中断恢复保留原内容；并发锁测试在超时内完成。 |
+| 风险和下一步 | 未验证项：真实 BM 引擎停监听/重登记、真实浏览器刷新、Linux/Docker 同卷 rename、PostgreSQL isolated/shared、NAS 同步。恢复入口仍为 `ProjectService.recover()`；blocked 任务保留现场，需人工核实目录两端后处理。完成后按建议进入 B2。 |
+
+### B1 第二轮复审修复记录（2026-12-22，基线 8bb77d0）
+
+| 字段 | 记录 |
+| --- | --- |
+| 当前进度 | 针对第二轮复审的 4 个 P1、3 个 P2 全部修复并补回归测试；B1 继续待真实浏览器/真实引擎验收，暂缓进入 B2。 |
+| 实际变更 | ① 普通发布统一排除所有未决阶段（prepared/directory_moved/committed/blocked），`_publish`/`_publish_all` 增加受控 `include_project_ids` 仅允许迁移登记流程发布已完成复验目标；`_synchronize_locked` 遇到其他未决任务时保持 `sync_pending` 并返回失败，避免手动同步误清 pending。② 改名入口在项目锁内查询项目级未决任务，使用新 `request_id` 也不能继续移动 blocked 项目。③ 目标目录与当前目录相同时按显示名修改（或原结果）处理，不再创建会因源目录必须消失而 blocked 的文件系统任务。④ `directory_entry_names` 枚举全部等价条目，多个同名/Unicode 等价目录同时存在时判 invalid/blocked，避免遍历顺序误判。⑤ `completed` 重复请求直接返回原结果快照，不再因完成后的正常笔记新增返回 409；`committed` 才做完整性复验。⑥ Agent `memory_errors` 将 `ProjectRenameBlocked` 映射为 409，覆盖 REST/MCP 共用错误边界。⑦ POSIX 改用 `renameat2(RENAME_NOREPLACE)`，不支持时安全拒绝，不再使用 mkdir+rename 窗口。 |
+| 执行证据 | 新增回归：committed 目标外部写入后普通发布仍排除项目且手动同步保持 pending、新 request_id 不能移动 blocked 项目、同名目录移动仅改显示名、Unicode 等价目录并存阻断恢复、completed 重放返回原快照、Agent blocked 映射 409。`tests/test_project_relocation.py`：39 通过、0 失败。`python scripts/check.py`：退出码 0；ESLint/Prettier/vue-tsc/Vite 构建通过，Vitest 10 文件 48 测试通过，Ruff check/format 通过，unittest 全量 245 项（232 通过、13 跳过、0 失败）。 |
+| 真实集成 | 仍仅使用临时目录、临时 SQLite、隔离服务与合成笔记；真实 BM 1.1.0 改名链路、真实浏览器刷新、Linux/Docker、PostgreSQL 两组合、NAS 同步未验证；POSIX `renameat2` 分支仅代码审查与 Windows 分支测试，Linux 未实测。 |
+| 数据和隔离 | 断言未决项目不进入配置、目标外部内容保留、blocked 项目新 request 不改变现场、同名移动不触碰目录、Unicode 等价目录不误判 completed。 |
+| 风险和下一步 | 未验证项同前；`renameat2` 在目标 Linux 文件系统/内核的可用性需实测，不支持时应安全拒绝。完成这些验收后再决定是否进入 B2。 |
+
+### B1 第三轮复审修复记录（2026-12-22，基线 8bb77d0）
+
+| 字段 | 记录 |
+| --- | --- |
+| 当前进度 | 针对第三轮复审的 3 个 P1、1 个 P2 全部修复并补回归测试；B1 仍待真实引擎/浏览器验收，暂缓进入 B2。 |
+| 实际变更 | ① `directory_manifest` 的 `os.walk` 使用 onerror 立即抛错，任何目录扫描失败都不再生成不完整清单；恢复验证遇到扫描错误转 blocked。② 启动前发布沿用当前受控迁移的 `publication_include()` 上下文（`publish_before_start` 传入 `include_project_ids`），普通发布仍排除所有未决任务；避免引擎启动前再次发布移除刚迁移项目。③ `_synchronize_locked` 支持仅放行 include 集合，跳过其他未决项目而不是整体失败；B 迁移可在 A blocked 时独立登记，完成后的 B 可读取，A 保持隔离。④ 新增 `StorageCapabilityUnavailable`/`ProjectRenameUnsupported`：原子排他改名能力不足时区分于目标占用，确认源目录完整未移动则回滚为 rolled_back 并返回明确 409。 |
+| 执行证据 | 新增回归：目录扫描不可读时不完整清单阻止恢复、启动前发布携带当前迁移授权范围、同工作区 A blocked 时 B 改名仍成功且 B 可读、文件系统不支持原子排他改名时安全回滚。`tests/test_project_relocation.py`：43 通过、0 失败。`python scripts/check.py`：退出码 0；ESLint/Prettier/vue-tsc/Vite 构建通过，Vitest 10 文件 48 测试通过，Ruff check/format 通过，unittest 全量 249 项（236 通过、13 跳过、0 失败）。 |
+| 真实集成 | 仍仅使用临时目录、临时 SQLite、隔离服务与合成笔记；真实 BM 1.1.0、真实浏览器、Linux/Docker、PostgreSQL、NAS 未验证；Linux renameat2、真实引擎启动前发布边界仅代码与受控测试，未做真实进程验收。 |
+| 数据和隔离 | 断言扫描失败阻止 completed/发布；blocked 项目 A 不进入 B 的发布；B 改名后 B 文件可读、A 仍隔离；能力不足时原目录与笔记保持可读；未决任务保持 `sync_pending`。 |
+| 风险和下一步 | 未验证项同前；真实 BM 环境下的启动前发布和 renameat2 行为需补实测。B1 继续待验收，验收通过后再进入 B2。 |
+
+### B1 第三轮复审后的三项修复（2026-12-22，基线 8bb77d0）
+
+| 字段 | 记录 |
+| --- | --- |
+| BM 路径登记 | 在 Windows 临时 SQLite 环境复现 BM 1.1.0 在线移动返回 503。仅同步配置会留下原登记路径。新增迁移 `0010_rename_binding` 持久化已核验的 UUID，通过 BM API 更新路径并核对原 UUID。请求超时后按 UUID 和实际路径恢复，原工作区优先重试，防止配置同步提前删除登记。 |
+| 提交与回滚 | 在事务提交前、重新登记及开放访问前核实源、目标和临时位置。清单包含目录身份及文件摘要。源被重建、目标出现新文件、原子排他移动失败且源被替换时保留现场，转为 `blocked` 并隔离。即使替换目录的内容与原目录完全相同，也不能自动恢复授权。 |
+| 兼容性 | 在临时 SQLite 演练 `0009 → 0010 → 0009 → 0010`，保留原任务记录。旧版未决任务若没有目录身份证据，须人工核实。已登记的停机引擎会短暂启动以更新路径，完成后恢复停机。 |
+| 集成复现 | 使用临时安装的 BM 1.1.0，将 `MEMORA_TEST_RUNTIME_ROOT` 指向含 `basic-memory-runtime` 的测试目录，执行 `python -m unittest discover -s tests -p test_relocation_live.py -v`。两个模式分别使用临时平台库、引擎库和合成笔记，验证进程重启、平台项目 ID、BM UUID、文件摘要、读取、重复提交与索引检索。 |
+| 执行证据 | `python scripts/check.py` 退出码 0。前端检查与构建通过，Vitest 48 项通过。Ruff 检查与格式通过。后端 258 项中 243 通过、15 跳过、0 失败，涵盖 50 项迁移回归。默认跳过的两项真实 BM 迁移测试另行执行，最终 2 通过、0 跳过、0 失败。 |
+| 剩余风险 | 已登记的 shared 引擎停机后再次改名时曾返回一次 503。单独跟踪和随后两种模式的完整复测均通过，原因未定位。真实浏览器刷新、NAS 同步工具、Linux/Docker、PostgreSQL 组合仍未验证。外部写入和不支持原子改名的失败路径通过故障注入验证。未操作正式数据或部署环境。 |
+
 最终同步更新 ADR、架构说明、README、运维手册和版本兼容记录。交付范围为代码、测试、文档、隔离演练和证据。正式 NAS 重建、切换生产 BM、清空已有卷及发布均为独立运维操作，不属于执行模型本次授权。

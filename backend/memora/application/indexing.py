@@ -137,40 +137,52 @@ class IndexService:
         remove: tuple[str, ...],
         rebuild: bool,
     ) -> IndexJob | None:
+        # Lock order is coordinate -> workspace -> index everywhere else
+        # (rename, synchronize); keep it here so a settings save cannot
+        # deadlock a relocation that waits for the index lock.
+        async with (
+            (
+                self.projects.coordinate()
+                if isinstance(workspace, SharedEngine)
+                else nullcontext()
+            ),
+            self.projects.lock(workspace),
+            self.lock(workspace),
+        ):
+            return await self._save_settings_locked(workspace, changes, remove, rebuild)
+
+    async def _save_settings_locked(
+        self,
+        workspace: IndexScope,
+        changes: dict[str, object],
+        remove: tuple[str, ...],
+        rebuild: bool,
+    ) -> IndexJob | None:
         storage = self.storage(workspace)
         key = storage.engine_start_dir
-        async with self.lock(workspace):
-            if self.busy(workspace) or manager.index_claimed(key):
-                raise IndexBusy
-            config = await workspace_configs.read(storage)
+        if self.busy(workspace) or manager.index_claimed(key):
+            raise IndexBusy
+        config = await workspace_configs.read(storage)
+        if (
+            config.get("reranker_api_key")
+            and "reranker_api_base" in changes
+            and changes["reranker_api_base"] != config.get("reranker_api_base")
+            and "reranker_api_key" not in changes
+            and "reranker_api_key" not in remove
+        ):
+            raise InvalidSettings("服务地址已变更，请重新填写或清除密钥")
+        if "semantic_embedding_model" in changes:
+            _candidate(config, changes, remove)
+            if rebuild:
+                return await self.start_locked(workspace, True, changes, remove)
             if (
-                config.get("reranker_api_key")
-                and "reranker_api_base" in changes
-                and changes["reranker_api_base"] != config.get("reranker_api_base")
-                and "reranker_api_key" not in changes
-                and "reranker_api_key" not in remove
+                isinstance(workspace, SharedEngine)
+                or config.get("database_backend") == "postgres"
+                or await asyncio.to_thread(storage.database.exists)
             ):
-                raise InvalidSettings("服务地址已变更，请重新填写或清除密钥")
-            if "semantic_embedding_model" in changes:
-                _candidate(config, changes, remove)
-                if rebuild:
-                    return await self.start_locked(workspace, True, changes, remove)
-                if (
-                    isinstance(workspace, SharedEngine)
-                    or config.get("database_backend") == "postgres"
-                    or await asyncio.to_thread(storage.database.exists)
-                ):
-                    raise IndexBusy("请确认验证并重建工作区向量")
-            async with (
-                (
-                    self.projects.coordinate()
-                    if isinstance(workspace, SharedEngine)
-                    else nullcontext()
-                ),
-                self.projects.lock(workspace),
-            ):
-                await workspace_configs.update(storage, changes, remove_keys=remove)
-            return None
+                raise IndexBusy("请确认验证并重建工作区向量")
+        await workspace_configs.update(storage, changes, remove_keys=remove)
+        return None
 
     async def submit(self, workspace: IndexScope, full: bool) -> IndexJob:
         async with self.lock(workspace):
@@ -282,9 +294,15 @@ class IndexService:
                     batches.append((tenant, projects))
                     job.total += len(projects)
                 restore = True
-                async with manager.index_maintenance(key):
-                    for tenant, projects in batches:
-                        async with self.projects.lock(tenant):
+                tenant_locks = [
+                    self.projects.lock(tenant)
+                    for tenant in sorted(tenants, key=lambda item: item.id)
+                ]
+                for tenant_lock in tenant_locks:
+                    await tenant_lock.acquire()
+                try:
+                    async with manager.index_maintenance(key):
+                        for tenant, projects in batches:
                             if shared and {
                                 p.id for p in await self.projects.list_active(tenant)
                             } != {p.id for p in projects}:
@@ -337,6 +355,9 @@ class IndexService:
                                 ):
                                     raise RuntimeError("Incomplete index")
                                 job.completed += 1
+                finally:
+                    for tenant_lock in reversed(tenant_locks):
+                        tenant_lock.release()
                 job.stage = "restart"
                 await asyncio.to_thread(
                     _save, storage.snapshot_file, job, storage.data_root

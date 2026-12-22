@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import errno
+import hashlib
 import json
 import os
 import re
@@ -27,6 +29,10 @@ class StorageConflict(FileExistsError):
 
 class ProjectDirectoryMissing(StoragePathViolation):
     """A registered Project directory no longer exists."""
+
+
+class StorageCapabilityUnavailable(StorageConflict):
+    """The filesystem cannot provide an atomic no-replace directory rename."""
 
 
 def validate_path_length(path: Path) -> None:
@@ -456,6 +462,313 @@ def ensure_initial_project_directory(storage: UserStorage, directory_name: str) 
     if os.name != "nt":
         target.chmod(0o700)
     return target
+
+
+def project_directory_state(storage: UserStorage, directory_name: str) -> str:
+    """Classify one managed Project directory without creating or claiming it."""
+    try:
+        name = validate_directory_name(directory_name)
+        target = storage.project_root(name)
+        _check_existing_chain(storage.data_root, target)
+    except (ValueError, OSError):
+        return "invalid"
+    try:
+        if _is_link(target):
+            return "invalid"
+        if target.is_dir():
+            # Windows case-only renames leave both paths resolving to one
+            # directory, so the exact on-disk entry name decides which side
+            # exists; a same-key entry spelled differently means this side
+            # has already moved away.
+            entries = directory_entry_names(storage.project_root_dir, name)
+            if len(entries) > 1:
+                return "invalid"
+            if not entries or entries[0] != name:
+                return "missing"
+            return "exists"
+        if target.exists():
+            return "invalid"
+    except OSError:
+        return "invalid"
+    return "missing"
+
+
+def directory_entry_names(root: Path, name: str) -> list[str]:
+    """Return every on-disk entry sharing a normalized directory key."""
+    key = compute_directory_key(name)
+    return [
+        entry.name
+        for entry in root.iterdir()
+        if compute_directory_key(entry.name) == key
+    ]
+
+
+def project_directory_occupied(
+    storage: UserStorage, directory_name: str, *, ignore: str | None = None
+) -> bool:
+    """Return whether a managed directory name collides with an existing entry."""
+    name = validate_directory_name(directory_name)
+    key = compute_directory_key(name)
+    root = storage.project_root_dir
+    _check_existing_chain(storage.data_root, root)
+    if not root.exists():
+        return False
+    if _is_link(root) or not root.is_dir():
+        raise StoragePathViolation("项目目录无效")
+    try:
+        entries = list(root.iterdir())
+    except OSError as error:
+        raise StorageConflict("无法检查项目目录占用") from error
+    for entry in entries:
+        if entry.name == ignore and compute_directory_key(entry.name) == key:
+            continue
+        if compute_directory_key(entry.name) == key:
+            return True
+        if _is_link(entry):
+            continue
+    if ignore is not None and compute_directory_key(ignore) == key:
+        return False
+    target = storage.project_root(name)
+    try:
+        if _is_link(target) or target.exists():
+            return True
+    except OSError as error:
+        raise StorageConflict("无法检查项目目录占用") from error
+    return False
+
+
+def directory_manifest(path: Path) -> str:
+    """Hash every regular file and record every directory without following links."""
+    root = Path(path)
+    if _is_link(root) or not root.is_dir():
+        raise StoragePathViolation("项目目录无效")
+    identity = root.stat(follow_symlinks=False)
+    files: list[dict[str, object]] = []
+    directories: list[str] = []
+
+    def fail(error: OSError) -> None:
+        # An incomplete manifest must never be accepted as ownership proof.
+        raise StorageConflict("项目目录扫描失败") from error
+
+    for current, names, filenames in os.walk(root, followlinks=False, onerror=fail):
+        directory = Path(current)
+        if _is_link(directory) or not directory.is_dir():
+            raise StoragePathViolation("项目目录包含符号链接、联接点或文件")
+        relative = directory.relative_to(root).as_posix()
+        if relative != ".":
+            directories.append(relative)
+        for name in [*names, *filenames]:
+            entry = directory / name
+            if _is_link(entry):
+                raise StoragePathViolation("项目目录包含符号链接或联接点")
+            if entry.exists() and not (entry.is_dir() or entry.is_file()):
+                raise StoragePathViolation("项目目录包含无法识别的条目")
+        names.sort()
+        for name in sorted(filenames):
+            file = directory / name
+            if _is_link(file) or not file.is_file():
+                raise StoragePathViolation("项目目录包含符号链接或非普通文件")
+            digest = hashlib.sha256()
+            with file.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            files.append(
+                {
+                    "path": file.relative_to(root).as_posix(),
+                    "sha256": digest.hexdigest(),
+                    "size": file.stat().st_size,
+                }
+            )
+    if not os.path.samestat(identity, root.stat(follow_symlinks=False)):
+        raise StorageConflict("扫描时项目目录已被替换")
+    return json.dumps(
+        {
+            "root": [identity.st_dev, identity.st_ino],
+            "directories": sorted(directories),
+            "files": files,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def relocation_matches(
+    storage: UserStorage,
+    expected: str,
+    other: str,
+    temporary: str | None,
+    manifest: str | None,
+) -> bool:
+    """Prove the original directory is at one endpoint and nowhere else."""
+
+    def endpoints_match() -> bool:
+        if project_directory_state(storage, expected) != "exists":
+            return False
+        # Check actual entries even on case-sensitive filesystems. A spelling
+        # equivalent to a vacant endpoint must not get mistaken for absence.
+        for name in (other, temporary):
+            if name is None:
+                continue
+            if name == expected or project_directory_state(storage, name) != "missing":
+                return False
+            if compute_directory_key(name) != compute_directory_key(
+                expected
+            ) and directory_entry_names(storage.project_root_dir, name):
+                return False
+        return True
+
+    try:
+        return (
+            bool(manifest)
+            and endpoints_match()
+            and directory_manifest(storage.project_root(expected)) == manifest
+            and endpoints_match()
+        )
+    except (OSError, ValueError):
+        return False
+
+
+def _renameat2_noreplace(source: Path, target: Path) -> None:
+    """Linux renameat2 with RENAME_NOREPLACE; raises OSError when unsupported."""
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    renameat2 = getattr(libc, "renameat2", None)
+    if renameat2 is None:
+        raise OSError(errno.ENOSYS, os.strerror(errno.ENOSYS))
+    renameat2.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    renameat2.restype = ctypes.c_int
+    at_fdcwd = -100
+    result = renameat2(
+        at_fdcwd,
+        os.fsencode(str(source)),
+        at_fdcwd,
+        os.fsencode(str(target)),
+        1,  # RENAME_NOREPLACE
+    )
+    if result != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
+def _exclusive_rename(source_path: Path, target_path: Path) -> None:
+    """Atomically move a directory without ever replacing an existing entry.
+
+    On Linux, ``os.rename`` would silently replace an empty target directory,
+    which violates the no-overwrite contract. Use ``renameat2`` with
+    ``RENAME_NOREPLACE`` and refuse the move when the platform or filesystem
+    cannot provide that guarantee. Windows rename never replaces a directory.
+    """
+    source, target = Path(source_path), Path(target_path)
+    if os.name == "nt":
+        # Windows rename never replaces an existing directory.
+        try:
+            os.rename(source, target)
+        except FileExistsError as error:
+            raise StorageConflict("项目目录已存在") from error
+        except OSError as error:
+            raise StorageConflict("项目目录改名失败") from error
+        return
+    # POSIX rename may replace an empty target directory, so require an
+    # atomic RENAME_NOREPLACE. If the platform/filesystem cannot provide it,
+    # refuse the move instead of risking a race.
+    try:
+        _renameat2_noreplace(source, target)
+    except OSError as error:
+        if error.errno in {errno.EEXIST, errno.ENOTEMPTY}:
+            raise StorageConflict("项目目录已存在") from error
+        if error.errno in {errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP}:
+            raise StorageCapabilityUnavailable("平台不支持原子排他改名") from error
+        raise StorageConflict("项目目录改名失败") from error
+
+
+def _require_vacant(target_path: Path) -> None:
+    """Refuse a rename whose target exists as any entry, including case-insensitive matches."""
+    target = Path(target_path)
+    target_key = compute_directory_key(target.name)
+    if _is_link(target) or target.exists():
+        raise StorageConflict("项目目录已存在")
+    parent = target.parent
+    try:
+        if any(
+            compute_directory_key(entry.name) == target_key
+            for entry in parent.iterdir()
+        ):
+            raise StorageConflict("项目目录名已被占用")
+    except OSError as error:
+        raise StorageConflict("无法检查项目目录占用") from error
+
+
+def rename_project_directory(
+    storage: UserStorage,
+    source_name: str,
+    target_name: str,
+    *,
+    temporary_name: str | None = None,
+) -> Path:
+    """Move one managed Project directory on the same volume without overwriting.
+
+    Case-only renames always traverse a task-exclusive temporary name so the
+    operation is visible as two ordinary same-volume renames. Existing entries
+    are never replaced or claimed.
+    """
+    source = validate_directory_name(source_name)
+    target = validate_directory_name(target_name)
+    source_key = compute_directory_key(source)
+    target_key = compute_directory_key(target)
+    root = storage.project_root_dir
+    ensure_user_layout(storage)
+    _check_existing_chain(storage.data_root, root)
+    if _is_link(root) or not root.is_dir():
+        raise StoragePathViolation("项目目录无效")
+    source_path = storage.project_root(source)
+    target_path = storage.project_root(target)
+    _check_existing_chain(storage.data_root, source_path)
+    _check_existing_chain(storage.data_root, target_path)
+    if _is_link(source_path) or not source_path.is_dir():
+        raise ProjectDirectoryMissing("项目目录不存在")
+    try:
+        entries = list(root.iterdir())
+    except OSError as error:
+        raise StorageConflict("无法检查项目目录占用") from error
+    occupied_keys = {compute_directory_key(entry.name): entry.name for entry in entries}
+    if source not in {entry.name for entry in entries}:
+        raise ProjectDirectoryMissing("项目目录不存在")
+    if source == target:
+        return source_path
+    if target_key != source_key:
+        _require_vacant(target_path)
+        _exclusive_rename(source_path, target_path)
+    else:
+        if temporary_name is None or temporary_name in (source, target):
+            raise StorageConflict("大小写改名缺少独立的临时目录名")
+        temporary = validate_directory_name(temporary_name)
+        temporary_key = compute_directory_key(temporary)
+        if temporary_key in occupied_keys or _is_link(storage.project_root(temporary)):
+            raise StorageConflict("临时目录名已被占用")
+        temporary_path = storage.project_root(temporary)
+        _check_existing_chain(storage.data_root, temporary_path)
+        _require_vacant(temporary_path)
+        _exclusive_rename(source_path, temporary_path)
+        try:
+            _require_vacant(target_path)
+            _exclusive_rename(temporary_path, target_path)
+        except StorageConflict:
+            # Put the project back so the task records an intact source.
+            with contextlib.suppress(StorageConflict):
+                _exclusive_rename(temporary_path, source_path)
+            raise
+    _check_existing_chain(storage.data_root, target_path)
+    if _is_link(target_path) or not target_path.is_dir():
+        raise StoragePathViolation("项目目录改名后状态异常")
+    return target_path
 
 
 def resolve_project_root(

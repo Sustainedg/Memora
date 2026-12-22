@@ -38,6 +38,14 @@ class ProjectCreate(BaseModel):
     name: str = Field(min_length=1, max_length=64)
 
 
+class ProjectRename(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    name: str = Field(min_length=1, max_length=128)
+    move_directory: bool
+    expected_version: int = Field(ge=0)
+    request_id: str = Field(pattern="^[a-f0-9-]{36}$")
+
+
 class ProjectResponse(BaseModel):
     id: str
     name: str
@@ -45,6 +53,7 @@ class ProjectResponse(BaseModel):
     visibility: str
     state: str
     created_at: str | None
+    revision: int
 
 
 class SettingsUpdate(BaseModel):

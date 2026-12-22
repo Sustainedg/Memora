@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass
 
 from memora.application.agents import AgentService
 from memora.application.projects import (
+    ProjectRenameBlocked,
     ProjectStorageMissing,
 )
 from memora.application.search import indexed_search
@@ -40,22 +41,28 @@ class AgentMemory:
             if writing
             else nullcontext()
         ):
-            workspace, project = await self.agents.authorize(
+            workspace, selected = await self.agents.authorize(
                 self.actor, project_id, action
             )
-            root = await self.agents.projects.project_root(workspace, project)
-            if not await asyncio.to_thread(root.is_dir):
-                raise ProjectStorageMissing
-            history = self.agents.projects.user_storage(workspace).history_dir(
-                project.id
-            )
-            result = "failed"
-            try:
-                yield BasicMemoryAdapter(root, history)
-                result = "success"
-            finally:
-                if writing or project.visibility == "workspace_shared":
-                    await self.agents.audit(self.actor, project, action, result)
+            async with self.agents.projects.project_gate(selected.id):
+                workspace, project = await self.agents.authorize(
+                    self.actor, selected.id, action
+                )
+                if await self.agents.projects.rename_task_pending(project.id):
+                    raise ProjectRenameBlocked
+                root = await self.agents.projects.project_root(workspace, project)
+                if not await asyncio.to_thread(root.is_dir):
+                    raise ProjectStorageMissing
+                history = self.agents.projects.user_storage(workspace).history_dir(
+                    project.id
+                )
+                result = "failed"
+                try:
+                    yield BasicMemoryAdapter(root, history)
+                    result = "success"
+                finally:
+                    if writing or project.visibility == "workspace_shared":
+                        await self.agents.audit(self.actor, project, action, result)
 
     async def notes(self, project_id: str) -> list[dict[str, str]]:
         async with self.scope(project_id, AgentAction.LIST) as store:
@@ -80,11 +87,28 @@ class AgentMemory:
         workspace, projects = await self.agents.search_scope(self.actor, ids)
         result = "failed"
         try:
-            matches = await indexed_search(
-                self.agents.projects, workspace, projects, q, mode, scoped=scoped
-            )
-            result = "success"
-            return matches
+            async with self.agents.projects.project_gates(
+                [project.id for project in projects]
+            ):
+                workspace, projects = await self.agents.search_scope(self.actor, ids)
+                if any(
+                    [
+                        project.id
+                        for project in projects
+                        if await self.agents.projects.rename_task_pending(project.id)
+                    ]
+                ):
+                    raise ProjectRenameBlocked
+                matches = await indexed_search(
+                    self.agents.projects,
+                    workspace,
+                    projects,
+                    q,
+                    mode,
+                    scoped=scoped,
+                )
+                result = "success"
+                return matches
         finally:
             for project in projects:
                 if scoped or project.visibility == "workspace_shared":

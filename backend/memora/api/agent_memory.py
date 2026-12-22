@@ -16,6 +16,7 @@ from memora.application.projects import (
     ProjectNotFound,
     ProjectPathViolation,
     ProjectRegistryUnavailable,
+    ProjectRenameBlocked,
     ProjectStorageMissing,
 )
 from memora.application.search import (
@@ -85,6 +86,8 @@ async def memory_errors() -> AsyncIterator[None]:
         _http_note_error(error)
     except ProjectRegistryUnavailable as error:
         raise HTTPException(409, "Project mapping needs synchronization") from error
+    except ProjectRenameBlocked as error:
+        raise HTTPException(409, "Project migration needs resolution") from error
     except SemanticUnavailable as error:
         raise HTTPException(
             503,

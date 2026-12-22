@@ -537,7 +537,7 @@
                 <li>13 个模块：只做「解析请求 → 调用用例 → 序列化响应」，不含业务分支</li>
                 <li>
                   <code>dependencies.py</code> 集中提供授权依赖：
-                  <code>owner_access()</code> 决定「谁能对哪个项目做什么」
+                  <code>project_access()</code> 决定「谁能对哪个项目做什么」
                 </li>
                 <li>
                   <code>frontend.py</code> 负责 SPA 兜底与静态资源；<code>bootstrap.py</code>
@@ -848,7 +848,7 @@
               <tr>
                 <td><span class="lv lv-api">api</span></td>
                 <td><code>dependencies.py</code></td>
-                <td><b>授权中枢</b>：<code>owner_access()</code>、<code>active_project()</code>、<code>project_root()</code></td>
+                <td><b>授权中枢</b>：<code>project_access()</code>、<code>active_project()</code>、<code>project_root()</code></td>
               </tr>
               <tr>
                 <td rowspan="7"><span class="lv lv-app">application</span></td>
@@ -1001,7 +1001,7 @@
                 <strong>路由层校验身份与项目归属</strong>
                 <small
                   ><code>api/notes.py</code>（api）→ <code>api/dependencies.py</code>（api）的
-                  <code>owner_access()</code>：工作区归属 + 项目归属，任一不成立返回
+                  <code>project_access()</code>：工作区归属 + 项目归属，任一不成立返回
                   <code>404</code></small
                 >
               </div>
@@ -1466,7 +1466,7 @@
               </dd>
               <dt>落地</dt>
               <dd>
-                <code>api/dependencies.py</code> 的 <code>owner_access(user, project_id, action)</code>：
+                <code>api/dependencies.py</code> 的 <code>project_access(user, project_id, action)</code>：
                 先定位工作区 → 再定位 <code>active_project</code> → 再解析
                 <code>project_root</code>；<code>Action</code> 枚举区分
                 READ / WRITE / HISTORY / GRAPH / SUMMARY / PROXY
@@ -1625,7 +1625,7 @@
               ② <code>application/xxx.py</code> 写用例<br />
               ③ 纯规则放 <code>domain/xxx.py</code>（可选）<br />
               ④ IO 放 <code>infrastructure/</code><br />
-              ⑤ 涉及项目数据必须走 <code>dependencies.owner_access()</code><br />
+              ⑤ 涉及项目数据必须走 <code>dependencies.project_access()</code><br />
               ⑥ 补测试并跑 <code>python scripts/check.py</code>
             </p>
           </article>
@@ -1645,7 +1645,7 @@
             <b>改动授权口径</b>
             <p>
               ① 先写 ADR（改的是 ADR-0001 的条款）<br />
-              ② 再改 <code>api/dependencies.py</code> 的 <code>owner_access()</code><br />
+              ② 再改 <code>api/dependencies.py</code> 的 <code>project_access()</code><br />
               ③ 同步改 <code>domain/agents.py</code> 的动作枚举<br />
               ④ 补一条越权用例：越权必须是 <code>404</code> 而非 <code>403</code>
             </p>

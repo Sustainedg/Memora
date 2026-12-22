@@ -21,6 +21,7 @@ beforeEach(() => {
     state: "active",
     visibility: "user_private",
     created_at: "2026-01-01",
+    revision: 0,
   };
 });
 afterEach(() => {

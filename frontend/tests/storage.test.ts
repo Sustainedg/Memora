@@ -36,7 +36,7 @@ vi.mock("../src/state", async () => {
 
 const MISSING_HINT =
   "目录缺失：请暂停同步，检查挂载并恢复原目录及其中的原始文件" +
-  "（相对路径见下）；不要新建同名空文件夹，也不要删除登记来重建项目";
+  "（相对路径见存储面板）；不要新建同名空文件夹，也不要删除登记来重建项目";
 
 const entry = (
   over: Partial<WorkspaceStorageEntry> = {},
@@ -68,6 +68,7 @@ const project = (over: Partial<Project> = {}): Project => ({
   created_at: "2026-01-01T00:00:00Z",
   state: "active",
   visibility: "user_private",
+  revision: 0,
   ...over,
 });
 
@@ -287,4 +288,188 @@ it("aborts the previous account's storage request and ignores its late response"
   await flushPromises();
   expect(current.text()).toContain("users/u2/project/");
   expect(current.text()).not.toContain("users/u1/project");
+});
+
+it("renames only the display name by default and shows current and resulting names", async () => {
+  routeApi(body(), []);
+  state.projects.value = [project({ revision: 2 })];
+  let finish!: (value: Project) => void;
+  mocks.send.mockImplementationOnce(
+    () => new Promise<Project>((resolve) => (finish = resolve)),
+  );
+  const wrapper = mountProjects();
+  await flushPromises();
+  const row = wrapper
+    .findAll(".projectrow")
+    .find((item) => item.text().includes("个人知识库"))!;
+  const renameButton = row
+    .findAll("button")
+    .find((button) => button.text().includes("改名称"))!;
+  await renameButton.trigger("click");
+
+  const form = wrapper.find("form.rename");
+  expect(form.exists()).toBe(true);
+  expect(form.text()).toContain("当前名称：个人知识库");
+  await form.find('input[aria-label="新项目名称"]').setValue("新名称");
+  expect(form.text()).toContain("完成后名称：新名称");
+  await form.trigger("submit");
+  await flushPromises();
+
+  expect(mocks.send).toHaveBeenCalledTimes(1);
+  const [url, method, payload] = mocks.send.mock.calls[0];
+  expect(url).toBe("workspace/projects/p1/name");
+  expect(method).toBe("PATCH");
+  const sent = payload as Record<string, unknown>;
+  expect(sent).toMatchObject({
+    name: "新名称",
+    move_directory: false,
+    expected_version: 2,
+  });
+  expect(typeof sent.request_id).toBe("string");
+  expect(Object.keys(sent).sort()).toEqual([
+    "expected_version",
+    "move_directory",
+    "name",
+    "request_id",
+  ]);
+  expect(
+    wrapper.find('form.rename button[type="submit"]').attributes("disabled"),
+  ).toBeDefined();
+  await wrapper.find("form.rename").trigger("submit");
+  await flushPromises();
+  expect(mocks.send).toHaveBeenCalledTimes(1);
+
+  finish(project({ name: "新名称", revision: 3 }));
+  await flushPromises();
+  expect(state.toast).toHaveBeenCalledWith("已更新项目名称");
+  expect(state.refresh).toHaveBeenCalled();
+  expect(wrapper.find("form.rename").exists()).toBe(false);
+});
+
+it("warns about directory move effects, case-only changes and shared engine downtime", async () => {
+  routeApi(
+    body({
+      shared_engine: true,
+      projects: [entry({ name: "demo" })],
+    }),
+    [],
+  );
+  state.projects.value = [project({ name: "demo" })];
+  const wrapper = mountProjects();
+  await flushPromises();
+  const row = wrapper
+    .findAll(".projectrow")
+    .find((item) => item.text().includes("demo"))!;
+  await row
+    .findAll("button")
+    .find((button) => button.text().includes("改名称"))!
+    .trigger("click");
+  const form = wrapper.find("form.rename");
+  await form.find('input[type="checkbox"]').setValue(true);
+  await form.find('input[aria-label="新项目名称"]').setValue("Demo");
+  expect(form.text()).toContain("单库同步路径");
+  expect(form.text()).toContain("外部同步");
+  expect(form.text()).toContain("占用");
+  expect(form.text()).toContain("大小写变化");
+  expect(form.text()).toContain("临时中间名");
+  expect(form.text()).toContain("共享引擎");
+  expect(form.text()).toContain("短暂停用");
+});
+
+it("keeps the request id for retry after a conflict and shows the error", async () => {
+  routeApi(body(), []);
+  state.projects.value = [project({ revision: 4 })];
+  mocks.send
+    .mockRejectedValueOnce(new Error("目标名称或目录已被占用"))
+    .mockResolvedValueOnce(project({ name: "新名称", revision: 5 }));
+  const wrapper = mountProjects();
+  await flushPromises();
+  const row = wrapper
+    .findAll(".projectrow")
+    .find((item) => item.text().includes("个人知识库"))!;
+  await row
+    .findAll("button")
+    .find((button) => button.text().includes("改名称"))!
+    .trigger("click");
+  const form = wrapper.find("form.rename");
+  await form.find('input[aria-label="新项目名称"]').setValue("新名称");
+  await form.trigger("submit");
+  await flushPromises();
+  expect(wrapper.find("form.rename").text()).toContain(
+    "目标名称或目录已被占用",
+  );
+  expect(wrapper.find("form.rename").exists()).toBe(true);
+  const first = mocks.send.mock.calls[0][2] as Record<string, unknown>;
+  await wrapper.find("form.rename").trigger("submit");
+  await flushPromises();
+  const second = mocks.send.mock.calls[1][2] as Record<string, unknown>;
+  expect(second.request_id).toBe(first.request_id);
+  expect(wrapper.find("form.rename").exists()).toBe(false);
+});
+
+it("drops a late rename response after the account changes", async () => {
+  routeApi(body(), []);
+  state.projects.value = [project()];
+  let finish!: (value: Project) => void;
+  mocks.send.mockImplementationOnce(
+    () => new Promise<Project>((resolve) => (finish = resolve)),
+  );
+  const previous = mountProjects();
+  await flushPromises();
+  const row = previous
+    .findAll(".projectrow")
+    .find((item) => item.text().includes("个人知识库"))!;
+  await row
+    .findAll("button")
+    .find((button) => button.text().includes("改名称"))!
+    .trigger("click");
+  await previous
+    .find('form.rename input[aria-label="新项目名称"]')
+    .setValue("旧账号新名称");
+  await previous.find("form.rename").trigger("submit");
+  await flushPromises();
+  expect(mocks.send).toHaveBeenCalledTimes(1);
+
+  state.projects.value = [];
+  previous.unmount();
+  const current = mountProjects();
+  await flushPromises();
+  finish(project({ name: "旧账号新名称", revision: 1 }));
+  await flushPromises();
+  expect(state.toast).not.toHaveBeenCalled();
+  expect(state.refresh).not.toHaveBeenCalled();
+  expect(current.text()).not.toContain("旧账号新名称");
+});
+
+it("closes an open rename form and drops a late result after an account switch", async () => {
+  routeApi(body(), []);
+  state.projects.value = [project()];
+  let finish!: (value: Project) => void;
+  mocks.send.mockImplementationOnce(
+    () => new Promise<Project>((resolve) => (finish = resolve)),
+  );
+  const wrapper = mountProjects();
+  await flushPromises();
+  const row = wrapper
+    .findAll(".projectrow")
+    .find((item) => item.text().includes("个人知识库"))!;
+  await row
+    .findAll("button")
+    .find((button) => button.text().includes("改名称"))!
+    .trigger("click");
+  await wrapper
+    .find('form.rename input[aria-label="新项目名称"]')
+    .setValue("旧账号名称");
+  await wrapper.find("form.rename").trigger("submit");
+  await flushPromises();
+
+  state.projects.value = [project({ id: "p2", name: "新账号项目" })];
+  await flushPromises();
+  expect(wrapper.find("form.rename").exists()).toBe(false);
+  finish(project({ name: "旧账号名称", revision: 1 }));
+  await flushPromises();
+  expect(state.toast).not.toHaveBeenCalled();
+  expect(state.refresh).not.toHaveBeenCalled();
+  expect(wrapper.text()).toContain("新账号项目");
+  expect(wrapper.text()).not.toContain("旧账号名称");
 });

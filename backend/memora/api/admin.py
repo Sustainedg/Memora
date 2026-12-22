@@ -1,13 +1,13 @@
 """Administrator-only runtime management and platform overview routes."""
 
 import asyncio
-from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy import func, select
 
 from memora.api.dependencies import project_root
+from memora.api.dependencies import projects as project_service
 from memora.api.workspace import RebuildRequest
 from memora.application.indexing import IndexBusy, IndexJob
 from memora.application.installations import (
@@ -15,6 +15,7 @@ from memora.application.installations import (
     InstallationBusy,
     InstallationService,
 )
+from memora.application.projects import ProjectNotFound
 from memora.auth import administrator, authenticated_user
 from memora.infrastructure.db.models import Project, User, Workspace
 from memora.infrastructure.db.session import DATA_ROOT, sessions
@@ -74,27 +75,34 @@ async def platform_overview(
         ).all()
 
     workspaces_by_id = {workspace.id: workspace for workspace in workspaces}
-    scoped_projects: list[tuple[Workspace, Project, Path]] = []
+    scoped_projects: list[tuple[Workspace, Project]] = []
     for project in projects:
         workspace = workspaces_by_id.get(project.workspace_id)
         if workspace is None:
             continue
-        root = await project_root(workspace, project)
-        scoped_projects.append((workspace, project, root))
+        scoped_projects.append((workspace, project))
     limit = asyncio.Semaphore(4)
 
     async def counts(
-        workspace: Workspace, project: Project, root: Path
-    ) -> dict[str, object]:
-        async with limit:
+        workspace: Workspace, project: Project
+    ) -> dict[str, object] | None:
+        async with limit, project_service.project_gate(project.id):
+            try:
+                current = await project_service.get_active(workspace, project.id)
+            except ProjectNotFound:
+                return None
+            if await project_service.rename_task_pending(current.id):
+                return None
+            root = await project_root(workspace, current)
             return await workspace_summary(
                 scope_storage(DATA_ROOT, workspace),
                 root,
-                project.memory_project_id,
+                current.memory_project_id,
                 include_previews=False,
             )
 
-    summaries = await asyncio.gather(*(counts(*item) for item in scoped_projects))
+    raw_summaries = await asyncio.gather(*(counts(*item) for item in scoped_projects))
+    summaries = [summary for summary in raw_summaries if summary is not None]
     installation = await installation_status(DATA_ROOT, local_only=True)
 
     vector_counts = {"total": 0, "ready": 0, "pending": 0}

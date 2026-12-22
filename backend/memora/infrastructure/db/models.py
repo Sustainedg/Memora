@@ -10,7 +10,9 @@ from sqlalchemy import (
     ForeignKey,
     ForeignKeyConstraint,
     Index,
+    Integer,
     String,
+    Text,
     UniqueConstraint,
     Uuid,
     func,
@@ -136,6 +138,57 @@ class Project(Base):
         String(24), default="active", server_default="active"
     )
     created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    revision: Mapped[int] = mapped_column(
+        Integer, default=0, server_default=text("0"), nullable=False
+    )
+
+
+class ProjectRenameTask(Base):
+    __tablename__ = "project_rename_task"
+    __table_args__ = (
+        UniqueConstraint(
+            "workspace_id", "request_id", name="uq_project_rename_request"
+        ),
+        ForeignKeyConstraint(
+            ["workspace_id", "project_id"],
+            ["project.workspace_id", "project.id"],
+            name="fk_project_rename_project",
+        ),
+        CheckConstraint(
+            "stage IN ('prepared','directory_moved','committed',"
+            "'completed','rolled_back','blocked')",
+            name="ck_project_rename_stage",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(
+        Uuid(as_uuid=False), primary_key=True, default=lambda: str(uuid4())
+    )
+    workspace_id: Mapped[str] = mapped_column(
+        ForeignKey("workspace.id", ondelete="CASCADE"), index=True
+    )
+    project_id: Mapped[str] = mapped_column(Uuid(as_uuid=False), index=True)
+    request_id: Mapped[str] = mapped_column(String(36))
+    source_name: Mapped[str] = mapped_column(String(128))
+    target_name: Mapped[str] = mapped_column(String(128))
+    source_directory: Mapped[str] = mapped_column(String(255))
+    source_memory_project_id: Mapped[str | None] = mapped_column(String(64))
+    target_directory: Mapped[str] = mapped_column(String(255))
+    temporary_directory: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    move_directory: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false")
+    )
+    expected_revision: Mapped[int] = mapped_column(Integer)
+    applied_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    stage: Mapped[str] = mapped_column(String(24))
+    manifest: Mapped[str | None] = mapped_column(Text, nullable=True)
+    result: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
 

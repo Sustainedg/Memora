@@ -1,5 +1,7 @@
 """Shared application services injected by HTTP routers."""
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC
 from enum import StrEnum
@@ -38,17 +40,29 @@ async def publish_before_start(storage: object) -> bool:
     if isinstance(storage, SharedEngineStorage):
         # The shared engine serves every owner.
         return await projects._publish_all(
-            await projects.maintenance_workspaces(), shared=True
+            await projects.maintenance_workspaces(),
+            shared=True,
+            include_project_ids=projects.publication_include(),
         )
     if not isinstance(storage, UserStorage):
         return True
     for workspace in await projects.maintenance_workspaces():
         if projects.user_storage(workspace) == storage:
-            return await projects._publish_all([workspace], shared=False)
+            return await projects._publish_all(
+                [workspace],
+                shared=False,
+                include_project_ids=projects.publication_include(),
+            )
     return True
 
 
 set_publisher(publish_before_start)
+
+
+MISSING_DIRECTORY_HINT = (
+    "目录缺失：请暂停同步，检查挂载并恢复原目录及其中的原始文件"
+    "（相对路径见存储面板）；不要新建同名空文件夹，也不要删除登记来重建项目"
+)
 
 
 class Action(StrEnum):
@@ -67,15 +81,21 @@ class ProjectAccess:
     root: Path
 
 
-async def owner_access(
+@asynccontextmanager
+async def project_access(
     user: User, project_id: str | None, action: Action
-) -> ProjectAccess:
-    """Resolve owner scope once. Only authenticated humans may use this dependency."""
+) -> AsyncIterator[ProjectAccess]:
+    """Drain project-scoped file access across a relocation task."""
     workspace = await user_workspace(user)
     if workspace.owner_id != user.id or not isinstance(action, Action):
         raise HTTPException(404, "Project not found")
-    project = await active_project(workspace, project_id)
-    return ProjectAccess(workspace, project, await project_root(workspace, project))
+    selected = await active_project(workspace, project_id)
+    async with projects.project_gate(selected.id):
+        project = await active_project(workspace, selected.id)
+        if await projects.rename_task_pending(project.id):
+            raise HTTPException(409, "项目迁移任务需要处理后再重试")
+        root = await project_root(workspace, project)
+        yield ProjectAccess(workspace, project, root)
 
 
 async def active_project(workspace: Workspace, project_id: str | None) -> Project:
@@ -118,4 +138,5 @@ def project_payload(project: Project) -> dict[str, object]:
         "visibility": project.visibility,
         "state": project.state,
         "created_at": created_at.isoformat() if created_at else None,
+        "revision": project.revision,
     }

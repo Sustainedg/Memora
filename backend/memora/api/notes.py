@@ -1,13 +1,15 @@
 """Human note routes; authorization is resolved before entering the file adapter."""
 
 from asyncio import to_thread
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import NoReturn
 
 from fastapi import APIRouter, Depends, HTTPException
 
-from memora.api.dependencies import Action, owner_access
+from memora.api.dependencies import Action, project_access
 from memora.auth import authenticated_user
 from memora.infrastructure.db.models import User
 from memora.infrastructure.db.session import DATA_ROOT
@@ -44,12 +46,15 @@ def _project_id(project_id: str) -> str:
     return project_id
 
 
+@asynccontextmanager
 async def _scope(
     user: User, project_id: str | None, action: Action
-) -> tuple[Path, Path]:
-    access = await owner_access(user, project_id, action)
-    history = user_storage(DATA_ROOT, access.workspace).history_dir(access.project.id)
-    return access.root, history
+) -> AsyncIterator[tuple[Path, Path]]:
+    async with project_access(user, project_id, action) as access:
+        history = user_storage(DATA_ROOT, access.workspace).history_dir(
+            access.project.id
+        )
+        yield access.root, history
 
 
 @router.get("/projects/{project_id}/notes/{note_path:path}")
@@ -58,11 +63,11 @@ async def read_note(
     user: User = Depends(authenticated_user),
     project_id: str | None = Depends(_project_id),
 ) -> dict[str, str]:
-    root, _ = await _scope(user, project_id, Action.READ)
-    try:
-        return asdict(await markdown_files.read(root, note_path))
-    except (NoteNotFound, NotePathInvalid) as error:
-        _http_note_error(error)
+    async with _scope(user, project_id, Action.READ) as (root, _):
+        try:
+            return asdict(await markdown_files.read(root, note_path))
+        except (NoteNotFound, NotePathInvalid) as error:
+            _http_note_error(error)
 
 
 @router.post("/projects/{project_id}/notes")
@@ -72,11 +77,11 @@ async def create_note(
     user: User = Depends(authenticated_user),
     project_id: str | None = Depends(_project_id),
 ) -> dict[str, str]:
-    root, _ = await _scope(user, project_id, Action.WRITE)
-    try:
-        return asdict(await markdown_files.create(root, path, data.content))
-    except (NoteAlreadyExists, NotePathInvalid) as error:
-        _http_note_error(error)
+    async with _scope(user, project_id, Action.WRITE) as (root, _):
+        try:
+            return asdict(await markdown_files.create(root, path, data.content))
+        except (NoteAlreadyExists, NotePathInvalid) as error:
+            _http_note_error(error)
 
 
 @router.put("/projects/{project_id}/notes/{note_path:path}")
@@ -86,15 +91,15 @@ async def update_note(
     user: User = Depends(authenticated_user),
     project_id: str | None = Depends(_project_id),
 ) -> dict[str, str]:
-    root, history = await _scope(user, project_id, Action.WRITE)
-    try:
-        return asdict(
-            await markdown_files.update(
-                root, note_path, data.content, data.expected_sha256, history=history
+    async with _scope(user, project_id, Action.WRITE) as (root, history):
+        try:
+            return asdict(
+                await markdown_files.update(
+                    root, note_path, data.content, data.expected_sha256, history=history
+                )
             )
-        )
-    except (NoteNotFound, NoteConflict, NotePathInvalid) as error:
-        _http_note_error(error)
+        except (NoteNotFound, NoteConflict, NotePathInvalid) as error:
+            _http_note_error(error)
 
 
 @router.get("/projects/{project_id}/history")
@@ -104,11 +109,13 @@ async def history(
     revision: str | None = None,
     user: User = Depends(authenticated_user),
 ) -> list[dict[str, object]] | dict[str, str]:
-    root, folder = await _scope(user, project_id, Action.HISTORY)
-    try:
-        return await to_thread(markdown_files.revisions, root, path, folder, revision)
-    except (NoteNotFound, NotePathInvalid) as error:
-        _http_note_error(error)
+    async with _scope(user, project_id, Action.HISTORY) as (root, folder):
+        try:
+            return await to_thread(
+                markdown_files.revisions, root, path, folder, revision
+            )
+        except (NoteNotFound, NotePathInvalid) as error:
+            _http_note_error(error)
 
 
 @router.get("/notes/{note_path:path}")

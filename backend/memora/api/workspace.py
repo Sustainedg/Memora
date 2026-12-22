@@ -8,9 +8,10 @@ from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict
 
 from memora.api.dependencies import (
+    MISSING_DIRECTORY_HINT,
     Action,
     agents,
-    owner_access,
+    project_access,
     project_payload,
     projects,
 )
@@ -19,7 +20,11 @@ from memora.application.overview import (
     KnowledgeOverview,
     knowledge_overview,
 )
-from memora.application.projects import ProjectPathViolation, ProjectStorageMissing
+from memora.application.projects import (
+    ProjectNotFound,
+    ProjectPathViolation,
+    ProjectStorageMissing,
+)
 from memora.auth import authenticated_user, user_workspace
 from memora.infrastructure.db.models import Project, User, Workspace
 from memora.infrastructure.db.session import DATA_ROOT
@@ -71,24 +76,29 @@ async def vector_status(
     user: User = Depends(authenticated_user),
 ) -> dict[str, object]:
     response.headers["Cache-Control"] = "no-store"
-    access = await owner_access(user, project_id, Action.SUMMARY)
-    workspace, project = access.workspace, access.project
-    storage = projects.storage(workspace)
+    # Read the index snapshot before taking the project gate: the snapshot
+    # needs the workspace's index lock, which save_settings holds while it
+    # waits for the workspace lock. Taking the gate first would make the
+    # gate -> index-lock order race the rename's workspace -> gate order.
+    workspace = await user_workspace(user)
     job = (
         None if shared_engine() else await request.app.state.indexing.current(workspace)
     )
-    external = await projects.resolve_memory_id(workspace, project)
-    if project.memory_project_id and project.memory_project_id != external:
-        external = None
-    stats = await workspace_summary(
-        storage, access.root, external, include_previews=False, vectors_only=True
-    )
-    return {
-        "job": job,
-        "vectors": stats["vectors"],
-        "running": runtime_active(storage.engine_start_dir),
-        "sync_pending": workspace.sync_pending or not external,
-    }
+    async with project_access(user, project_id, Action.SUMMARY) as access:
+        workspace, project = access.workspace, access.project
+        storage = projects.storage(workspace)
+        external = await projects.resolve_memory_id(workspace, project)
+        if project.memory_project_id and project.memory_project_id != external:
+            external = None
+        stats = await workspace_summary(
+            storage, access.root, external, include_previews=False, vectors_only=True
+        )
+        return {
+            "job": job,
+            "vectors": stats["vectors"],
+            "running": runtime_active(storage.engine_start_dir),
+            "sync_pending": workspace.sync_pending or not external,
+        }
 
 
 @router.get("/workspace/storage")
@@ -111,59 +121,64 @@ async def workspace_storage_view(
     all_rows = [(item, False) for item in await projects.list_active(workspace)] + [
         (item, True) for item in await projects.list_archived(workspace)
     ]
-    prepared: list[tuple[dict[str, object], Project, Path | None, bool]] = []
-    ready_roots: set[Path] = set()
-    for item, archived in all_rows:
-        status = "ready"
-        hint = ""
-        root: Path | None = None
-        try:
-            root = await projects.project_root(workspace, item)
-        except ProjectStorageMissing:
-            status = "missing"
-            hint = (
-                "目录缺失：请暂停同步，检查挂载并恢复原目录及其中的原始文件"
-                "（相对路径见下）；不要新建同名空文件夹，也不要删除登记来重建项目"
-            )
-        except ProjectPathViolation as error:
-            status = "conflict"
-            hint = f"目录状态异常，无法安全访问：{error}"
-        relative = ""
-        if status == "ready" and root is not None:
-            relative = root.relative_to(storage.data_root).as_posix()
+    async with projects.project_gates([item.id for item, _ in all_rows]):
+        prepared: list[tuple[dict[str, object], Project, Path | None, bool]] = []
+        ready_roots: set[Path] = set()
+        for item, archived in all_rows:
+            status = "ready"
+            hint = ""
+            root: Path | None = None
             if not archived:
-                ready_roots.add(root)
-        else:
-            relative = _relative_directory(storage, item)
-        entry: dict[str, object] = {
-            "id": item.id,
-            "name": item.name,
-            "path": relative,
-            "directory_status": status,
-            "registration": "archived" if archived else "unregistered",
-            "is_default": bool(item.is_default and not archived),
-            "archived": archived,
-            "hint": hint,
-        }
-        prepared.append((entry, item, root if status == "ready" else None, archived))
-    # Read the engine registry at most once per request instead of once per
-    # ready project, so a PostgreSQL-backed engine never opens a connection
-    # for every row in the storage view.
-    bindings = (
-        await resolve_project_bindings(projects.storage(workspace), ready_roots)
-        if ready_roots
-        else {}
-    )
-    for entry, item, root, archived in prepared:
-        if not archived and root is not None:
-            binding = bindings.get(root)
-            external = binding[0] if binding else None
-            entry["registration"] = (
-                "registered"
-                if external and item.memory_project_id == external
-                else "unregistered"
+                try:
+                    item = await projects.get_active(workspace, item.id)
+                except ProjectNotFound:
+                    continue
+            try:
+                root = await projects.project_root(workspace, item)
+            except ProjectStorageMissing:
+                status = "missing"
+                hint = MISSING_DIRECTORY_HINT
+            except ProjectPathViolation as error:
+                status = "conflict"
+                hint = f"目录状态异常，无法安全访问：{error}"
+            relative = ""
+            if status == "ready" and root is not None:
+                relative = root.relative_to(storage.data_root).as_posix()
+                if not archived:
+                    ready_roots.add(root)
+            else:
+                relative = _relative_directory(storage, item)
+            entry: dict[str, object] = {
+                "id": item.id,
+                "name": item.name,
+                "path": relative,
+                "directory_status": status,
+                "registration": "archived" if archived else "unregistered",
+                "is_default": bool(item.is_default and not archived),
+                "archived": archived,
+                "hint": hint,
+            }
+            prepared.append(
+                (entry, item, root if status == "ready" else None, archived)
             )
-        projects_list.append(entry)
+        # Read the engine registry at most once per request instead of once per
+        # ready project, so a PostgreSQL-backed engine never opens a connection
+        # for every row in the storage view.
+        bindings = (
+            await resolve_project_bindings(projects.storage(workspace), ready_roots)
+            if ready_roots
+            else {}
+        )
+        for entry, item, root, archived in prepared:
+            if not archived and root is not None:
+                binding = bindings.get(root)
+                external = binding[0] if binding else None
+                entry["registration"] = (
+                    "registered"
+                    if external and item.memory_project_id == external
+                    else "unregistered"
+                )
+            projects_list.append(entry)
     return {
         "users": f"users/{storage.owner_id}",
         "user_id": storage.owner_id,
@@ -205,28 +220,28 @@ async def dashboard_status(
     project_id: str | None = Query(default=None),
     user: User = Depends(authenticated_user),
 ) -> dict[str, object]:
-    access = await owner_access(user, project_id, Action.SUMMARY)
-    workspace, project = access.workspace, access.project
-    storage = projects.storage(workspace)
-    runtime = await ensure_api_server(storage, DATA_ROOT)
-    root = access.root
-    memory_project_id = (
-        await projects.resolve_memory_id(workspace, project)
-        if runtime.get("running")
-        else None
-    )
-    if project.memory_project_id and project.memory_project_id != memory_project_id:
-        memory_project_id = None
-    summary = await workspace_summary(storage, root, memory_project_id)
-    return {
-        **summary,
-        "project": project_payload(project),
-        "runtime": {k: v for k, v in runtime.items() if k != "url"},
-        "sync_pending": workspace.sync_pending or not memory_project_id,
-        "api_base": ""
-        if shared_engine()
-        else f"/api/workspace/projects/{project.id}/memory",
-    }
+    async with project_access(user, project_id, Action.SUMMARY) as access:
+        workspace, project = access.workspace, access.project
+        storage = projects.storage(workspace)
+        runtime = await ensure_api_server(storage, DATA_ROOT)
+        root = access.root
+        memory_project_id = (
+            await projects.resolve_memory_id(workspace, project)
+            if runtime.get("running")
+            else None
+        )
+        if project.memory_project_id and project.memory_project_id != memory_project_id:
+            memory_project_id = None
+        summary = await workspace_summary(storage, root, memory_project_id)
+        return {
+            **summary,
+            "project": project_payload(project),
+            "runtime": {k: v for k, v in runtime.items() if k != "url"},
+            "sync_pending": workspace.sync_pending or not memory_project_id,
+            "api_base": ""
+            if shared_engine()
+            else f"/api/workspace/projects/{project.id}/memory",
+        }
 
 
 @router.get("/workspace/graph")
@@ -234,8 +249,8 @@ async def dashboard_status(
 async def graph_data(
     project_id: str | None = None, user: User = Depends(authenticated_user)
 ) -> dict[str, object]:
-    access = await owner_access(user, project_id, Action.GRAPH)
-    return await workspace_graph(access.root)
+    async with project_access(user, project_id, Action.GRAPH) as access:
+        return await workspace_graph(access.root)
 
 
 async def _proxy_project_memory(
@@ -306,8 +321,10 @@ async def project_memory_api_proxy(
     request: Request,
     user: User = Depends(authenticated_user),
 ) -> Response:
-    access = await owner_access(user, project_id, Action.PROXY)
-    return await _proxy_project_memory(access.workspace, access.project, path, request)
+    async with project_access(user, project_id, Action.PROXY) as access:
+        return await _proxy_project_memory(
+            access.workspace, access.project, path, request
+        )
 
 
 @router.api_route(
@@ -321,8 +338,10 @@ async def memory_api_proxy(
     project_id: str = Query(..., description="Platform Project ID"),
     user: User = Depends(authenticated_user),
 ) -> Response:
-    access = await owner_access(user, project_id, Action.PROXY)
-    return await _proxy_project_memory(access.workspace, access.project, path, request)
+    async with project_access(user, project_id, Action.PROXY) as access:
+        return await _proxy_project_memory(
+            access.workspace, access.project, path, request
+        )
 
 
 @router.post("/workspace/runtime/restart")
