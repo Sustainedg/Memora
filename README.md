@@ -9,7 +9,7 @@
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115%2B-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 [![Vue](https://img.shields.io/badge/Vue-3-42b883?logo=vuedotjs&logoColor=white)](https://vuejs.org/)
-[![Release](https://img.shields.io/badge/release-0.1.0-8b5cf6)](https://github.com/Sustainedg/Memora/releases)
+[![Release](https://img.shields.io/badge/release-0.0.2-8b5cf6)](https://github.com/Sustainedg/Memora/releases)
 
 [🚀 三分钟上手](#-三分钟上手) · [🧩 核心概念](#-核心概念) · [❓ 常见问题](#-常见问题) · [📚 文档索引](#-文档索引)
 
@@ -46,6 +46,7 @@
 | 我要改代码 / 参与开发 | [👨‍💻 开发者指南](#-开发者指南) |
 | 我遇到报错 | [❓ 常见问题](#-常见问题) |
 | 我想调参数 | [⚙️ 配置项](#-配置项) |
+| 我想看版本更新记录 | [📝 版本记录](#-版本记录) |
 
 ---
 
@@ -568,6 +569,7 @@ python scripts/check.py             # 日常运行
 | --- | --- |
 | [MCP 接入指南](docs/agent-mcp.md) | 把 AI 智能体接进 Memora 的完整步骤 |
 | [向量索引运行手册](docs/vector-index.md) | 索引怎么建、怎么补、怎么排查 |
+| [更新日志（CHANGELOG）](CHANGELOG.md) | 每个版本的新增、变更与修复记录 |
 
 ### 架构
 
@@ -600,6 +602,32 @@ python scripts/check.py             # 日常运行
 | [0012](docs/decisions/0012-memora-rename.md) | 平台更名为 Memora 与兼容层 |
 | [0013](docs/decisions/0013-fresh-storage-layout.md) | 全新安装的存储布局与 Basic Memory 升级边界 |
 | [0014](docs/decisions/0014-project-rename-relocation.md) | 项目改名与目录迁移任务 |
+
+---
+
+## 📝 版本记录
+
+完整的新增、变更与修复清单见 [CHANGELOG.md](CHANGELOG.md)。当前线上一览：
+
+### v0.0.2 — 2026-12-23（当前版本）
+
+- **更名为 Memora**：发行版、命令、包名、环境变量前缀统一为 `memora` / `MEMORA_`，同时保留
+  `basic-memory-platform` 旧命令与 `BMP_` 旧变量、旧包名、旧数据目录，升级无需改脚本。
+- **显式存储布局**：每个项目拥有显式、可校验的目录，拒绝符号链接 / 联接点 / 目录穿越 / 被替换的根目录；
+  配置发布集中管理，遵循 Basic Memory 的 permalink 重写。见 [ADR-0013](docs/decisions/0013-fresh-storage-layout.md)。
+- **持久化项目改名与目录迁移**：可只改显示名或同时移动目录，支持中断恢复；异常项目进入 `blocked`
+  并被隔离。见 [ADR-0014](docs/decisions/0014-project-rename-relocation.md)。
+- **异常项目不再拖累健康项目**：`blocked` 项目不再阻塞同引擎下其他项目的登记与检索。
+- **只读存储视图**：新增 `GET /api/workspace/storage` 与前端「同步根目录」面板，只给相对路径、不启动引擎。
+- 修复前端静态资源缓存导致旧界面滞留，及若干存储健壮性问题（见更新日志）。
+
+### v0.0.1 — 2026-12-19（首个版本）
+
+- 独立自托管的 Basic Memory 控制台：账号 / 套餐管理、工作区仪表盘、用户运行时隔离。
+- 首次运行向导与共享引擎模式、自定义嵌入 API 端点。
+- 管理员原地自升级（校验 SHA256、迁移、可回滚，保留最近三个版本）。
+- Obsidian 风格工作区（Markdown、双链、知识图谱、笔记版本快照）。
+- Agent 集成：私有项目隔离 + 鉴权 REST / MCP 工具 + 显式共享与跨项目检索。
 
 ---
 
