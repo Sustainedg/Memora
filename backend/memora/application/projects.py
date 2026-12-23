@@ -1,13 +1,16 @@
 """Workspace-scoped Project lifecycle use cases."""
 
 import asyncio
+import contextlib
 import contextvars
 import json
 import logging
 import os
+import unicodedata
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
-from datetime import UTC, datetime
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -28,6 +31,8 @@ from memora.infrastructure.db.models import (
     AuditEvent,
     Project,
     ProjectAgentGrant,
+    ProjectOwnershipEvidence,
+    ProjectReassociationCandidate,
     ProjectRenameTask,
     Workspace,
 )
@@ -39,9 +44,14 @@ from memora.infrastructure.project_storage import (
     StorageConflict,
     StoragePathViolation,
     UserStorage,
+    candidate_directories,
+    candidate_directory_manifest,
     create_project_directory,
     directory_manifest,
+    directory_root_identity,
+    manifest_root_identity,
     project_directory_occupied,
+    project_directory_state,
     relocation_matches,
     rename_project_directory,
     resolve_project_root,
@@ -53,10 +63,15 @@ from memora.infrastructure.runtime.layout import (
     user_storage,
     workspace_storage,
 )
-from memora.infrastructure.runtime.registry import sync_registry, update_project_path
+from memora.infrastructure.runtime.registry import (
+    project_index_status,
+    sync_registry,
+    update_project_path,
+)
 from memora.manager import (
     index_maintenance,
     provision_workspace_database,
+    running_runtime_url,
     runtime_active,
 )
 
@@ -69,6 +84,10 @@ class ProjectNotFound(Exception):
 
 class ProjectStorageMissing(Exception):
     pass
+
+
+class ProjectQuarantined(ProjectStorageMissing):
+    """The directory at the registered path is not the proven original."""
 
 
 class ProjectNameConflict(Exception):
@@ -105,6 +124,17 @@ class ProjectPathViolation(Exception):
 
 class ProjectRegistryUnavailable(Exception):
     """Basic Memory's project registry could not be synchronized."""
+
+
+@dataclass(frozen=True)
+class _PreservedProjectEntry:
+    """An existing engine entry kept while another project is coordinated."""
+
+    id: str
+    state: str
+    memory_project_name: str
+    root_path: str
+    is_default: bool
 
 
 def search_ids(project_ids: list[str]) -> set[str]:
@@ -210,13 +240,16 @@ class ProjectService:
                     settings.pop("database_name", None)
                     await workspace_configs.update(storage, dict(settings))
         if shared:
-            await self._publish_all(workspaces, shared=True, reset=True)
+            published = await self._publish_all(workspaces, shared=True, reset=True)
+            if not published:
+                raise ProjectRegistryUnavailable
         else:
             # Independent mode publishes one workspace at a time: each user's
             # configuration must only ever contain that user's own projects,
             # including during a mode switch back from the shared engine.
             for workspace in workspaces:
-                await self._publish(workspace)
+                if not await self._publish(workspace):
+                    raise ProjectRegistryUnavailable
         if shared != was_shared:
             async with self._sessions() as session:
                 for workspace in workspaces:
@@ -369,6 +402,7 @@ class ProjectService:
             storage = self.user_storage(workspace)
             try:
                 root = await asyncio.to_thread(create_project_directory, storage, name)
+                manifest = await asyncio.to_thread(directory_manifest, root)
             except StorageConflict as error:
                 raise ProjectNameConflict from error
             except StoragePathViolation as error:
@@ -419,6 +453,16 @@ class ProjectService:
                             )
                         )
                     session.add(project)
+                    await session.flush()
+                    session.add(
+                        ProjectOwnershipEvidence(
+                            workspace_id=workspace.id,
+                            project_id=project.id,
+                            directory_name=name,
+                            manifest=manifest,
+                            updated_at=datetime.now(UTC),
+                        )
+                    )
                     await self._commit(session, workspace)
             except (SQLAlchemyError, asyncio.CancelledError) as error:
                 # Only discard an empty directory after a confirmed rollback.
@@ -435,6 +479,1135 @@ class ProjectService:
                 raise
             await self._publish(workspace)
             return await self.get_active(workspace, project_id)
+
+    @staticmethod
+    def _utc(value: datetime) -> datetime:
+        if value.tzinfo is None:
+            return value.replace(tzinfo=UTC)
+        return value.astimezone(UTC)
+
+    @staticmethod
+    def _manifest_files(manifest: str) -> dict[str, tuple[str, int]] | None:
+        """Return indexed-relevant file proofs, or None when the manifest is invalid."""
+        try:
+            value = json.loads(manifest)
+            rows = value.get("files") if isinstance(value, dict) else None
+            if not isinstance(rows, list):
+                return None
+            files: dict[str, tuple[str, int]] = {}
+            for row in rows:
+                if not isinstance(row, dict):
+                    return None
+                path = row.get("path")
+                digest = row.get("sha256")
+                size = row.get("size")
+                if (
+                    not isinstance(path, str)
+                    or not isinstance(digest, str)
+                    or not isinstance(size, int)
+                    or isinstance(size, bool)
+                ):
+                    return None
+                normalized = unicodedata.normalize("NFC", path)
+                if normalized in files:
+                    return None
+                files[normalized] = (digest.lower(), size)
+            return files
+        except (TypeError, ValueError):
+            return None
+
+    @classmethod
+    def _index_checkpoint_matches(
+        cls, status: dict[str, object], manifest: str
+    ) -> bool:
+        """Prove Basic Memory finished normalizing exactly this directory state."""
+        files = cls._manifest_files(manifest)
+        if files is None:
+            return False
+        phase = status.get("phase")
+        observed = status.get("observed_files")
+        total = status.get("total_files")
+        on_disk = status.get("files_on_disk")
+        if (
+            not isinstance(observed, dict)
+            or not isinstance(total, int)
+            or isinstance(total, bool)
+            or not isinstance(on_disk, int)
+            or isinstance(on_disk, bool)
+            or total != on_disk
+            or total != len(observed)
+        ):
+            return False
+        if phase == "never_indexed":
+            return total == 0 and not observed and not files
+        if phase != "idle" or not status.get("last_indexed_at"):
+            return False
+        stages = status.get("stages")
+        if not isinstance(stages, dict):
+            return False
+        for name in ("files", "relations", "embeddings"):
+            stage = stages.get(name)
+            if (
+                not isinstance(stage, dict)
+                or stage.get("phase") != "idle"
+                or stage.get("pending") != 0
+            ):
+                return False
+        observed_paths: set[str] = set()
+        for raw_path, proof in observed.items():
+            if not isinstance(raw_path, str) or not isinstance(proof, dict):
+                return False
+            normalized = unicodedata.normalize("NFC", raw_path)
+            observed_paths.add(normalized)
+            expected = files.get(normalized)
+            checksum = proof.get("checksum")
+            size = proof.get("size")
+            if (
+                expected is None
+                or not isinstance(checksum, str)
+                or not isinstance(size, int)
+                or isinstance(size, bool)
+                or expected != (checksum.lower(), size)
+            ):
+                return False
+        # The observed snapshot must be exactly the recorded file set. A file
+        # present in the manifest but never observed means the recorded evidence
+        # holds content the directory no longer contains, so it must not be
+        # adopted (unknown added/removed files require an explicit refresh).
+        return observed_paths == set(files)
+
+    async def _bound_memory_id(
+        self, workspace: Workspace, project: Project, root: Path
+    ) -> str | None:
+        rows = await read_project_registry(self.storage(workspace))
+        if rows is None:
+            return None
+        key = registry_key(str(root))
+        matches = [external for _, external, path in rows if registry_key(path) == key]
+        if len(matches) != 1:
+            return None
+        external = matches[0]
+        try:
+            normalized = str(UUID(external))
+        except (TypeError, ValueError):
+            return None
+        if project.memory_project_id and project.memory_project_id != normalized:
+            return None
+        return normalized
+
+    async def refresh_ownership_evidence(
+        self, workspace_id: str, project_id: str
+    ) -> bool:
+        """Capture directory ownership only at a trusted, quiescent checkpoint.
+
+        A live Basic Memory engine may rewrite Markdown metadata during its first
+        index pass, so the new directory manifest is only published as evidence
+        after the engine reports a fully idle index over that exact snapshot.
+        Without a live engine there is no concurrent writer and the evidence is
+        captured immediately, preserving offline behavior.
+        """
+        try:
+            normalized_workspace = str(UUID(workspace_id))
+            normalized_id = str(UUID(project_id))
+        except (ValueError, TypeError):
+            return False
+        async with self._sessions() as session:
+            project = await session.scalar(
+                select(Project).where(
+                    Project.workspace_id == normalized_workspace,
+                    Project.id == normalized_id,
+                )
+            )
+            if project is None or project.state != "active":
+                return False
+            workspace = await session.scalar(
+                select(Workspace).where(Workspace.id == normalized_workspace)
+            )
+            if workspace is None:
+                return False
+            pending = await session.scalar(
+                select(ProjectRenameTask.id)
+                .where(
+                    ProjectRenameTask.workspace_id == normalized_workspace,
+                    ProjectRenameTask.project_id == normalized_id,
+                    ProjectRenameTask.stage.in_(
+                        ("prepared", "directory_moved", "committed", "blocked")
+                    ),
+                )
+                .limit(1)
+            )
+            if pending is not None:
+                return False
+        try:
+            root = await self.project_root(workspace, project)
+            manifest = await asyncio.to_thread(directory_manifest, root)
+        except (
+            ProjectPathViolation,
+            ProjectStorageMissing,
+            StorageConflict,
+            StoragePathViolation,
+            ValueError,
+            OSError,
+        ):
+            return False
+        async with self._sessions() as session:
+            current = await session.scalar(
+                select(Project).where(
+                    Project.workspace_id == normalized_workspace,
+                    Project.id == normalized_id,
+                    Project.state == "active",
+                )
+            )
+            if (
+                current is None
+                or current.revision != project.revision
+                or current.directory_name != project.directory_name
+                or current.root_path != project.root_path
+            ):
+                return False
+            unresolved = await session.scalar(
+                select(ProjectRenameTask.id)
+                .where(
+                    ProjectRenameTask.workspace_id == normalized_workspace,
+                    ProjectRenameTask.project_id == normalized_id,
+                    ProjectRenameTask.stage.in_(
+                        ("prepared", "directory_moved", "committed", "blocked")
+                    ),
+                )
+                .limit(1)
+            )
+            if unresolved is not None:
+                return False
+            evidence = await session.scalar(
+                select(ProjectOwnershipEvidence).where(
+                    ProjectOwnershipEvidence.workspace_id == normalized_workspace,
+                    ProjectOwnershipEvidence.project_id == normalized_id,
+                )
+            )
+            now = datetime.now(UTC)
+            if evidence is None:
+                session.add(
+                    ProjectOwnershipEvidence(
+                        workspace_id=normalized_workspace,
+                        project_id=normalized_id,
+                        directory_name=project.directory_name or "",
+                        manifest=manifest,
+                        updated_at=now,
+                    )
+                )
+                await session.commit()
+                return True
+            if evidence.quarantined_at is not None:
+                return False
+            previous_identity = manifest_root_identity(evidence.manifest)
+            current_identity = manifest_root_identity(manifest)
+            if (
+                previous_identity is not None
+                and current_identity is not None
+                and previous_identity != current_identity
+            ):
+                evidence.quarantined_at = now
+                evidence.quarantine_reason = "directory_replaced"
+                evidence.updated_at = now
+                await session.commit()
+                return False
+            needs_checkpoint = (
+                evidence.manifest != manifest
+                or evidence.pending_checkpoint_at is not None
+            )
+            if not needs_checkpoint:
+                evidence.directory_name = project.directory_name or ""
+                evidence.updated_at = now
+                await session.commit()
+                return True
+            old_manifest = evidence.manifest
+            old_pending = evidence.pending_checkpoint_at
+        runtime_url = running_runtime_url(self.storage(workspace).engine_start_dir)
+        # Offline is not proof that a deferred snapshot is quiescent: once a
+        # checkpoint has been deferred, only a live engine reporting a fully
+        # idle index over that exact snapshot may adopt it.
+        approved = runtime_url is None and old_pending is None
+        if runtime_url is not None:
+            external = await self._bound_memory_id(workspace, project, root)
+            if external is not None:
+                try:
+                    status = await project_index_status(runtime_url, external)
+                except (OSError, ValueError):
+                    status = None
+                if status is not None and self._index_checkpoint_matches(
+                    status, manifest
+                ):
+                    try:
+                        after = await asyncio.to_thread(directory_manifest, root)
+                    except (
+                        ProjectStorageMissing,
+                        StorageConflict,
+                        StoragePathViolation,
+                        ValueError,
+                        OSError,
+                    ):
+                        after = None
+                    approved = after == manifest
+        async with self._sessions() as session:
+            current = await session.scalar(
+                select(Project).where(
+                    Project.workspace_id == normalized_workspace,
+                    Project.id == normalized_id,
+                    Project.state == "active",
+                )
+            )
+            if (
+                current is None
+                or current.revision != project.revision
+                or current.directory_name != project.directory_name
+                or current.root_path != project.root_path
+            ):
+                return False
+            unresolved = await session.scalar(
+                select(ProjectRenameTask.id)
+                .where(
+                    ProjectRenameTask.workspace_id == normalized_workspace,
+                    ProjectRenameTask.project_id == normalized_id,
+                    ProjectRenameTask.stage.in_(
+                        ("prepared", "directory_moved", "committed", "blocked")
+                    ),
+                )
+                .limit(1)
+            )
+            if unresolved is not None:
+                return False
+            evidence = await session.scalar(
+                select(ProjectOwnershipEvidence).where(
+                    ProjectOwnershipEvidence.workspace_id == normalized_workspace,
+                    ProjectOwnershipEvidence.project_id == normalized_id,
+                )
+            )
+            if (
+                evidence is None
+                or evidence.quarantined_at is not None
+                or evidence.manifest != old_manifest
+                or evidence.pending_checkpoint_at != old_pending
+            ):
+                return False
+            now = datetime.now(UTC)
+            previous_identity = manifest_root_identity(evidence.manifest)
+            current_identity = manifest_root_identity(manifest)
+            if (
+                previous_identity is not None
+                and current_identity is not None
+                and previous_identity != current_identity
+            ):
+                evidence.quarantined_at = now
+                evidence.quarantine_reason = "directory_replaced"
+                evidence.updated_at = now
+                await session.commit()
+                return False
+            if not approved:
+                if evidence.pending_checkpoint_at is None:
+                    evidence.pending_checkpoint_at = now
+                    evidence.updated_at = now
+                    await session.commit()
+                return False
+            evidence.directory_name = project.directory_name or ""
+            evidence.manifest = manifest
+            evidence.pending_checkpoint_at = None
+            evidence.updated_at = now
+            await session.commit()
+        return True
+
+    async def finalize_ownership_checkpoint(
+        self, workspace_id: str, project_id: str
+    ) -> bool:
+        """Finalize a deferred evidence capture once Basic Memory is idle."""
+        try:
+            normalized_workspace = str(UUID(workspace_id))
+            normalized_id = str(UUID(project_id))
+        except (ValueError, TypeError):
+            return False
+        async with self._sessions() as session:
+            workspace = await session.scalar(
+                select(Workspace).where(Workspace.id == normalized_workspace)
+            )
+            project = await session.scalar(
+                select(Project).where(
+                    Project.workspace_id == normalized_workspace,
+                    Project.id == normalized_id,
+                    Project.state == "active",
+                )
+            )
+            evidence = await session.scalar(
+                select(ProjectOwnershipEvidence).where(
+                    ProjectOwnershipEvidence.workspace_id == normalized_workspace,
+                    ProjectOwnershipEvidence.project_id == normalized_id,
+                )
+            )
+        if (
+            workspace is None
+            or project is None
+            or evidence is None
+            or evidence.quarantined_at is not None
+            or evidence.pending_checkpoint_at is None
+        ):
+            return False
+        async with (
+            self.lock(workspace),
+            self.project_gate(normalized_id),
+        ):
+            async with self._sessions() as session:
+                current = await session.scalar(
+                    select(Project).where(
+                        Project.workspace_id == normalized_workspace,
+                        Project.id == normalized_id,
+                        Project.state == "active",
+                    )
+                )
+                unresolved = await session.scalar(
+                    select(ProjectRenameTask.id)
+                    .where(
+                        ProjectRenameTask.workspace_id == normalized_workspace,
+                        ProjectRenameTask.project_id == normalized_id,
+                        ProjectRenameTask.stage.in_(
+                            ("prepared", "directory_moved", "committed", "blocked")
+                        ),
+                    )
+                    .limit(1)
+                )
+                evidence = await session.scalar(
+                    select(ProjectOwnershipEvidence).where(
+                        ProjectOwnershipEvidence.workspace_id == normalized_workspace,
+                        ProjectOwnershipEvidence.project_id == normalized_id,
+                    )
+                )
+            if (
+                current is None
+                or unresolved is not None
+                or evidence is None
+                or evidence.quarantined_at is not None
+                or evidence.pending_checkpoint_at is None
+            ):
+                return False
+            try:
+                root = await self.project_root(workspace, current)
+                manifest = await asyncio.to_thread(directory_manifest, root)
+            except (
+                ProjectPathViolation,
+                ProjectStorageMissing,
+                StorageConflict,
+                StoragePathViolation,
+                ValueError,
+                OSError,
+            ):
+                return False
+            runtime_url = running_runtime_url(self.storage(workspace).engine_start_dir)
+            # Finalizing a deferred checkpoint always requires a live engine to
+            # prove the index is idle over this exact snapshot. Offline never
+            # approves: a stopped engine says nothing about what it will rewrite.
+            approved = False
+            if runtime_url is not None:
+                external = await self._bound_memory_id(workspace, current, root)
+                if external is not None:
+                    try:
+                        status = await project_index_status(runtime_url, external)
+                    except (OSError, ValueError):
+                        status = None
+                    if status is not None and self._index_checkpoint_matches(
+                        status, manifest
+                    ):
+                        try:
+                            after = await asyncio.to_thread(directory_manifest, root)
+                        except (
+                            ProjectStorageMissing,
+                            StorageConflict,
+                            StoragePathViolation,
+                            ValueError,
+                            OSError,
+                        ):
+                            after = None
+                        approved = after == manifest
+            if not approved:
+                return False
+            async with self._sessions() as session:
+                current = await session.scalar(
+                    select(Project).where(
+                        Project.workspace_id == normalized_workspace,
+                        Project.id == normalized_id,
+                        Project.state == "active",
+                    )
+                )
+                if (
+                    current is None
+                    or current.revision != project.revision
+                    or current.directory_name != project.directory_name
+                    or current.root_path != project.root_path
+                ):
+                    return False
+                unresolved = await session.scalar(
+                    select(ProjectRenameTask.id)
+                    .where(
+                        ProjectRenameTask.workspace_id == normalized_workspace,
+                        ProjectRenameTask.project_id == normalized_id,
+                        ProjectRenameTask.stage.in_(
+                            ("prepared", "directory_moved", "committed", "blocked")
+                        ),
+                    )
+                    .limit(1)
+                )
+                if unresolved is not None:
+                    return False
+                evidence = await session.scalar(
+                    select(ProjectOwnershipEvidence).where(
+                        ProjectOwnershipEvidence.workspace_id == normalized_workspace,
+                        ProjectOwnershipEvidence.project_id == normalized_id,
+                    )
+                )
+                if (
+                    evidence is None
+                    or evidence.quarantined_at is not None
+                    or evidence.pending_checkpoint_at is None
+                ):
+                    return False
+                now = datetime.now(UTC)
+                previous_identity = manifest_root_identity(evidence.manifest)
+                current_identity = manifest_root_identity(manifest)
+                if (
+                    previous_identity is not None
+                    and current_identity is not None
+                    and previous_identity != current_identity
+                ):
+                    evidence.quarantined_at = now
+                    evidence.quarantine_reason = "directory_replaced"
+                    evidence.updated_at = now
+                    await session.commit()
+                    return False
+                evidence.directory_name = current.directory_name or ""
+                evidence.manifest = manifest
+                evidence.pending_checkpoint_at = None
+                evidence.updated_at = now
+                await session.commit()
+            return True
+
+    async def finalize_pending_checkpoints(self) -> None:
+        """Retry every deferred ownership checkpoint without blocking others."""
+        async with self._sessions() as session:
+            rows = list(
+                (
+                    await session.execute(
+                        select(
+                            ProjectOwnershipEvidence.workspace_id,
+                            ProjectOwnershipEvidence.project_id,
+                        )
+                        .join(
+                            Project,
+                            (
+                                Project.workspace_id
+                                == ProjectOwnershipEvidence.workspace_id
+                            )
+                            & (Project.id == ProjectOwnershipEvidence.project_id),
+                        )
+                        .where(
+                            ProjectOwnershipEvidence.pending_checkpoint_at.is_not(None),
+                            ProjectOwnershipEvidence.quarantined_at.is_(None),
+                            Project.state == "active",
+                        )
+                    )
+                ).all()
+            )
+        for workspace_id, project_id in rows:
+            try:
+                await self.finalize_ownership_checkpoint(workspace_id, project_id)
+            except (ProjectPathViolation, ProjectStorageMissing, OSError, ValueError):
+                continue
+
+    async def reconcile_ownership_evidence(self) -> None:
+        """Defer a trusted snapshot for Basic Memory's own metadata rewrite.
+
+        A project created while the engine was offline records evidence at
+        creation time, yet Basic Memory rewrites Markdown metadata during its
+        first index pass. Without this pass that project's evidence would stay
+        stale and a later external rename would find zero candidates. For every
+        active, trusted snapshot this opens a deferred checkpoint whenever the
+        directory still holds exactly the same files but their content changed
+        while a live engine can verify the result. Added or removed files are
+        never folded in: an unknown file requires an explicit ownership refresh,
+        so this never incorporates content the platform did not write. The
+        deferred snapshot is only adopted by the idle-index verification in
+        :meth:`finalize_pending_checkpoints`.
+        """
+        if self._sessions is None:
+            return
+        async with self._sessions() as session:
+            rows = list(
+                (
+                    await session.execute(
+                        select(
+                            ProjectOwnershipEvidence.workspace_id,
+                            ProjectOwnershipEvidence.project_id,
+                        )
+                        .join(
+                            Project,
+                            (
+                                Project.workspace_id
+                                == ProjectOwnershipEvidence.workspace_id
+                            )
+                            & (Project.id == ProjectOwnershipEvidence.project_id),
+                        )
+                        .where(
+                            ProjectOwnershipEvidence.pending_checkpoint_at.is_(None),
+                            ProjectOwnershipEvidence.quarantined_at.is_(None),
+                            Project.state == "active",
+                        )
+                    )
+                ).all()
+            )
+        for workspace_id, project_id in rows:
+            try:
+                await self._defer_first_index_checkpoint(workspace_id, project_id)
+            except (
+                ProjectPathViolation,
+                ProjectStorageMissing,
+                StorageConflict,
+                StoragePathViolation,
+                OSError,
+                ValueError,
+            ):
+                continue
+
+    async def _defer_first_index_checkpoint(
+        self, workspace_id: str, project_id: str
+    ) -> None:
+        """Open a deferred checkpoint for a same-file-set metadata rewrite."""
+        try:
+            normalized_workspace = str(UUID(workspace_id))
+            normalized_id = str(UUID(project_id))
+        except (ValueError, TypeError):
+            return
+        async with self._sessions() as session:
+            workspace = await session.scalar(
+                select(Workspace).where(Workspace.id == normalized_workspace)
+            )
+            project = await session.scalar(
+                select(Project).where(
+                    Project.workspace_id == normalized_workspace,
+                    Project.id == normalized_id,
+                    Project.state == "active",
+                )
+            )
+            if workspace is None or project is None:
+                return
+            evidence = await session.scalar(
+                select(ProjectOwnershipEvidence).where(
+                    ProjectOwnershipEvidence.workspace_id == normalized_workspace,
+                    ProjectOwnershipEvidence.project_id == normalized_id,
+                )
+            )
+            unresolved = await session.scalar(
+                select(ProjectRenameTask.id)
+                .where(
+                    ProjectRenameTask.workspace_id == normalized_workspace,
+                    ProjectRenameTask.project_id == normalized_id,
+                    ProjectRenameTask.stage.in_(
+                        ("prepared", "directory_moved", "committed", "blocked")
+                    ),
+                )
+                .limit(1)
+            )
+        if (
+            evidence is None
+            or evidence.quarantined_at is not None
+            or evidence.pending_checkpoint_at is not None
+            or unresolved is not None
+        ):
+            return
+        # Only a live engine can rewrite Markdown, and only a live engine can
+        # later prove the rewrite settled. A stopped engine is not a writer.
+        if running_runtime_url(self.storage(workspace).engine_start_dir) is None:
+            return
+        try:
+            root = await self.project_root(workspace, project)
+            manifest = await asyncio.to_thread(directory_manifest, root)
+        except (
+            ProjectPathViolation,
+            ProjectStorageMissing,
+            StorageConflict,
+            StoragePathViolation,
+            ValueError,
+            OSError,
+        ):
+            return
+        if manifest == evidence.manifest:
+            return
+        recorded = self._manifest_files(evidence.manifest)
+        current = self._manifest_files(manifest)
+        if recorded is None or current is None or set(recorded) != set(current):
+            # Same file paths with changed content is Basic Memory's metadata
+            # rewrite; any added or removed file is unknown content and stays
+            # untrusted until an explicit refresh, never auto-adopted here.
+            return
+        recorded_manifest = evidence.manifest
+        async with self._sessions() as session:
+            current_evidence = await session.scalar(
+                select(ProjectOwnershipEvidence).where(
+                    ProjectOwnershipEvidence.workspace_id == normalized_workspace,
+                    ProjectOwnershipEvidence.project_id == normalized_id,
+                )
+            )
+            if (
+                current_evidence is None
+                or current_evidence.quarantined_at is not None
+                or current_evidence.pending_checkpoint_at is not None
+                or current_evidence.manifest != recorded_manifest
+            ):
+                return
+            now = datetime.now(UTC)
+            current_evidence.pending_checkpoint_at = now
+            current_evidence.updated_at = now
+            await session.commit()
+
+    async def reassociation_candidates(
+        self, workspace: Workspace, project_id: str
+    ) -> list[dict[str, str]]:
+        """List only matching, unoccupied direct child directories by proof."""
+        try:
+            normalized_id = str(UUID(project_id))
+        except (ValueError, TypeError) as error:
+            raise ProjectNotFound from error
+        try:
+            await self.finalize_ownership_checkpoint(workspace.id, normalized_id)
+        except ProjectPathViolation:
+            return []
+        async with (
+            self.coordinate(),
+            self.lock(workspace),
+            self.project_gate(normalized_id),
+        ):
+            project = await self.get_active(workspace, normalized_id)
+            if await self._pending_task_for_project(workspace, normalized_id):
+                return []
+            async with self._sessions() as session:
+                evidence = await session.scalar(
+                    select(ProjectOwnershipEvidence).where(
+                        ProjectOwnershipEvidence.workspace_id == workspace.id,
+                        ProjectOwnershipEvidence.project_id == normalized_id,
+                    )
+                )
+                tasks = list(
+                    (
+                        await session.scalars(
+                            select(ProjectRenameTask).where(
+                                ProjectRenameTask.workspace_id == workspace.id,
+                                ProjectRenameTask.stage.in_(
+                                    (
+                                        "prepared",
+                                        "directory_moved",
+                                        "committed",
+                                        "blocked",
+                                    )
+                                ),
+                            )
+                        )
+                    ).all()
+                )
+            if (
+                evidence is None
+                or evidence.directory_name != project.directory_name
+                or not project.directory_name
+            ):
+                return []
+            storage = self.user_storage(workspace)
+            try:
+                state = await asyncio.to_thread(
+                    project_directory_state, storage, project.directory_name
+                )
+            except (OSError, ValueError):
+                return []
+            if evidence.quarantined_at is None:
+                if state != "missing":
+                    return []
+            elif state not in {"missing", "exists"}:
+                return []
+            blocked_keys = {
+                item.directory_key
+                for item in await self._all_for_workspace(workspace)
+                if item.id != normalized_id and item.directory_key
+            }
+            blocked_names = {
+                name
+                for task in tasks
+                if task.project_id != normalized_id
+                for name in (task.target_directory, task.temporary_directory)
+                if name
+            }
+            try:
+                entries = await asyncio.to_thread(candidate_directories, storage)
+            except (OSError, StorageConflict, StoragePathViolation, ValueError):
+                return []
+            matches: list[tuple[str, str]] = []
+            for name in entries:
+                if directory_key(name) in blocked_keys or name in blocked_names:
+                    continue
+                try:
+                    manifest = await asyncio.to_thread(
+                        candidate_directory_manifest, storage, name
+                    )
+                except (OSError, StorageConflict, StoragePathViolation, ValueError):
+                    continue
+                if manifest is None or manifest != evidence.manifest:
+                    continue
+                matches.append((name, manifest))
+            if not matches:
+                return []
+            expires_at = datetime.now(UTC) + timedelta(seconds=300)
+            listed: list[dict[str, str]] = []
+            async with self._sessions() as session:
+                for name, manifest in matches:
+                    candidate = ProjectReassociationCandidate(
+                        id=str(uuid4()),
+                        workspace_id=workspace.id,
+                        project_id=normalized_id,
+                        directory_name=name,
+                        directory_key=directory_key(name),
+                        manifest=manifest,
+                        created_at=datetime.now(UTC),
+                        expires_at=expires_at,
+                    )
+                    session.add(candidate)
+                    listed.append(
+                        {
+                            "candidate_id": candidate.id,
+                            "name": name,
+                            "expires_at": expires_at.isoformat(),
+                        }
+                    )
+                await session.commit()
+            return listed
+
+    async def _reassociate_intact(
+        self, workspace: Workspace, task: ProjectRenameTask
+    ) -> bool:
+        if task.operation != "reassociate" or not task.candidate_id:
+            return False
+        async with self._sessions() as session:
+            candidate = await session.get(
+                ProjectReassociationCandidate, task.candidate_id
+            )
+            evidence = await session.scalar(
+                select(ProjectOwnershipEvidence).where(
+                    ProjectOwnershipEvidence.workspace_id == workspace.id,
+                    ProjectOwnershipEvidence.project_id == task.project_id,
+                )
+            )
+        return (
+            candidate is not None
+            and candidate.workspace_id == workspace.id
+            and candidate.project_id == task.project_id
+            and candidate.directory_name == task.target_directory
+            and candidate.manifest == task.manifest
+            and candidate.consumed_at is not None
+            and evidence is not None
+            and evidence.directory_name == task.target_directory
+            and evidence.manifest == task.manifest
+        )
+
+    async def reassociate(
+        self,
+        workspace: Workspace,
+        project_id: str,
+        candidate_id: str,
+        *,
+        expected_version: int,
+        request_id: str,
+    ) -> Project:
+        """Bind one proven, short-lived candidate without moving any files."""
+        try:
+            normalized_id = str(UUID(project_id))
+        except (ValueError, TypeError) as error:
+            raise ProjectNotFound from error
+        try:
+            normalized_candidate = str(UUID(candidate_id))
+        except (ValueError, TypeError) as error:
+            raise ProjectRenameBlocked from error
+        async with (
+            self.coordinate(),
+            self.lock(workspace),
+            self.project_gate(normalized_id),
+        ):
+            project = await self.get_active(workspace, normalized_id)
+            pending_for_project = await self._pending_task_for_project(
+                workspace, normalized_id
+            )
+            existing = await self._task_for_request(workspace, request_id)
+            if pending_for_project is not None and (
+                existing is None or pending_for_project.id != existing.id
+            ):
+                raise ProjectRenameBlocked
+            if existing is not None:
+                if (
+                    existing.operation != "reassociate"
+                    or existing.project_id != project.id
+                    or str(existing.candidate_id or "") != normalized_candidate
+                ):
+                    raise ProjectVersionConflict
+                if existing.stage == "completed":
+                    return self._detached_project(existing)
+                if existing.stage == "blocked":
+                    raise ProjectRenameBlocked
+                if existing.stage == "committed":
+                    if not await self._finish_committed_task(workspace, existing):
+                        raise ProjectRegistryUnavailable
+                    refreshed = await self._task_for_request(workspace, request_id)
+                    if refreshed is None:
+                        raise ProjectRenameBlocked
+                    if refreshed.stage == "blocked":
+                        raise ProjectRenameBlocked
+                    if refreshed.stage != "completed":
+                        raise ProjectRegistryUnavailable
+                    return self._detached_project(refreshed)
+                await self._recover_task_locked(workspace, existing.id)
+                refreshed = await self._task_for_request(workspace, request_id)
+                if refreshed is not None and refreshed.stage == "completed":
+                    return self._detached_project(refreshed)
+                raise ProjectRenameBlocked
+            if project.revision != expected_version:
+                raise ProjectVersionConflict
+            async with self._sessions() as session:
+                candidate = await session.scalar(
+                    select(ProjectReassociationCandidate).where(
+                        ProjectReassociationCandidate.id == normalized_candidate,
+                        ProjectReassociationCandidate.workspace_id == workspace.id,
+                        ProjectReassociationCandidate.project_id == normalized_id,
+                    )
+                )
+                evidence = await session.scalar(
+                    select(ProjectOwnershipEvidence).where(
+                        ProjectOwnershipEvidence.workspace_id == workspace.id,
+                        ProjectOwnershipEvidence.project_id == normalized_id,
+                    )
+                )
+            now = datetime.now(UTC)
+            if (
+                candidate is None
+                or evidence is None
+                or candidate.consumed_at is not None
+                or self._utc(candidate.expires_at) <= now
+                or candidate.directory_key != directory_key(candidate.directory_name)
+                or evidence.directory_name != project.directory_name
+                or evidence.manifest != candidate.manifest
+            ):
+                raise ProjectRenameBlocked
+            if not project.directory_name:
+                raise ProjectRenameBlocked
+            storage = self.user_storage(workspace)
+            runtime_storage = self.storage(workspace)
+            try:
+                old_state = await asyncio.to_thread(
+                    project_directory_state,
+                    storage,
+                    project.directory_name,
+                )
+            except (OSError, ValueError) as error:
+                raise ProjectRenameBlocked from error
+            if old_state != "missing" and not (
+                evidence.quarantined_at is not None and old_state == "exists"
+            ):
+                raise ProjectRenameBlocked
+            target_key = candidate.directory_key
+            records = await self._all_for_workspace(workspace)
+            if any(
+                item.id != normalized_id and item.directory_key == target_key
+                for item in records
+            ):
+                raise ProjectRenameBlocked
+            async with self._sessions() as session:
+                other_tasks = list(
+                    (
+                        await session.scalars(
+                            select(ProjectRenameTask).where(
+                                ProjectRenameTask.workspace_id == workspace.id,
+                                ProjectRenameTask.project_id != normalized_id,
+                                ProjectRenameTask.stage.in_(
+                                    (
+                                        "prepared",
+                                        "directory_moved",
+                                        "committed",
+                                        "blocked",
+                                    )
+                                ),
+                            )
+                        )
+                    ).all()
+                )
+            if any(
+                candidate.directory_name
+                in {task.target_directory, task.temporary_directory}
+                for task in other_tasks
+            ):
+                raise ProjectRenameBlocked
+            manifest = await asyncio.to_thread(
+                candidate_directory_manifest,
+                storage,
+                candidate.directory_name,
+            )
+            if (
+                manifest is None
+                or manifest != candidate.manifest
+                or manifest != evidence.manifest
+            ):
+                raise ProjectRenameBlocked
+            source_root = storage.project_root(project.directory_name)
+            if str(source_root) != project.root_path:
+                raise ProjectRenameBlocked
+            external = await self._source_binding(workspace, project, source_root)
+            was_running = runtime_active(
+                getattr(runtime_storage, "engine_start_dir", runtime_storage)
+            )
+            target_path = storage.project_root(candidate.directory_name)
+            async with AsyncExitStack() as stack:
+                try:
+                    await stack.enter_async_context(index_maintenance(runtime_storage))
+                except RuntimeError as error:
+                    raise ProjectRenameBlocked from error
+                async with self._sessions() as session:
+                    project_row = await session.scalar(
+                        select(Project).where(
+                            Project.workspace_id == workspace.id,
+                            Project.id == normalized_id,
+                            Project.state == "active",
+                        )
+                    )
+                    candidate_row = await session.scalar(
+                        select(ProjectReassociationCandidate).where(
+                            ProjectReassociationCandidate.id == normalized_candidate,
+                            ProjectReassociationCandidate.workspace_id == workspace.id,
+                            ProjectReassociationCandidate.project_id == normalized_id,
+                        )
+                    )
+                    evidence_row = await session.scalar(
+                        select(ProjectOwnershipEvidence).where(
+                            ProjectOwnershipEvidence.workspace_id == workspace.id,
+                            ProjectOwnershipEvidence.project_id == normalized_id,
+                        )
+                    )
+                    if project_row is None or project_row.revision != expected_version:
+                        raise ProjectVersionConflict
+                    now = datetime.now(UTC)
+                    if (
+                        candidate_row is None
+                        or evidence_row is None
+                        or candidate_row.consumed_at is not None
+                        or self._utc(candidate_row.expires_at) <= now
+                        or candidate_row.directory_name != candidate.directory_name
+                        or candidate_row.manifest != evidence_row.manifest
+                        or evidence_row.manifest != manifest
+                        or evidence_row.directory_name != project_row.directory_name
+                    ):
+                        raise ProjectRenameBlocked
+                    old_state = await asyncio.to_thread(
+                        project_directory_state,
+                        storage,
+                        project_row.directory_name or "",
+                    )
+                    if old_state != "missing" and not (
+                        evidence_row.quarantined_at is not None
+                        and old_state == "exists"
+                    ):
+                        raise ProjectRenameBlocked
+                    confirmed = await asyncio.to_thread(
+                        candidate_directory_manifest,
+                        storage,
+                        candidate_row.directory_name,
+                    )
+                    if confirmed is None or confirmed != manifest:
+                        raise ProjectRenameBlocked
+                    others = list(
+                        (
+                            await session.scalars(
+                                select(Project).where(
+                                    Project.workspace_id == workspace.id,
+                                    Project.id != normalized_id,
+                                )
+                            )
+                        ).all()
+                    )
+                    if any(item.directory_key == target_key for item in others):
+                        raise ProjectRenameBlocked
+                    other_tasks = list(
+                        (
+                            await session.scalars(
+                                select(ProjectRenameTask).where(
+                                    ProjectRenameTask.workspace_id == workspace.id,
+                                    ProjectRenameTask.project_id != normalized_id,
+                                    ProjectRenameTask.stage.in_(
+                                        (
+                                            "prepared",
+                                            "directory_moved",
+                                            "committed",
+                                            "blocked",
+                                        )
+                                    ),
+                                )
+                            )
+                        ).all()
+                    )
+                    if any(
+                        candidate_row.directory_name
+                        in {item.target_directory, item.temporary_directory}
+                        for item in other_tasks
+                    ):
+                        raise ProjectRenameBlocked
+                    task = ProjectRenameTask(
+                        id=str(uuid4()),
+                        workspace_id=workspace.id,
+                        project_id=normalized_id,
+                        request_id=request_id,
+                        operation="reassociate",
+                        candidate_id=normalized_candidate,
+                        source_name=project_row.name,
+                        target_name=project_row.name,
+                        source_directory=project_row.directory_name or "",
+                        source_memory_project_id=external,
+                        target_directory=candidate_row.directory_name,
+                        temporary_directory=None,
+                        move_directory=False,
+                        expected_revision=expected_version,
+                        applied_revision=expected_version + 1,
+                        stage="committed",
+                        manifest=manifest,
+                        updated_at=now,
+                    )
+                    session.add(task)
+                    project_row.directory_name = candidate_row.directory_name
+                    project_row.directory_key = target_key
+                    project_row.root_path = str(target_path)
+                    project_row.memory_project_id = None
+                    project_row.revision = expected_version + 1
+                    candidate_row.consumed_at = now
+                    evidence_row.directory_name = candidate_row.directory_name
+                    evidence_row.quarantined_at = None
+                    evidence_row.quarantine_reason = None
+                    evidence_row.pending_checkpoint_at = None
+                    evidence_row.updated_at = now
+                    session.add(
+                        AuditEvent(
+                            workspace_id=workspace.id,
+                            actor_id=workspace.owner_id,
+                            actor_type="user",
+                            project_id=project_row.id,
+                            action="project.reassociate",
+                            result="success",
+                        )
+                    )
+                    await session.flush()
+                    await session.refresh(project_row)
+                    task.result = self._snapshot_project(project_row)
+                    if not await self._move_intact(workspace, task):
+                        await session.rollback()
+                        raise ProjectRenameBlocked
+                    await self._commit(session, workspace)
+            if not await self._finish_committed_task(
+                workspace, task, restart=was_running
+            ):
+                raise ProjectRegistryUnavailable
+            return await self.get_active(workspace, normalized_id)
 
     @staticmethod
     def _snapshot_project(project: Project) -> str:
@@ -581,6 +1754,20 @@ class ProjectService:
                 and project.directory_name == source_directory
             )
         if not move_directory:
+            if task.operation == "reassociate":
+                if committed:
+                    if stage != "committed":
+                        await self._set_task_stage(workspace, task_id, "blocked")
+                        return
+                    try:
+                        await self._finish_committed_task(workspace, task)
+                    except ProjectRenameBlocked:
+                        return
+                    return
+                await self._set_task_stage(
+                    workspace, task_id, "rolled_back" if uncommitted else "blocked"
+                )
+                return
             await self._set_task_stage(
                 workspace, task_id, "rolled_back" if uncommitted else "blocked"
             )
@@ -641,6 +1828,16 @@ class ProjectService:
     async def _move_intact(
         self, workspace: Workspace, task: ProjectRenameTask, *, at_source: bool = False
     ) -> bool:
+        storage = self.user_storage(workspace)
+        if (
+            task.operation == "reassociate"
+            and not task.move_directory
+            and not at_source
+        ):
+            manifest = await asyncio.to_thread(
+                candidate_directory_manifest, storage, task.target_directory
+            )
+            return manifest is not None and manifest == task.manifest
         expected, other = task.target_directory, task.source_directory
         if at_source:
             expected, other = other, expected
@@ -707,6 +1904,10 @@ class ProjectService:
                 and project.memory_project_id
                 and project.memory_project_id != task.source_memory_project_id
             )
+            or (
+                task.operation == "reassociate"
+                and not await self._reassociate_intact(workspace, task)
+            )
             or not await self._move_intact(workspace, task)
         ):
             await self._block_move(workspace, task.id)
@@ -762,7 +1963,10 @@ class ProjectService:
                 if project is None:
                     return False
                 row.result = self._snapshot_project(project)
-            if not await self._move_intact(workspace, row):
+            if not await self._move_intact(workspace, row) or (
+                row.operation == "reassociate"
+                and not await self._reassociate_intact(workspace, row)
+            ):
                 await session.rollback()
                 await self._block_move(workspace, task.id)
             row.stage = "completed"
@@ -919,8 +2123,12 @@ class ProjectService:
                     workspace_id=workspace.id,
                     project_id=project.id,
                     request_id=request_id,
+                    operation="rename",
+                    candidate_id=None,
                 )
                 session.add(task)
+            task.operation = "rename"
+            task.candidate_id = None
             task.source_name = project_row.name
             task.target_name = target_name
             task.source_directory = project_row.directory_name or ""
@@ -1018,9 +2226,6 @@ class ProjectService:
     ) -> Project:
         storage = self.user_storage(workspace)
         runtime_storage = self.storage(workspace)
-        if await self._pending_binding(workspace):
-            # A config sync for this move would drop the previous binding.
-            raise ProjectRegistryUnavailable
         source_root = await self.project_root(workspace, project)
         try:
             manifest = await asyncio.to_thread(directory_manifest, source_root)
@@ -1083,8 +2288,12 @@ class ProjectService:
                         workspace_id=workspace.id,
                         project_id=project.id,
                         request_id=request_id,
+                        operation="rename",
+                        candidate_id=None,
                     )
                     session.add(task)
+                task.operation = "rename"
+                task.candidate_id = None
                 task.source_name = project.name
                 task.target_name = target_name
                 task.source_directory = str(project.directory_name)
@@ -1146,6 +2355,15 @@ class ProjectService:
                 project_row.root_path = str(target_path)
                 project_row.memory_project_id = None
                 project_row.revision = expected_version + 1
+                evidence = await session.scalar(
+                    select(ProjectOwnershipEvidence).where(
+                        ProjectOwnershipEvidence.workspace_id == workspace.id,
+                        ProjectOwnershipEvidence.project_id == project.id,
+                    )
+                )
+                if evidence is not None:
+                    evidence.directory_name = target_directory
+                    evidence.updated_at = datetime.now(UTC)
                 if agent_name and project_row.owner_agent_id:
                     agent = await session.get(Agent, project_row.owner_agent_id)
                     if agent is None:
@@ -1306,7 +2524,48 @@ class ProjectService:
         return await resolve_basic_memory_project_id(self.storage(workspace), root)
 
     async def project_root(self, workspace: Workspace, project: Project) -> Path:
-        return await asyncio.to_thread(self._validate_project_root, workspace, project)
+        root = await asyncio.to_thread(self._validate_project_root, workspace, project)
+        if self._sessions is not None:
+            await self._verify_root_identity(workspace, project, root)
+        return root
+
+    async def _verify_root_identity(
+        self, workspace: Workspace, project: Project, root: Path
+    ) -> None:
+        """Never trust a directory at the registered path without its identity."""
+        async with self._sessions() as session:
+            evidence = await session.scalar(
+                select(ProjectOwnershipEvidence).where(
+                    ProjectOwnershipEvidence.workspace_id == workspace.id,
+                    ProjectOwnershipEvidence.project_id == project.id,
+                )
+            )
+        if evidence is None:
+            return
+        if evidence.quarantined_at is not None:
+            raise ProjectQuarantined
+        expected = manifest_root_identity(evidence.manifest)
+        if expected is None:
+            return
+        actual = await asyncio.to_thread(directory_root_identity, root)
+        if actual is None:
+            raise ProjectStorageMissing
+        if actual == expected:
+            return
+        now = datetime.now(UTC)
+        async with self._sessions() as session:
+            row = await session.scalar(
+                select(ProjectOwnershipEvidence).where(
+                    ProjectOwnershipEvidence.workspace_id == workspace.id,
+                    ProjectOwnershipEvidence.project_id == project.id,
+                )
+            )
+            if row is not None and row.quarantined_at is None:
+                row.quarantined_at = now
+                row.quarantine_reason = "directory_replaced"
+                row.updated_at = now
+                await session.commit()
+        raise ProjectQuarantined
 
     def _validate_project_root(self, workspace: Workspace, project: Project) -> Path:
         """Derive the only permitted business root from persisted directory fields."""
@@ -1378,6 +2637,33 @@ class ProjectService:
             )
         return found is not None
 
+    async def recoverable_tasks_for_workspace(
+        self, workspace: Workspace
+    ) -> dict[str, ProjectRenameTask]:
+        """Latest unresolved relocation task for each Project in a workspace."""
+        if self._sessions is None:
+            return {}
+        async with self._sessions() as session:
+            tasks = list(
+                await session.scalars(
+                    select(ProjectRenameTask)
+                    .where(
+                        ProjectRenameTask.workspace_id == workspace.id,
+                        ProjectRenameTask.stage.in_(
+                            ("prepared", "directory_moved", "committed", "blocked")
+                        ),
+                    )
+                    .order_by(
+                        ProjectRenameTask.created_at.desc(),
+                        ProjectRenameTask.id.desc(),
+                    )
+                )
+            )
+        latest: dict[str, ProjectRenameTask] = {}
+        for task in tasks:
+            latest.setdefault(task.project_id, task)
+        return latest
+
     async def _unresolved_project_ids(self, workspace_ids: set[str]) -> set[str]:
         """Projects with a durable relocation task still awaiting resolution."""
         if not workspace_ids or self._sessions is None:
@@ -1394,6 +2680,296 @@ class ProjectService:
                 )
             ).all()
         return {row[0] for row in rows}
+
+    async def _recoverable_unresolved_project_ids(
+        self, workspace_ids: set[str]
+    ) -> set[str]:
+        """Projects whose relocation is still auto-recoverable (``blocked`` excluded).
+
+        A ``blocked`` task can only be cleared by manual intervention, so it must
+        not keep a workspace reported as unsynced nor leave the durable
+        ``sync_pending`` flag set forever. The blocked project still stays out of
+        publication through :meth:`_unresolved_project_ids` (see ADR-0014), so its
+        upstream entry and UUID are preserved without stalling healthy peers.
+        """
+        if not workspace_ids or self._sessions is None:
+            return set()
+        async with self._sessions() as session:
+            rows = (
+                await session.execute(
+                    select(ProjectRenameTask.project_id).where(
+                        ProjectRenameTask.workspace_id.in_(workspace_ids),
+                        ProjectRenameTask.stage.in_(
+                            ("prepared", "directory_moved", "committed")
+                        ),
+                    )
+                )
+            ).all()
+        return {row[0] for row in rows}
+
+    async def _pending_tasks(self, workspace_ids: set[str]) -> list[ProjectRenameTask]:
+        """All unresolved relocation tasks for the workspaces being published."""
+        if not workspace_ids or self._sessions is None:
+            return []
+        async with self._sessions() as session:
+            return list(
+                await session.scalars(
+                    select(ProjectRenameTask)
+                    .where(
+                        ProjectRenameTask.workspace_id.in_(workspace_ids),
+                        ProjectRenameTask.stage.in_(
+                            ("prepared", "directory_moved", "committed", "blocked")
+                        ),
+                    )
+                    .order_by(ProjectRenameTask.created_at, ProjectRenameTask.id)
+                )
+            )
+
+    async def has_pending_relocation_bindings(self, storage: object) -> bool:
+        """Whether a still-recoverable task protects an upstream UUID at startup.
+
+        A ``blocked`` task can never be auto-recovered: it needs manual
+        intervention. Treating it as a startup gate would keep the shared engine
+        paused forever, so every unrelated project behind that engine would lose
+        indexing and registration. A blocked project's own upstream entry is still
+        preserved by ordinary publication, so excluding it here keeps its UUID
+        intact without stalling other projects (see ADR-0014).
+        """
+        if self._sessions is None:
+            return False
+        from memora.infrastructure.project_storage import (
+            SharedEngineStorage,
+            UserStorage,
+        )
+
+        if isinstance(storage, SharedEngineStorage):
+            workspace_ids = {ws.id for ws in await self.maintenance_workspaces()}
+        elif isinstance(storage, UserStorage):
+            workspace_ids = {
+                ws.id
+                for ws in await self.maintenance_workspaces()
+                if self.user_storage(ws) == storage
+            }
+        else:
+            return False
+        if not workspace_ids:
+            return False
+        async with self._sessions() as session:
+            found = await session.scalar(
+                select(ProjectRenameTask.id)
+                .where(
+                    ProjectRenameTask.workspace_id.in_(workspace_ids),
+                    ProjectRenameTask.stage.in_(
+                        ("prepared", "directory_moved", "committed")
+                    ),
+                    ProjectRenameTask.source_memory_project_id.is_not(None),
+                    ProjectRenameTask.source_memory_project_id != "",
+                )
+                .limit(1)
+            )
+        return found is not None
+
+    async def _registered_entries(self, storage: object) -> dict[str, tuple[str, str]]:
+        """Raw registered config entries keyed by normalized path."""
+        try:
+            config = await workspace_configs.read(storage)
+        except (OSError, ValueError):
+            return {}
+        entries = config.get("projects") if isinstance(config, dict) else None
+        if not isinstance(entries, dict):
+            return {}
+        result: dict[str, tuple[str, str]] = {}
+        for name, value in entries.items():
+            if not isinstance(name, str):
+                continue
+            raw = value.get("path") if isinstance(value, dict) else value
+            if not isinstance(raw, str) or not raw or not Path(raw).is_absolute():
+                continue
+            try:
+                key = registry_key(raw)
+            except (OSError, RuntimeError):
+                continue
+            result[key] = (name, raw)
+        return result
+
+    async def _project_id_for_registered_key(self, key: str) -> str | None:
+        """Resolve a registered path key to its platform project ID for logging."""
+        if self._sessions is None:
+            return None
+        try:
+            async with self._sessions() as session:
+                for project_id, root_path in (
+                    await session.execute(select(Project.id, Project.root_path))
+                ).all():
+                    if not root_path:
+                        continue
+                    try:
+                        if registry_key(str(root_path)) == key:
+                            return str(project_id)
+                    except (OSError, RuntimeError, ValueError):
+                        continue
+                tasks = (
+                    await session.execute(
+                        select(
+                            ProjectRenameTask.project_id,
+                            ProjectRenameTask.source_directory,
+                            ProjectRenameTask.target_directory,
+                            Workspace,
+                        ).join(
+                            Workspace,
+                            Workspace.id == ProjectRenameTask.workspace_id,
+                        )
+                    )
+                ).all()
+                for project_id, source_dir, target_dir, workspace in tasks:
+                    storage = self.user_storage(workspace)
+                    for name in (source_dir, target_dir):
+                        if not name:
+                            continue
+                        try:
+                            candidate = str(storage.project_root(name))
+                            if registry_key(candidate) == key:
+                                return str(project_id)
+                        except (OSError, RuntimeError, ValueError):
+                            continue
+        except SQLAlchemyError:
+            return None
+        return None
+
+    async def engine_start_safe(self, storage: object) -> bool:
+        """Whether an engine process may start without recreating a directory.
+
+        Basic Memory recreates a missing registered project directory on start,
+        which would clobber a project whose external rename is still awaiting
+        offline reassociation. Publication may keep the old entry to preserve
+        its upstream UUID, but the process must not spawn while any registered
+        project path is missing or a symlink. Recovery is an offline maintenance
+        flow (reassociate) -- the engine never legitimately starts over a gap.
+
+        The shared engine's own synthetic ``main_root`` is not a platform
+        project: Basic Memory creates and owns it, so a missing ``main`` entry
+        must not block the start.
+        """
+        main_root = getattr(storage, "main_root", None)
+        try:
+            main_key = registry_key(str(main_root)) if main_root is not None else None
+        except (OSError, RuntimeError):
+            main_key = None
+        entries = await self._registered_entries(storage)
+        for key, (_, raw_path) in entries.items():
+            if main_key is not None and key == main_key:
+                # Basic Memory's own empty main project; it is recreated by the
+                # engine itself and carries no platform data to lose.
+                continue
+            path = Path(raw_path)
+            try:
+                is_link, exists = await asyncio.to_thread(
+                    lambda p=path: (p.is_symlink(), p.exists())
+                )
+            except OSError:
+                return False
+            if is_link or not exists:
+                reason = "symlink" if is_link else "missing"
+                project_id = await self._project_id_for_registered_key(key)
+                if project_id:
+                    logger.warning(
+                        "项目 %s 登记目录不可用（%s），暂不启动引擎",
+                        project_id,
+                        reason,
+                    )
+                else:
+                    logger.warning("登记目录不可用（%s），暂不启动引擎", reason)
+                return False
+        return True
+
+    async def _preserved_entry(
+        self,
+        workspace: Workspace,
+        project: Project,
+        raw_entries: dict[str, tuple[str, str]],
+        tasks: Sequence[ProjectRenameTask],
+    ) -> tuple[str, _PreservedProjectEntry | None]:
+        """Keep an omitted project's existing engine entry without retrusting it."""
+        storage = self.user_storage(workspace)
+        candidates: list[str] = []
+        if getattr(project, "root_path", None):
+            candidates.append(str(project.root_path))
+        directory_name = getattr(project, "directory_name", None)
+        if directory_name:
+            with contextlib.suppress(OSError, ValueError):
+                candidates.append(str(storage.project_root(directory_name)))
+        for task in tasks:
+            if task.workspace_id != workspace.id or task.project_id != project.id:
+                continue
+            for name in (task.source_directory, task.target_directory):
+                if not name:
+                    continue
+                try:
+                    candidates.append(str(storage.project_root(name)))
+                except (OSError, ValueError):
+                    continue
+        for candidate in candidates:
+            try:
+                found = raw_entries.get(registry_key(candidate))
+            except (OSError, RuntimeError):
+                continue
+            if found is None:
+                continue
+            name, raw_path = found
+            if not await self._preserved_path_safe(workspace, project, raw_path):
+                return "unsafe", None
+            return (
+                "safe",
+                _PreservedProjectEntry(
+                    id=project.id,
+                    state=project.state,
+                    memory_project_name=name,
+                    root_path=raw_path,
+                    is_default=project.is_default,
+                ),
+            )
+        return "none", None
+
+    async def _preserved_path_safe(
+        self, workspace: Workspace, project: Project, raw_path: str
+    ) -> bool:
+        """An omitted entry may be kept only at its recorded path, never a replacement."""
+        storage = self.user_storage(workspace)
+        path = Path(raw_path)
+        try:
+            parent_matches = os.path.normcase(str(path.parent)) == os.path.normcase(
+                str(storage.project_root_dir)
+            )
+        except (OSError, ValueError):
+            return False
+        if not parent_matches:
+            return False
+        try:
+            is_link, exists = await asyncio.to_thread(
+                lambda: (path.is_symlink(), path.exists())
+            )
+        except OSError:
+            return False
+        if is_link:
+            return False
+        if not exists:
+            # The original directory is missing. Keeping the existing entry is
+            # what preserves the upstream UUID while recovery is pending.
+            return True
+        evidence = None
+        if self._sessions is not None:
+            async with self._sessions() as session:
+                evidence = await session.scalar(
+                    select(ProjectOwnershipEvidence).where(
+                        ProjectOwnershipEvidence.workspace_id == workspace.id,
+                        ProjectOwnershipEvidence.project_id == project.id,
+                    )
+                )
+        if evidence is None or evidence.quarantined_at is not None:
+            return False
+        expected = manifest_root_identity(evidence.manifest)
+        actual = await asyncio.to_thread(directory_root_identity, path)
+        return expected is not None and actual == expected
 
     async def _publish(
         self, workspace: Workspace, *, include_project_ids: set[str] | None = None
@@ -1421,9 +2997,11 @@ class ProjectService:
     ) -> bool:
         """Publish an authorized project map, skipping unusable directories.
 
-        A registered directory that is gone or escapes its workspace is
-        reported and left out of the engine map. It never aborts the
-        publication of the other projects, and it never gets recreated.
+        Unresolved projects and unbound missing directories are left out of
+        the engine map. If a bound or registered directory is gone or escapes
+        its workspace, publication is refused and the workspace stays pending
+        instead of silently removing its binding. Missing directories are
+        never recreated.
         """
         if not shared and len(workspaces) != 1:
             # One user's configuration must never receive another user's
@@ -1445,13 +3023,60 @@ class ProjectService:
                 {owner.id for owner in workspaces}
             )
             include = include_project_ids or set()
+            registered_keys = await workspace_configs.registered_path_keys(storage)
+            disabled_agents: set[str] = set()
+            if self._sessions is not None:
+                async with self._sessions() as session:
+                    disabled_agents = set(
+                        (
+                            await session.scalars(
+                                select(Agent.id).where(
+                                    Agent.workspace_id.in_(
+                                        {owner.id for owner in workspaces}
+                                    ),
+                                    Agent.status != "active",
+                                )
+                            )
+                        ).all()
+                    )
             usable: list[Project] = []
             unusable: list[tuple[Workspace, Project]] = []
+            coordinated = bool(include)
+            pending_tasks = await self._pending_tasks(
+                {owner.id for owner in workspaces}
+            )
+            raw_entries = (
+                await self._registered_entries(storage)
+                if coordinated or pending_tasks
+                else {}
+            )
+            preserved: list[_PreservedProjectEntry] = []
             for owner, item in records:
                 if item.state in {"active", "provisioning"}:
                     if item.id in unresolved - include:
-                        # An unresolved relocation task must not expose its
-                        # directory to the engine until ownership is proven.
+                        # An unresolved relocation task must not expose a new
+                        # directory, but an existing safe entry with an upstream
+                        # UUID must be preserved so Basic Memory does not drop
+                        # its original binding before recovery completes.
+                        has_binding = any(
+                            task.project_id == item.id and task.source_memory_project_id
+                            for task in pending_tasks
+                        )
+                        if include or has_binding:
+                            status, entry = await self._preserved_entry(
+                                owner, item, raw_entries, pending_tasks
+                            )
+                            if status == "safe" and entry is not None:
+                                preserved.append(entry)
+                                unusable.append((owner, item))
+                                continue
+                            if status == "unsafe":
+                                logger.error(
+                                    "项目 %s 的原登记路径存在替换目录，拒绝改动引擎配置",
+                                    item.id,
+                                )
+                                await self._mark_pending({owner.id})
+                                return False
                         logger.warning(
                             "项目 %s 存在未决迁移任务，暂不登记到引擎", item.id
                         )
@@ -1460,6 +3085,32 @@ class ProjectService:
                     try:
                         await self.project_root(owner, item)
                     except (ProjectPathViolation, ProjectStorageMissing) as error:
+                        disabled_agent = (
+                            getattr(item, "owner_agent_id", None) in disabled_agents
+                        )
+                        bound = (
+                            bool(getattr(item, "memory_project_id", None))
+                            or (
+                                bool(item.root_path)
+                                and registry_key(item.root_path) in registered_keys
+                            )
+                        ) and not disabled_agent
+                        if bound:
+                            if coordinated:
+                                status, entry = await self._preserved_entry(
+                                    owner, item, raw_entries, pending_tasks
+                                )
+                                if status == "safe" and entry is not None:
+                                    preserved.append(entry)
+                                    unusable.append((owner, item))
+                                    continue
+                            logger.error(
+                                "项目 %s 的已绑定目录不可用，拒绝改动引擎配置：%s",
+                                item.id,
+                                error,
+                            )
+                            await self._mark_pending({owner.id})
+                            return False
                         logger.warning(
                             "项目 %s 的目录不可用，暂不登记到引擎：%s", item.id, error
                         )
@@ -1468,7 +3119,7 @@ class ProjectService:
                 usable.append(item)
             await workspace_configs.sync_project_registry(
                 storage,
-                usable,
+                [*usable, *preserved],
                 shared=shared,
                 reset=reset,
                 main_root=storage.main_root if shared else None,
@@ -1508,16 +3159,27 @@ class ProjectService:
             ):
                 try:
                     await self.project_root(workspace, item)
+                except ProjectQuarantined as error:
+                    await self._mark_pending({workspace.id})
+                    raise ProjectQuarantined from error
                 except (ProjectStorageMissing, ProjectPathViolation) as error:
                     await self._mark_pending({workspace.id})
                     raise ProjectStorageMissing from error
 
-    async def _verify_registry(self, storage: object, resolved: dict[str, str]) -> None:
+    async def _verify_registry(
+        self,
+        storage: object,
+        resolved: dict[str, str],
+        *,
+        deferred: dict[str, str] | None = None,
+    ) -> None:
         """The engine registry must match the published projects exactly.
 
         A duplicated root, a missing registration or a row that points at a
         path the platform never published keeps the workspace pending instead
-        of clearing it on a partial mapping.
+        of clearing it on a partial mapping. A skipped project with a durable
+        relocation task may still be registered at its recorded source path
+        under its original UUID until its own recovery pass updates it.
         """
         rows = await read_project_registry(storage)
         if rows is None:
@@ -1529,10 +3191,11 @@ class ProjectService:
             for entry in entries.values():
                 if isinstance(entry, dict) and isinstance(entry.get("path"), str):
                     published.add(registry_key(entry["path"]))
+        deferred = deferred or {}
         # The shared engine's own empty main is published without a platform
         # project, so it may be registered but is never required. Nothing else
         # outside the platform's own publication may appear.
-        allowed = set(published)
+        allowed = set(published) | set(deferred)
         seen: dict[str, str] = {}
         internals: set[int] = set()
         externals: set[str] = set()
@@ -1543,6 +3206,7 @@ class ProjectService:
             external_text = str(external)
             if (
                 key not in allowed
+                or (key not in published and deferred.get(key) != external_text)
                 or key in seen
                 or internal in internals
                 or external_text in externals
@@ -1563,33 +3227,64 @@ class ProjectService:
             if seen.get(key) != external:
                 raise ProjectRegistryUnavailable
 
-    async def _pending_binding(self, workspace: Workspace) -> ProjectRenameTask | None:
-        """BM removes projects omitted from a config sync, across all shared tenants."""
-        query = select(ProjectRenameTask).where(
-            ProjectRenameTask.stage == "committed",
-            ProjectRenameTask.source_memory_project_id.is_not(None),
+    async def _pending_bindings(self, workspace: Workspace) -> list[ProjectRenameTask]:
+        """Still-recoverable relocation tasks that may remove or reset bindings.
+
+        ``blocked`` tasks are deliberately excluded: they are never auto-recovered,
+        so letting one veto every other workspace's ordinary sync (or its own
+        workspace's publication of unrelated projects) would strand healthy
+        projects indefinitely. The blocked project itself stays isolated through
+        the unresolved-project skip set inside ``_synchronize_locked`` and keeps
+        its upstream entry preserved during publication.
+        """
+        query = (
+            select(ProjectRenameTask)
+            .where(
+                ProjectRenameTask.stage.in_(
+                    ("prepared", "directory_moved", "committed")
+                )
+            )
+            .order_by(ProjectRenameTask.created_at, ProjectRenameTask.id)
         )
         if not shared_engine():
             query = query.where(ProjectRenameTask.workspace_id == workspace.id)
         async with self._sessions() as session:
-            return await session.scalar(query.limit(1))
+            return list(await session.scalars(query))
 
     async def synchronize(self, workspace: Workspace) -> bool:
         async with self.coordinate(), self.lock(workspace):
-            task = await self._pending_binding(workspace)
-            if task is None:
-                return await self._synchronize_locked(workspace)
-            if task.workspace_id != workspace.id:
-                return False
-            # Retry under the owning project's gate before any general sync
-            # can remove the original UUID and its index.
-            async with self.project_gate(task.project_id):
-                try:
-                    if not await self._finish_committed_task(workspace, task):
-                        return False
-                except ProjectRenameBlocked:
+            pending = await self._pending_bindings(workspace)
+            tasks = [task for task in pending if task.workspace_id == workspace.id]
+            if not tasks:
+                # Another owner's unfinished recovery is preserved through the
+                # coordinated publication whenever this workspace has its own
+                # task to finish. A bare general sync has no such include set, so
+                # it must not rewrite the shared map while someone else is
+                # mid-recovery -- defer just this pass instead of blocking their
+                # task. Without another task the workspace syncs normally.
+                if shared_engine() and any(
+                    task.workspace_id != workspace.id for task in pending
+                ):
                     return False
-            return not await self._unresolved_project_ids({workspace.id})
+                return await self._synchronize_locked(workspace)
+            completed = True
+            for task in sorted(
+                tasks, key=lambda item: (item.project_id, item.created_at, item.id)
+            ):
+                # Retry every project independently under its own gate so one
+                # blocked task never hides another project's recovery.
+                async with self.project_gate(task.project_id):
+                    try:
+                        if task.stage == "committed":
+                            if not await self._finish_committed_task(workspace, task):
+                                completed = False
+                        else:
+                            await self._recover_task_locked(workspace, task.id)
+                    except ProjectRenameBlocked:
+                        completed = False
+            return completed and not await self._recoverable_unresolved_project_ids(
+                {workspace.id}
+            )
 
     async def _synchronize_locked(
         self, workspace: Workspace, *, relocation: ProjectRenameTask | None = None
@@ -1597,11 +3292,41 @@ class ProjectService:
         pending = await self._unresolved_project_ids({workspace.id})
         include = {relocation.project_id} if relocation else set()
         skip = pending - include
+        # Only recoverable unresolved work keeps the workspace "unsynced". A
+        # blocked project is skipped for publication/isolation (``skip``) but is a
+        # terminal state that never clears on its own, so it must not leave the
+        # workspace pending forever or make this pass report failure.
+        still_pending = (
+            await self._recoverable_unresolved_project_ids({workspace.id}) - include
+        )
+        if relocation:
+            # A missing directory for another project must not block independent
+            # recovery. Quarantine and path violations still refuse publication.
+            for item in await self._all_for_workspace(workspace):
+                if (
+                    item.state not in {"active", "provisioning"}
+                    or item.id in include
+                    or item.id in skip
+                ):
+                    continue
+                try:
+                    await self.project_root(workspace, item)
+                except ProjectQuarantined:
+                    continue
+                except ProjectStorageMissing:
+                    skip.add(item.id)
+                except ProjectPathViolation:
+                    continue
+        await self._require_usable(workspace, skip=skip)
         if not await self._publish(workspace, include_project_ids=include):
             raise ProjectRegistryUnavailable
-        await self._require_usable(workspace, skip=skip)
         storage = self.storage(workspace)
         if not self._runtime_ensure:
+            return False
+        if not await self.engine_start_safe(storage):
+            # A registered directory is missing; starting the engine would make
+            # Basic Memory recreate it. Stay pending for offline recovery.
+            await self._mark_pending({workspace.id})
             return False
         runtime = await self._runtime_ensure(storage, self._data_root)
         if not runtime.get("running"):
@@ -1635,7 +3360,27 @@ class ProjectService:
                     ids[item.id] = external
                     root = await self.project_root(workspace, item)
                     resolved[registry_key(str(root))] = external
-            await self._verify_registry(storage, resolved)
+            deferred: dict[str, str] = {}
+            if skip:
+                for pending_task in await self._pending_tasks({workspace.id}):
+                    if (
+                        pending_task.project_id not in skip
+                        or not pending_task.source_memory_project_id
+                        or not pending_task.source_directory
+                    ):
+                        continue
+                    try:
+                        source = self.user_storage(workspace).project_root(
+                            pending_task.source_directory
+                        )
+                        key = registry_key(str(source))
+                    except (OSError, RuntimeError, ValueError):
+                        continue
+                    deferred[key] = str(pending_task.source_memory_project_id)
+            await self._verify_registry(storage, resolved, deferred=deferred)
+        except ProjectQuarantined as error:
+            await self._mark_pending({workspace.id})
+            raise ProjectQuarantined from error
         except (ProjectStorageMissing, ProjectPathViolation) as error:
             # A vanished or escaping directory keeps the workspace pending
             # with an explicit, retryable error instead of a generic failure.
@@ -1644,18 +3389,19 @@ class ProjectService:
         except (OSError, ValueError) as error:
             raise ProjectRegistryUnavailable from error
         async with self._sessions() as session:
-            await session.execute(
-                update(Project)
-                .where(Project.workspace_id == workspace.id)
-                .values(memory_project_id=None)
-            )
             for item in records:
                 if item.id in skip:
+                    # Another project's unresolved binding is preserved intact,
+                    # including its original upstream UUID.
                     continue
                 values = (
                     {"state": "active", "memory_project_id": ids[item.id]}
                     if item.id in ids
-                    else {"state": "deleted", "is_default": False}
+                    else {
+                        "state": "deleted",
+                        "is_default": False,
+                        "memory_project_id": None,
+                    }
                 )
                 await session.execute(
                     update(Project)
@@ -1665,10 +3411,10 @@ class ProjectService:
             await session.execute(
                 update(Workspace)
                 .where(Workspace.id == workspace.id)
-                .values(sync_pending=bool(skip))
+                .values(sync_pending=bool(still_pending))
             )
             await session.commit()
-        return bool(include) or not skip
+        return bool(include) or not still_pending
 
     async def sync_active(self) -> None:
         """Retry durable registry changes only for already started workspaces."""
@@ -1722,7 +3468,21 @@ class ProjectService:
                 self.lock(workspace),
                 self.project_gate(task.project_id),
             ):
-                await self._recover_task_locked(workspace, task.id)
+                try:
+                    await self._recover_task_locked(workspace, task.id)
+                except (
+                    ProjectRegistryUnavailable,
+                    ProjectStorageMissing,
+                    ProjectPathViolation,
+                    SQLAlchemyError,
+                    OSError,
+                    ValueError,
+                ) as error:
+                    logger.warning(
+                        "项目 %s 的迁移任务恢复未完成，稍后重试：%s",
+                        task.project_id,
+                        error,
+                    )
         async with self._sessions() as session:
             pending = list(
                 await session.scalars(
@@ -1730,19 +3490,33 @@ class ProjectService:
                 )
             )
         for workspace in pending:
-            async with self.coordinate(), self.lock(workspace):
-                if await self._publish(workspace):
-                    async with self._sessions() as session:
-                        for before, after in [
-                            ("provisioning", "active"),
-                            ("deleting", "deleted"),
-                        ]:
-                            await session.execute(
-                                update(Project)
-                                .where(
-                                    Project.workspace_id == workspace.id,
-                                    Project.state == before,
+            try:
+                async with self.coordinate(), self.lock(workspace):
+                    if await self._publish(workspace):
+                        async with self._sessions() as session:
+                            for before, after in [
+                                ("provisioning", "active"),
+                                ("deleting", "deleted"),
+                            ]:
+                                await session.execute(
+                                    update(Project)
+                                    .where(
+                                        Project.workspace_id == workspace.id,
+                                        Project.state == before,
+                                    )
+                                    .values(state=after)
                                 )
-                                .values(state=after)
-                            )
-                        await session.commit()
+                            await session.commit()
+            except (
+                ProjectRegistryUnavailable,
+                ProjectStorageMissing,
+                ProjectPathViolation,
+                SQLAlchemyError,
+                OSError,
+                ValueError,
+            ) as error:
+                logger.warning(
+                    "工作区 %s 的恢复同步未完成，稍后重试：%s",
+                    workspace.id,
+                    error,
+                )

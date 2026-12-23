@@ -374,3 +374,25 @@ try {
 | 剩余风险 | 已登记的 shared 引擎停机后再次改名时曾返回一次 503。单独跟踪和随后两种模式的完整复测均通过，原因未定位。真实浏览器刷新、NAS 同步工具、Linux/Docker、PostgreSQL 组合仍未验证。外部写入和不支持原子改名的失败路径通过故障注入验证。未操作正式数据或部署环境。 |
 
 最终同步更新 ADR、架构说明、README、运维手册和版本兼容记录。交付范围为代码、测试、文档、隔离演练和证据。正式 NAS 重建、切换生产 BM、清空已有卷及发布均为独立运维操作，不属于执行模型本次授权。
+
+### B2 交接记录（2026-12-22，基线 df225de）
+
+| 字段 | 记录 |
+| --- | --- |
+| 当前进度 | 基线 df225de（B1 已提交）；本次完成 B2「外部改名后重新关联」、T08 新增矩阵与前端确认流程，标准门禁通过。真实 BM 1.1.0 在线重新关联尚未复验，因此在线操作不标记通过；下一步为真实 BM/浏览器补验与复核。 |
+| 实际变更 | 新增迁移 `0011_project_reassociation`（未改已发布迁移）：`project_ownership_evidence` 保存项目目录名与完整清单，`project_reassociation_candidate` 保存 5 分钟一次性候选 ID，`project_rename_task` 增加 `operation`/`candidate_id` 与约束；支持降级。仅在项目创建/首次部署、初始化、人类笔记创建/更新及 Agent 授权笔记写删等可信检查点记录或刷新证据，读取、搜索、导出不刷新。`GET /api/workspace/projects/{project_id}/reassociation-candidates` 仅列所有者本人工作区下未被占用的直接真实子目录，排除归档/删除项目和未决任务占用、符号链接/联接点、非法名称、重复目录键及清单不一致项；只返回 `candidate_id`、目录名、过期时间。`POST /api/workspace/projects/{project_id}/reassociate` 使用严格模型，仅接受 `candidate_id`、`expected_version`、`request_id`，禁止原始路径；在 Workspace 锁、项目门和索引维护互斥内复验候选、清单、原目录仍缺失、占用与绑定状态，不移动文件，创建 `reassociate` 持久任务并沿用 B1 的提交、登记、恢复与审计流程。原目录缺失不自动创建、不扫描认领、不按相似名称匹配；无法证明归属的未知内容不挂到已有 Agent 授权下；已绑定或已登记目录缺失时拒绝发布引擎配置并保持工作区待同步；BM 离线时保留 `committed` 并可由同步重试绑定。前端 `Projects.vue` 在缺失目录行提供「重新关联」，明确显示原项目与相对目录，必须选择候选后以候选 ID 提交；候选为空仅提示离线恢复；409 清空候选并允许重新查找，503/断网保留候选与 `request_id` 重试，卸载或切换账号中止请求并丢弃迟到响应。同步更新 README、架构说明与 ADR-0014。 |
+| 执行证据 | `PYTHONPATH=backend PYTHONUTF8=1 .venv/Scripts/python.exe -m unittest tests.test_project_relocation`：63 通过、0 失败、0 跳过（96.354s，含 B2 新增 13 项）。`python scripts/check.py`：退出码 0；ESLint/Prettier/vue-tsc/Vite 构建通过；Vitest 10 文件 54 项通过（`storage.test.ts` 新增 6 项 B2 交互测试）；Ruff check/format 通过；unittest 全量 271 项（256 通过、15 跳过、0 失败，243.265s）。临时 SQLite 演练迁移 `0010 → 0011 → 0010 → 0011` 成功，表、列与版本号均恢复/重建。`git diff --check` 无空白错误；未删除测试、未关闭规则、未修改 BM 源码或已发布迁移。 |
+| 真实集成 | 隔离边界：全部新增/修改测试仅使用新建临时目录、临时 SQLite、隔离 `ProjectService` 与合成笔记；未运行真实 BM 1.1.0 进程、真实浏览器、NAS/同步客户端、Docker 或 PostgreSQL，未设置 `MEMORA_TEST_RUNTIME_ROOT`。前端经 happy-dom/Vitest 挂载验证，未做真实浏览器刷新与账号切换操作。真实 BM 是否会补目录、能否安全暂停监听及其在线重新关联行为均未验证，故在线操作不标通过；已验证的离线路径为无运行中引擎时完成提交及登记失败保留 `committed` 后重试。 |
+| 数据校验 | T08/B2 断言覆盖：外部改名后凭保存证据重新关联并保留项目 ID、BM 绑定与文件摘要；未知目录/内容不列出、不认领、不进入已有 Agent 授权；占用/归档/链接/非法名称与跨用户、跨项目候选被拒；候选过期、选择后目录被替换均拒绝且不改项目；原目录缺失不重建、不误判批量删除；已绑定目录缺失时拒绝发布配置且不改变文件或绑定；BM 离线失败后重复请求沿用原任务恢复绑定；严格 API 拒绝原始路径参数。所有验证仅使用合成内容，未读取或改动用户真实数据、NAS 或正式部署配置。 |
+| 风险和下一步 | 未验证项：① 真实 BM 1.1.0 在线重新关联（含自动补目录/暂停监听边界，复现条件：临时安装 BM 1.1.0 并设置 `MEMORA_TEST_RUNTIME_ROOT` 运行真实迁移测试）；② 真实浏览器刷新、重复提交与切账号；③ NAS 同步、Linux/Docker、PostgreSQL 的 B2 组合。风险：证据清单包含根目录 inode 与全部文件哈希，若在线 BM 在证据刷新后写入元数据可能使候选不可列出或返回 409，需在真实 BM 复验时确认刷新时机；过期/已消费候选记录当前保留在库中，建议后续增加清理。恢复入口：`ProjectService.recover()`、`synchronize()` 重试未决绑定、界面「重新查找候选」及离线恢复提示；blocked 任务保留现场需人工核实。下一步优先补真实 BM/浏览器验收，不将未验证项标为通过；本环境未执行提交或推送。 |
+
+### B2 复审修复记录（2026-12-23，工作树基于基线 df225de，未提交）
+
+| 字段 | 记录 |
+| --- | --- |
+| 当前进度 | 针对第四轮复审（暂不通过）的 4 个 P1、2 个 P2 缺陷全部修复并补回归测试；基线 df225de 上的未提交 B2 工作全部保留。修复顺序按复审建议：归属安全 → 启动与恢复 → 真实引擎兼容 → 任务协调 → 前端状态。真实 BM 1.1.0 在线复验仍未执行，不标记通过。 |
+| 实际变更 | ① 归属安全（P1）：`project_root` 在返回前核对证据清单记录的根目录设备号/文件标识，不一致即写 `directory_replaced` 隔离并抛 `ProjectQuarantined`；人类 `project_access` 与 Agent `AgentMemory` 写路径全部经过该检查，被隔离项目对刷新证据、发布配置一律拒绝，409 提示不泄漏绝对路径。② 启动与恢复（P1）：`memora.app` lifespan 中 `prepare_engine`/`recover` 失败不再阻断启动，记录「启动阶段 %s 未完成，稍后重试」后继续装配管理 UI、认证、存储诊断、安装/更新/索引服务与恢复；引擎发布拒绝语义保持不变。③ 真实引擎兼容（P1）：刷新归属证据遇到引擎在线且已绑定时，要求 `_index_checkpoint_matches` 检查点（全部文件已观察、阶段空闲、`last_indexed_at` 有效、观察路径校验和/大小命中清单）且重扫清单与磁盘一致才更新证据，否则一次性记录 `pending_checkpoint_at` 并由 `finalize_ownership_checkpoint`/`finalize_pending_checkpoints` 在恢复流程完成，普通读取不放宽校验。④ 任务协调（P1/P2）：多项目已绑定目录缺失时逐项目门独立恢复，`_verify_registry` 允许被跳过项目按其登记源路径与原 UUID 保留引擎条目，协调登记保留全部原 BM UUID；`source_memory_project_id` 为空的已提交任务跳过上游绑定直接完成恢复；存储面板任务状态含 `operation`/`stage`/`retryable` 并可重试。⑤ 前端状态（P2）：目录状态统一经 `project_directory_state` 判定，Windows 大小写不敏感文件系统上的纯大小写外部改名按缺失处理并提供重新关联入口；新增刷新恢复与大小写改名回归。 |
+| 执行证据 | `PYTHONPATH="backend;tests" PYTHONUTF8=1 .venv/Scripts/python.exe -m unittest test_project_relocation`：70 通过、0 失败（含新增归属隔离 2 项、索引检查点 2 项、多项目协调恢复 1 项、空源恢复 1 项、大小写改名 1 项）。`test_app.PlatformAuthTests`：33 通过；新增 `StartupResilienceTests`（目录缺失不阻断启动）通过。修复了顺序依赖失败：`test_missing_directory_keeps_workspace_pending_and_sync_is_recoverable` 原用 `rmdir + mkdir` 还原目录，新 inode 触发归属隔离导致后续发布拒绝（`publish.await_count == 0`），改为 `rename` 移出/移回保留目录身份。unittest 全量 279 项（264 通过、15 跳过、0 失败，285.737s）；`python scripts/check.py`（venv python）退出码 0：ESLint/Prettier/vue-tsc/Vite 构建通过，Vitest 10 文件 57 项通过，Ruff check/format 通过（backend/compat/tests/scripts），unittest 发现模式与全量一致。 |
+| 真实集成 | 仍仅使用临时目录、临时 SQLite、隔离服务与合成笔记；真实 BM 1.1.0 进程、真实浏览器、NAS、Docker、PostgreSQL 未验证；检查点判定基于 BM 1.1.0 状态 API 语义的受控模拟，需真实引擎复验。 |
+| 数据校验 | 新增断言覆盖：替换目录被隔离且人类/Agent 写均拒绝、清单不变、无绝对路径泄漏；检查点谓词对 phase/last_indexed_at/阶段/校验和/额外文件/空目录的精确判定；BM 改写后证据保持旧值直到检查点通过再更新；多项目缺失互不阻塞、原 UUID 保留、恢复后配置一致；空源已提交任务可恢复并在存储面板展示；纯大小写外部改名按缺失处理并可重新关联。所有验证仅使用合成内容，未读取或改动用户真实数据。 |
+| 风险和下一步 | 未验证项同 B2 交接记录：真实 BM 1.1.0 在线重新关联与索引检查点时机、真实浏览器、NAS/Docker/PostgreSQL。隔离证据 `quarantined_at` 当前需通过恢复/重新关联流程解除，建议后续提供管理界面入口；过期候选记录清理仍待补。本环境未执行提交或推送。 |

@@ -558,9 +558,12 @@ class PlatformAuthTests(unittest.TestCase):
         self.assertEqual(created.status_code, 201)
         root = Path(workspace_directory("member@example.com")) / "project" / "临时项目"
         self.assertTrue(root.is_dir())
-        root.rmdir()
-        # Restore the directory so this test leaves the shared fixture usable.
-        self.addCleanup(lambda: root.mkdir(exist_ok=True))
+        # Rename the directory away instead of deleting it: restoring through a
+        # rename keeps the filesystem identity, so the fixture does not look
+        # like a replaced directory to the ownership evidence check.
+        away = root.parent / "临时项目-暂离"
+        root.rename(away)
+        self.addCleanup(lambda: away.rename(root))
 
         # Synchronizing reports a recoverable conflict instead of a 500.
         result = self.client.post(base + "/sync", headers=headers)
@@ -1998,6 +2001,84 @@ class StreamableMCPTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await rpc(fresh)).status_code, 200)
             await http.post(control + "/disable", headers=owner)
             self.assertEqual((await rpc(fresh)).status_code, 401)
+
+
+class StartupResilienceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_missing_project_directory_does_not_block_management_startup(
+        self,
+    ) -> None:
+        import importlib
+        from contextlib import asynccontextmanager
+        from types import SimpleNamespace
+
+        from memora.application.projects import (
+            ProjectRegistryUnavailable,
+            ProjectStorageMissing,
+        )
+
+        app_module = importlib.import_module("memora.app")
+        fake_projects = SimpleNamespace(
+            prepare_engine=AsyncMock(side_effect=ProjectStorageMissing()),
+            recover=AsyncMock(side_effect=ProjectRegistryUnavailable()),
+            report_unmanaged=AsyncMock(),
+        )
+
+        class FakeIndex:
+            def __init__(self, *_args):
+                self.close = AsyncMock()
+
+        class FakeInstall:
+            def __init__(self, *_args):
+                self.recover = AsyncMock()
+                self.close = AsyncMock()
+
+        class FakeUpdate:
+            def __init__(self, *_args):
+                self.recover = AsyncMock()
+                self.close = AsyncMock()
+
+        entered = []
+
+        class FakeManager:
+            @asynccontextmanager
+            async def run(self):
+                entered.append(True)
+                yield
+
+        manager = FakeManager()
+        stop = AsyncMock()
+        fake_engine = SimpleNamespace(dispose=AsyncMock())
+        application = SimpleNamespace(state=SimpleNamespace())
+        with (
+            patch.object(app_module, "DATA_ROOT", _root),
+            patch.object(app_module, "assert_database_current", new=AsyncMock()),
+            patch("memora.api.dependencies.projects", fake_projects),
+            patch("memora.application.indexing.IndexService", FakeIndex),
+            patch("memora.application.installations.InstallationService", FakeInstall),
+            patch("memora.application.updates.UpdateService", FakeUpdate),
+            patch("memora.manager.stop_workspace_apis", stop),
+            patch.object(app_module.agent_mcp, "manager", return_value=manager),
+            patch("memora.infrastructure.db.session.engine", fake_engine),
+            self.assertLogs("memora.app", level="WARNING") as logs,
+        ):
+            async with app_module.lifespan(application):
+                self.assertTrue(entered)
+                self.assertIsInstance(application.state.indexing, FakeIndex)
+                self.assertIsInstance(application.state.installations, FakeInstall)
+                self.assertIsInstance(application.state.updates, FakeUpdate)
+        fake_projects.prepare_engine.assert_awaited_once()
+        fake_projects.recover.assert_awaited_once()
+        fake_projects.report_unmanaged.assert_awaited_once()
+        self.assertTrue(
+            any("prepare_engine" in line and "未完成" in line for line in logs.output)
+        )
+        self.assertTrue(
+            any("recover" in line and "未完成" in line for line in logs.output)
+        )
+        application.state.indexing.close.assert_awaited_once()
+        application.state.installations.close.assert_awaited_once()
+        application.state.updates.close.assert_awaited_once()
+        stop.assert_awaited_once()
 
 
 if __name__ == "__main__":

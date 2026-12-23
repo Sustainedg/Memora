@@ -1,5 +1,6 @@
 """HTTP routes for Project-scoped dashboards, graphs, and Basic Memory APIs."""
 
+import asyncio
 from pathlib import Path
 
 import httpx
@@ -23,6 +24,7 @@ from memora.application.overview import (
 from memora.application.projects import (
     ProjectNotFound,
     ProjectPathViolation,
+    ProjectQuarantined,
     ProjectStorageMissing,
 )
 from memora.auth import authenticated_user, user_workspace
@@ -33,7 +35,11 @@ from memora.infrastructure.notes.views import (
     workspace_graph,
     workspace_summary,
 )
-from memora.infrastructure.project_storage import StoragePathViolation, UserStorage
+from memora.infrastructure.project_storage import (
+    StoragePathViolation,
+    UserStorage,
+    project_directory_state,
+)
 from memora.infrastructure.runtime.layout import shared_engine
 from memora.manager import (
     ensure_api_server,
@@ -122,6 +128,7 @@ async def workspace_storage_view(
         (item, True) for item in await projects.list_archived(workspace)
     ]
     async with projects.project_gates([item.id for item, _ in all_rows]):
+        tasks = await projects.recoverable_tasks_for_workspace(workspace)
         prepared: list[tuple[dict[str, object], Project, Path | None, bool]] = []
         ready_roots: set[Path] = set()
         for item, archived in all_rows:
@@ -133,14 +140,34 @@ async def workspace_storage_view(
                     item = await projects.get_active(workspace, item.id)
                 except ProjectNotFound:
                     continue
-            try:
-                root = await projects.project_root(workspace, item)
-            except ProjectStorageMissing:
+            # Classify with the exact on-disk directory name first so Windows
+            # case-only external renames are reported as missing instead of
+            # resolving through the case-insensitive filesystem.
+            directory_state = (
+                await asyncio.to_thread(
+                    project_directory_state, storage, item.directory_name
+                )
+                if item.directory_name
+                else "missing"
+            )
+            if directory_state == "missing":
                 status = "missing"
                 hint = MISSING_DIRECTORY_HINT
-            except ProjectPathViolation as error:
+            elif directory_state == "invalid":
                 status = "conflict"
-                hint = f"目录状态异常，无法安全访问：{error}"
+                hint = "目录状态异常，无法安全访问"
+            else:
+                try:
+                    root = await projects.project_root(workspace, item)
+                except ProjectQuarantined:
+                    status = "conflict"
+                    hint = "项目目录已被替换并隔离，请通过重新关联恢复原始目录"
+                except ProjectStorageMissing:
+                    status = "missing"
+                    hint = MISSING_DIRECTORY_HINT
+                except ProjectPathViolation:
+                    status = "conflict"
+                    hint = "目录状态异常，无法安全访问"
             relative = ""
             if status == "ready" and root is not None:
                 relative = root.relative_to(storage.data_root).as_posix()
@@ -148,6 +175,7 @@ async def workspace_storage_view(
                     ready_roots.add(root)
             else:
                 relative = _relative_directory(storage, item)
+            task = tasks.get(item.id)
             entry: dict[str, object] = {
                 "id": item.id,
                 "name": item.name,
@@ -157,6 +185,16 @@ async def workspace_storage_view(
                 "is_default": bool(item.is_default and not archived),
                 "archived": archived,
                 "hint": hint,
+                "task": (
+                    {
+                        "operation": task.operation,
+                        "stage": task.stage,
+                        "retryable": task.stage
+                        in {"prepared", "directory_moved", "committed"},
+                    }
+                    if task is not None
+                    else None
+                ),
             }
             prepared.append(
                 (entry, item, root if status == "ready" else None, archived)

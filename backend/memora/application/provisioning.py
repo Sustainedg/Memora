@@ -7,9 +7,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from memora.domain.projects import INITIAL_PROJECT_NAME, directory_key
 from memora.infrastructure.config import WorkspaceConfigStore
-from memora.infrastructure.db.models import Project, User, Workspace
+from memora.infrastructure.db.models import (
+    Project,
+    ProjectOwnershipEvidence,
+    User,
+    Workspace,
+)
 from memora.infrastructure.project_storage import (
     UserStorage,
+    directory_manifest,
     ensure_initial_project_directory,
 )
 
@@ -24,26 +30,45 @@ def workspace_paths(root: Path, owner_id: str) -> tuple[UserStorage, Path]:
 
 async def add_workspace_rows(
     session: AsyncSession, root: Path, user: User
-) -> tuple[UserStorage, Path]:
+) -> tuple[UserStorage, Path, Project]:
     """Add the workspace and its first project without touching the disk."""
     storage, project_root = workspace_paths(root, user.id)
     workspace = Workspace(owner_id=user.id, data_dir=str(storage.home))
     session.add(workspace)
     await session.flush()
+    project = Project(
+        workspace_id=workspace.id,
+        name=INITIAL_PROJECT_NAME,
+        memory_project_name="main",
+        root_path=str(project_root),
+        directory_name=INITIAL_PROJECT_NAME,
+        directory_key=directory_key(INITIAL_PROJECT_NAME),
+        is_default=True,
+        visibility="user_private",
+        state="active",
+    )
+    session.add(project)
+    await session.flush()
+    return storage, project_root, project
+
+
+async def add_initial_ownership_evidence(
+    session: AsyncSession,
+    workspace_id: str,
+    project_id: str,
+    directory_name: str,
+    project_root: Path,
+) -> None:
+    """Record the initial directory proof inside the provisioning transaction."""
+    manifest = await asyncio.to_thread(directory_manifest, project_root)
     session.add(
-        Project(
-            workspace_id=workspace.id,
-            name=INITIAL_PROJECT_NAME,
-            memory_project_name="main",
-            root_path=str(project_root),
-            directory_name=INITIAL_PROJECT_NAME,
-            directory_key=directory_key(INITIAL_PROJECT_NAME),
-            is_default=True,
-            visibility="user_private",
-            state="active",
+        ProjectOwnershipEvidence(
+            workspace_id=workspace_id,
+            project_id=project_id,
+            directory_name=directory_name,
+            manifest=manifest,
         )
     )
-    return storage, project_root
 
 
 async def publish_workspace_files(
@@ -66,5 +91,12 @@ async def create_workspace(
     store: WorkspaceConfigStore,
     database_settings: dict[str, str],
 ) -> None:
-    storage, project_root = await add_workspace_rows(session, root, user)
+    storage, project_root, project = await add_workspace_rows(session, root, user)
     await publish_workspace_files(store, storage, project_root, database_settings)
+    await add_initial_ownership_evidence(
+        session,
+        project.workspace_id,
+        project.id,
+        project.directory_name or "",
+        project_root,
+    )

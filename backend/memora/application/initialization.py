@@ -13,7 +13,11 @@ from sqlalchemy import URL, inspect
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from memora.application.provisioning import add_workspace_rows, publish_workspace_files
+from memora.application.provisioning import (
+    add_initial_ownership_evidence,
+    add_workspace_rows,
+    publish_workspace_files,
+)
 from memora.infrastructure.config import WorkspaceConfigStore
 from memora.infrastructure.db.initialization import (
     OccupiedDatabase,
@@ -193,8 +197,13 @@ async def initialize(root: Path, settings: InitialSettings) -> None:
                     )
                     session.add(user)
                     await session.flush()
-                    storage, project_root = await add_workspace_rows(
+                    storage, project_root, project = await add_workspace_rows(
                         session, root, user
+                    )
+                    initial_identity = (
+                        project.workspace_id,
+                        project.id,
+                        project.directory_name or "",
                     )
                     await session.commit()
         except OccupiedDatabase:
@@ -208,6 +217,11 @@ async def initialize(root: Path, settings: InitialSettings) -> None:
                 await asyncio.to_thread(pending.unlink, True)
             raise error
         await publish_workspace_files(store, storage, project_root, {})
+        async with AsyncSession(engine) as session:
+            await add_initial_ownership_evidence(
+                session, *initial_identity, project_root
+            )
+            await session.commit()
         shared = SharedEngineStorage.for_root(root)
         await asyncio.to_thread(ensure_shared_layout, shared)
         database = await shared_database(root, saved.database_url)

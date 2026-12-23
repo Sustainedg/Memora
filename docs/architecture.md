@@ -24,6 +24,7 @@
 - 人类用户 JWT 保护项目路由。项目列表、摘要、图谱、笔记读写和 Basic Memory API 代理都校验认证用户所属的 Workspace 与平台 Project ID；兼容笔记路由只访问默认项目。
 - 平台认证依赖统一处理缺失和失效的用户凭证，返回 401 和 `WWW-Authenticate: Bearer`。管理员权限不足返回 403。前端只在 401 对应当前令牌时通知登录失效。
 - 用户可创建、切换、设置默认、改名、归档和恢复 Project。Project 维护独立于 `permission_version` 的 `revision`。改名默认只改显示名。显式移动目录时，`ProjectRenameTask` 保存源和目标、修订号、目录身份、文件清单和已核实的 BM 项目 UUID。排空读写后同卷排他移动，在数据库提交前、重新登记时及开放访问前复验目录。发现两端共存、替换、新写入或归属不明时保留现场并转为 `blocked`。未决项目禁止人类与 Agent 访问，普通发布排除这些项目。
+- 项目归属证据 `project_ownership_evidence` 只在可信检查点写入：项目创建/初始化、人类笔记创建/更新、Agent 创建/更新/删除。证据保存目录名和目录清单（根目录设备号/文件标识、相对路径、文件大小与 SHA-256）；读取、搜索与导出不刷新证据。外部改名后，`GET /api/workspace/projects/{project_id}/reassociation-candidates` 只列出本人工作区内未被占用、非链接、非归档且与当前证据完全一致的直接子目录，返回短期候选 ID、目录名和过期时间，不返回路径；`POST /api/workspace/projects/{project_id}/reassociate` 只接受候选 ID、期望修订号和请求号，服务端在项目锁与索引维护互斥内复验证据、占用与目录清单，再沿用 B1 任务、发布与登记恢复流程完成重新关联，不移动文件。缺失原目录绝不会被自动创建、扫描认领或按相似名称匹配；无法证明归属时保留离线恢复路径，未知内容不沿用已有 Agent 授权。已绑定或已登记目录缺失时拒绝普通发布并保持待同步，未决项目继续排除。
 - 项目变更按 Workspace 加锁。`Workspace.sync_pending` 记录待同步状态。只有当前迁移可临时发布复验通过的目标。已登记项目先用原 UUID 向 BM 更新路径，再同步配置并核验映射。启动恢复、后台重试和手动 `POST /api/workspace/projects/sync` 均保护未完成登记的原 UUID，shared 下仅所属工作区能恢复该任务。普通项目读取不执行对账。详见 [ADR-0014](decisions/0014-project-rename-relocation.md)。
 - 「知识库与索引」支持模型验证、向量补齐、全量重建和任务状态恢复。先登记任务，再验证和写入候选配置。独立模式维护当前工作区的全部活动项目，共享模式由管理员在后台对所有工作区执行维护。状态轮询不扫描笔记目录。详见[向量索引运行手册](vector-index.md)和 [ADR-0007](decisions/0007-vector-lifecycle.md)。
 - 创建请求可携带 request_id，在同一 Workspace 内重试返回已创建的活动项目。数据库约束限制活动默认项目至多一个。归档保留文件和名称，原目录丢失时恢复返回 409。

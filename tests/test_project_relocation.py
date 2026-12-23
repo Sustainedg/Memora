@@ -1,9 +1,12 @@
 """B1 relocation contract: isolated storage, database, and synthetic notes only."""
 
 import asyncio
+import json
+import os
 import shutil
 import tempfile
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -19,6 +22,7 @@ from memora.application.overview import knowledge_overview
 from memora.application.projects import (
     ProjectNameConflict,
     ProjectNotFound,
+    ProjectQuarantined,
     ProjectRegistryUnavailable,
     ProjectRenameBlocked,
     ProjectService,
@@ -32,12 +36,14 @@ from memora.infrastructure.db.models import (
     Base,
     Project,
     ProjectAgentGrant,
+    ProjectReassociationCandidate,
     ProjectRenameTask,
     Workspace,
 )
 from memora.infrastructure.notes.views import registry_key
 from memora.infrastructure.project_storage import (
     directory_manifest,
+    project_directory_state,
     rename_project_directory,
 )
 from sqlalchemy import select, update
@@ -1862,6 +1868,1761 @@ class RenameApiContractTests(RelocationBase):
                     },
                 )
                 self.assertEqual(not_found.status_code, 404)
+
+
+class ReassociationBase(RelocationBase):
+    async def trusted_write(self, project, filename="笔记.md", content="合成笔记"):
+        path = self.write_note(project, filename, content)
+        await self.service.refresh_ownership_evidence(project.workspace_id, project.id)
+        return path
+
+    async def external_rename(self, project, new_name):
+        source = Path(project.root_path)
+        target = source.with_name(new_name)
+        await asyncio.to_thread(os.rename, source, target)
+        return target
+
+    async def candidates(self, project, workspace=None):
+        return await self.service.reassociation_candidates(
+            workspace or await self.workspace(), project.id
+        )
+
+    async def reassociate(
+        self,
+        project_id,
+        candidate_id,
+        *,
+        expected_version=0,
+        request_id=None,
+        workspace=None,
+        service=None,
+    ):
+        return await (service or self.service).reassociate(
+            workspace or await self.workspace(),
+            project_id,
+            candidate_id,
+            expected_version=expected_version,
+            request_id=request_id or str(uuid4()),
+        )
+
+    async def evidence(self, project_id):
+        from memora.infrastructure.db.models import ProjectOwnershipEvidence
+
+        async with self.sessions() as session:
+            return await session.get(
+                ProjectOwnershipEvidence, (self.workspace_id, project_id)
+            )
+
+    async def storage_view(self, workspace=None):
+        from memora.api import workspace as workspace_api
+
+        api_app = FastAPI()
+        api_app.include_router(workspace_api.router)
+        api_app.dependency_overrides[workspace_api.authenticated_user] = lambda: (
+            SimpleNamespace(id=self.owner, email="test@example.com")
+        )
+        with (
+            patch.object(workspace_api, "projects", self.service),
+            patch.object(
+                workspace_api,
+                "user_workspace",
+                new=AsyncMock(return_value=workspace or await self.workspace()),
+            ),
+        ):
+            async with AsyncClient(
+                transport=ASGITransport(app=api_app), base_url="http://test"
+            ) as client:
+                response = await client.get("/api/workspace/storage")
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json(), response.text
+
+
+class ReassociationTests(ReassociationBase):
+    async def test_external_rename_reassociates_with_saved_evidence_and_same_identity(
+        self,
+    ):
+        project = await self.create("原项目")
+        self.write_note(project)
+        await self.service.refresh_ownership_evidence(project.workspace_id, project.id)
+        target = await self.external_rename(project, "外部改名")
+        listed = await self.candidates(project)
+        self.assertEqual(len(listed), 1)
+        candidate = listed[0]
+        self.assertEqual(candidate["name"], "外部改名")
+        self.assertNotIn("root_path", candidate)
+        self.assertNotIn("path", candidate)
+        self.assertNotIn(str(self.root), str(candidate))
+        request_id = str(uuid4())
+        updated = await self.reassociate(
+            project.id, candidate["candidate_id"], request_id=request_id
+        )
+        self.assertEqual(updated.id, project.id)
+        self.assertEqual(updated.name, "原项目")
+        self.assertEqual(updated.directory_name, "外部改名")
+        self.assertEqual(updated.root_path, str(target))
+        self.assertEqual(updated.revision, 1)
+        self.assertEqual(read_text_file(target / "笔记.md"), "合成笔记")
+        self.assertFalse(path_exists(project.root_path))
+        self.assertIn(registry_key(str(target)), await self.config_paths())
+        task = await self.task(request_id)
+        self.assertEqual(task.operation, "reassociate")
+        self.assertEqual(task.stage, "completed")
+        self.assertFalse(task.move_directory)
+        self.assertIsNone(task.temporary_directory)
+        async with self.sessions() as session:
+            stored = await session.get(
+                ProjectReassociationCandidate, candidate["candidate_id"]
+            )
+            self.assertIsNotNone(stored.consumed_at)
+        replay = await self.reassociate(
+            project.id,
+            candidate["candidate_id"],
+            expected_version=0,
+            request_id=request_id,
+        )
+        self.assertEqual(replay.revision, 1)
+        self.assertEqual(await self.candidates(project), [])
+
+    async def test_unknown_content_is_not_listed_or_claimed_without_matching_evidence(
+        self,
+    ):
+        project = await self.create("有证据")
+        self.write_note(project)
+        # Unknown local content was never captured at a trusted checkpoint.
+        target = await self.external_rename(project, "外部未知内容")
+        self.write_note(type("P", (), {"root_path": str(target)})(), "未知.md", "未知")
+        self.assertEqual(await self.candidates(project), [])
+        self.assertFalse(path_exists(project.root_path))
+        self.assertFalse(
+            (await self.project(project.id)).directory_name == "外部未知内容"
+        )
+
+        # A different directory that happens to reuse the note text is unknown too.
+        other = await self.create("另一项目")
+        await self.trusted_write(other, "笔记.md", "合成笔记")
+        other_target = await self.external_rename(other, "另一目录")
+        listed = await self.candidates(other)
+        self.assertEqual([item["name"] for item in listed], ["另一目录"])
+        self.write_note(
+            type("P", (), {"root_path": str(other_target)})(), "新写入.md", "未知"
+        )
+        with self.assertRaises(ProjectRenameBlocked):
+            await self.reassociate(other.id, listed[0]["candidate_id"])
+        current = await self.project(other.id)
+        self.assertEqual(current.revision, 0)
+        self.assertEqual(current.directory_name, other.directory_name)
+        self.assertFalse(path_exists(other.root_path))
+        self.assertTrue(other_target.is_dir())
+
+    async def test_listing_excludes_occupied_archived_link_and_invalid_entries(self):
+        project = await self.create("原项目")
+        target = await self.external_rename(project, "唯一候选")
+        occupied = await self.create("已占用")
+        archived = await self.create("已归档")
+        async with self.sessions() as session:
+            await session.execute(
+                update(Project).where(Project.id == archived.id).values(state="deleted")
+            )
+            await session.commit()
+        workspace = await self.workspace()
+        storage = self.service.user_storage(workspace)
+        root = storage.project_root_dir
+        (root / ".隐藏").mkdir()
+        (root / "非法!名称").mkdir()
+        (root / "普通文件.txt").write_text("x", encoding="utf-8")
+        (root / "未知名").mkdir()
+        (root / "未知名" / "文件.md").write_text("x", encoding="utf-8")
+        link = root / "链接目录"
+        try:
+            os.symlink(target, link, target_is_directory=True)
+        except OSError:
+            link = None
+        listed = await self.candidates(project)
+        self.assertEqual([item["name"] for item in listed], ["唯一候选"])
+        self.assertTrue(path_exists(occupied.root_path))
+        self.assertTrue(path_exists(archived.root_path))
+        self.assertTrue(path_exists(target))
+        self.assertFalse(path_exists(project.root_path))
+        self.assertTrue((root / "未知名").is_dir())
+        if link is not None:
+            self.assertNotIn("链接目录", [item["name"] for item in listed])
+
+    async def test_other_user_and_other_project_candidates_are_rejected(self):
+        project = await self.create("甲项目")
+        target = await self.external_rename(project, "甲候选")
+        candidate = (await self.candidates(project))[0]
+        other_owner = str(uuid4())
+        other_ws_id = str(uuid4())
+        other_home = self.root / "users" / other_owner
+        other_ws = Workspace(
+            id=other_ws_id, owner_id=other_owner, data_dir=str(other_home)
+        )
+        async with self.sessions() as session:
+            session.add(other_ws)
+            await session.commit()
+        other = await self.create("乙项目", workspace=other_ws)
+        await asyncio.to_thread(Path(other.root_path).rmdir)
+        with self.assertRaises(ProjectRenameBlocked):
+            await self.reassociate(
+                other.id, candidate["candidate_id"], workspace=other_ws
+            )
+        self.assertEqual((await self.project_row(other.id)).revision, 0)
+        self.assertTrue(target.is_dir())
+        self.assertFalse(path_exists(other.root_path))
+
+        second = await self.create("同户另一项目")
+        await asyncio.to_thread(Path(second.root_path).rmdir)
+        with self.assertRaises(ProjectRenameBlocked):
+            await self.reassociate(second.id, candidate["candidate_id"])
+        self.assertEqual((await self.project(second.id)).revision, 0)
+        self.assertEqual((await self.project(project.id)).revision, 0)
+
+    async def test_expired_candidate_is_rejected_without_mutation(self):
+        project = await self.create("过期项目")
+        target = await self.external_rename(project, "过期候选")
+        candidate = (await self.candidates(project))[0]
+        async with self.sessions() as session:
+            await session.execute(
+                update(ProjectReassociationCandidate)
+                .where(ProjectReassociationCandidate.id == candidate["candidate_id"])
+                .values(expires_at=datetime(2000, 1, 1, tzinfo=UTC))
+            )
+            await session.commit()
+        with self.assertRaises(ProjectRenameBlocked):
+            await self.reassociate(project.id, candidate["candidate_id"])
+        current = await self.project(project.id)
+        self.assertEqual(current.revision, 0)
+        self.assertFalse(path_exists(project.root_path))
+        self.assertTrue(target.is_dir())
+
+    async def test_replaced_candidate_after_selection_is_rejected(self):
+        project = await self.create("替换项目")
+        self.write_note(project)
+        await self.service.refresh_ownership_evidence(project.workspace_id, project.id)
+        target = await self.external_rename(project, "选择后替换")
+        candidate = (await self.candidates(project))[0]
+        await asyncio.to_thread(shutil.rmtree, target)
+        await asyncio.to_thread(target.mkdir)
+        (target / "笔记.md").write_text("合成笔记", encoding="utf-8")
+        with self.assertRaises(ProjectRenameBlocked):
+            await self.reassociate(project.id, candidate["candidate_id"])
+        current = await self.project(project.id)
+        self.assertEqual(current.revision, 0)
+        self.assertEqual(current.directory_name, project.directory_name)
+        self.assertFalse(path_exists(project.root_path))
+        async with self.sessions() as session:
+            stored = await session.get(
+                ProjectReassociationCandidate, candidate["candidate_id"]
+            )
+            self.assertIsNone(stored.consumed_at)
+
+    async def test_bm_offline_keeps_committed_task_and_retry_restores_binding(self):
+        project = await self.create("离线项目")
+        self.write_note(project)
+        await self.service.refresh_ownership_evidence(project.workspace_id, project.id)
+        external = str(uuid4())
+        async with self.sessions() as session:
+            await session.execute(
+                update(Project)
+                .where(Project.id == project.id)
+                .values(memory_project_id=external)
+            )
+            await session.commit()
+        target = await self.external_rename(project, "离线候选")
+        candidate = (await self.candidates(project))[0]
+        request_id = str(uuid4())
+        rows = [(1, external, project.root_path)]
+        with (
+            patch("memora.application.projects.runtime_active", return_value=False),
+            patch(
+                "memora.application.projects.read_project_registry",
+                side_effect=lambda *_: rows,
+            ),
+            patch(
+                "memora.application.projects.update_project_path",
+                new=AsyncMock(),
+            ) as update_path,
+            patch("memora.application.projects.sync_registry", new=AsyncMock()) as sync,
+            self.assertRaises(ProjectRegistryUnavailable),
+        ):
+            await self.reassociate(
+                project.id,
+                candidate["candidate_id"],
+                request_id=request_id,
+            )
+        update_path.assert_not_awaited()
+        sync.assert_not_awaited()
+        task = await self.task(request_id)
+        self.assertEqual(task.stage, "committed")
+        self.assertEqual(task.source_memory_project_id, external)
+        self.assertEqual(task.operation, "reassociate")
+        current = await self.project(project.id)
+        self.assertEqual(current.directory_name, "离线候选")
+        self.assertEqual(current.revision, 1)
+        self.assertIsNone(current.memory_project_id)
+        self.assertFalse(path_exists(project.root_path))
+        self.assertTrue(target.is_dir())
+
+        async def apply_path(url, eid, path):
+            self.assertEqual((url, eid, path), ("http://engine", external, target))
+            rows[0] = (1, external, str(path))
+
+        service = ProjectService(self.sessions, self.root, self.runtime)
+        with (
+            patch("memora.application.projects.runtime_active", return_value=True),
+            patch.object(
+                service,
+                "_runtime_ensure",
+                new=AsyncMock(return_value={"running": True, "url": "http://engine"}),
+            ),
+            patch(
+                "memora.application.projects.read_project_registry",
+                side_effect=lambda *_: rows,
+            ),
+            patch(
+                "memora.application.projects.update_project_path",
+                side_effect=apply_path,
+            ) as moved,
+            patch("memora.application.projects.sync_registry", new=AsyncMock()) as sync,
+            patch.object(
+                service, "resolve_memory_id", new=AsyncMock(return_value=external)
+            ),
+        ):
+            await service.recover()
+        moved.assert_awaited_once()
+        sync.assert_awaited_once()
+        self.assertEqual((await self.task(request_id)).stage, "completed")
+        restored = await self.project(project.id)
+        self.assertEqual(restored.memory_project_id, external)
+        self.assertEqual(restored.directory_name, "离线候选")
+        self.assertFalse((await self.workspace()).sync_pending)
+
+    async def test_missing_bound_directory_refuses_publication_without_mutation(self):
+        project = await self.create("缺失绑定")
+        async with self.sessions() as session:
+            await session.execute(
+                update(Project)
+                .where(Project.id == project.id)
+                .values(memory_project_id="external-missing")
+            )
+            await session.execute(
+                update(Workspace)
+                .where(Workspace.id == self.workspace_id)
+                .values(sync_pending=False)
+            )
+            await session.commit()
+        await asyncio.to_thread(Path(project.root_path).rmdir)
+        with patch(
+            "memora.infrastructure.config.workspace_configs.sync_project_registry",
+            new=AsyncMock(),
+        ) as sync:
+            self.assertFalse(
+                await self.service._publish_all([await self.workspace()], shared=False)
+            )
+            sync.assert_not_awaited()
+        self.assertFalse(path_exists(project.root_path))
+        self.assertTrue((await self.workspace()).sync_pending)
+
+    async def test_unknown_directory_not_exposed_under_existing_agent_grant(self):
+        workspace = await self.workspace()
+        project = await self.service.create(workspace, "共享项目", shared=True)
+        await self.trusted_write(project)
+        agent_request = str(uuid4())
+        await self.service.create(workspace, "观察者", agent_request=agent_request)
+        async with self.sessions() as session:
+            agent = await session.scalar(
+                select(Agent).where(
+                    Agent.workspace_id == self.workspace_id,
+                    Agent.name == "观察者",
+                )
+            )
+        await AgentService(self.sessions, self.service).set_member(
+            workspace, project.id, agent.id, "write", 0
+        )
+        target = await self.external_rename(project, "未知共享目录")
+        (target / "注入.md").write_text("未知", encoding="utf-8")
+        self.assertEqual(await self.candidates(project), [])
+        self.assertFalse(path_exists(project.root_path))
+        with self.assertRaises(ProjectStorageMissing):
+            await self.service.project_root(workspace, await self.project(project.id))
+        async with self.sessions() as session:
+            grant = await session.scalar(
+                select(ProjectAgentGrant).where(
+                    ProjectAgentGrant.project_id == project.id,
+                    ProjectAgentGrant.agent_id == agent.id,
+                )
+            )
+        self.assertIsNotNone(grant)
+        self.assertIsNone(grant.revoked_at)
+        self.assertEqual(read_text_file(target / "注入.md"), "未知")
+
+
+class ReassociationApiContractTests(ReassociationBase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.workspace_obj = await self.workspace()
+        self.api_app = FastAPI()
+        self.api_app.include_router(project_api.router)
+        self.api_app.dependency_overrides[project_api.authenticated_user] = lambda: (
+            SimpleNamespace(id=self.owner, email="test@example.com")
+        )
+        self.api_app.state.projects = self.service
+
+    async def api_client(self):
+        return AsyncClient(
+            transport=ASGITransport(app=self.api_app), base_url="http://test"
+        )
+
+    async def test_candidate_list_and_reassociate_contract_forbids_raw_paths(self):
+        project = await self.create("接口项目")
+        target = await self.external_rename(project, "接口候选")
+        patches = (
+            patch.object(project_api, "project_service", new=self.service),
+            patch.object(
+                project_api,
+                "user_workspace",
+                new=AsyncMock(return_value=self.workspace_obj),
+            ),
+        )
+        with patches[0], patches[1]:
+            async with await self.api_client() as client:
+                listed = await client.get(
+                    f"/api/workspace/projects/{project.id}/reassociation-candidates"
+                )
+                self.assertEqual(listed.status_code, 200, listed.text)
+                body = listed.json()
+                self.assertEqual(len(body["candidates"]), 1)
+                candidate = body["candidates"][0]
+                self.assertEqual(candidate["name"], "接口候选")
+                self.assertNotIn(str(self.root), listed.text)
+                self.assertNotIn("root_path", listed.text)
+                self.assertNotIn("path", listed.text)
+                candidate_id = candidate["candidate_id"]
+                raw_path = await client.post(
+                    f"/api/workspace/projects/{project.id}/reassociate",
+                    json={
+                        "candidate_id": candidate_id,
+                        "path": str(target),
+                        "expected_version": 0,
+                        "request_id": str(uuid4()),
+                    },
+                )
+                self.assertEqual(raw_path.status_code, 422)
+                request_id = str(uuid4())
+                payload = {
+                    "candidate_id": candidate_id,
+                    "expected_version": 0,
+                    "request_id": request_id,
+                }
+                response = await client.post(
+                    f"/api/workspace/projects/{project.id}/reassociate",
+                    json=payload,
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                first = response.json()
+                self.assertEqual(first["id"], project.id)
+                self.assertEqual(first["revision"], 1)
+                self.assertNotIn("root_path", first)
+                self.assertNotIn("path", first)
+                replay = await client.post(
+                    f"/api/workspace/projects/{project.id}/reassociate",
+                    json=payload,
+                )
+                self.assertEqual(replay.status_code, 200, replay.text)
+                self.assertEqual(replay.json(), first)
+
+
+class OwnershipEvidenceHookTests(ReassociationBase):
+    async def evidence(self, project_id):
+        from memora.infrastructure.db.models import ProjectOwnershipEvidence
+
+        async with self.sessions() as session:
+            return await session.get(
+                ProjectOwnershipEvidence, (self.workspace_id, project_id)
+            )
+
+    async def test_initial_and_human_note_writes_capture_evidence_but_reads_do_not(
+        self,
+    ):
+        from contextlib import asynccontextmanager
+
+        from memora.api import notes as note_api
+        from memora.api.dependencies import ProjectAccess
+        from memora.schemas import NoteWrite
+
+        workspace = await self.workspace()
+        project = await self.create("人工项目")
+        root = Path(project.root_path)
+        initial = await self.evidence(project.id)
+        self.assertIsNotNone(initial)
+        self.assertEqual(initial.directory_name, project.directory_name)
+        self.assertEqual(initial.manifest, directory_manifest(root))
+
+        @asynccontextmanager
+        async def access(user, project_id, action):
+            async with self.service.project_gate(project.id):
+                yield ProjectAccess(workspace, await self.project(project.id), root)
+
+        user = SimpleNamespace(id=self.owner, email="test@example.com")
+        with (
+            patch.object(note_api, "project_access", access),
+            patch.object(note_api, "projects", self.service),
+            patch.object(note_api, "DATA_ROOT", self.root),
+        ):
+            created = await note_api.create_note(
+                NoteWrite(content="由可信入口创建"), "笔记.md", user, project.id
+            )
+            saved = await self.evidence(project.id)
+            self.assertEqual(saved.manifest, directory_manifest(root))
+            self.assertIn("笔记.md", saved.manifest)
+
+            (root / "外部写入.md").write_text("外部内容", encoding="utf-8")
+            before_read = (await self.evidence(project.id)).manifest
+            read = await note_api.read_note("笔记.md", user, project.id)
+            self.assertEqual(read["content"], "由可信入口创建")
+            self.assertEqual((await self.evidence(project.id)).manifest, before_read)
+
+            updated = await note_api.update_note(
+                "笔记.md",
+                NoteWrite(
+                    content="通过可信入口更新", expected_sha256=created["sha256"]
+                ),
+                user,
+                project.id,
+            )
+            self.assertTrue(updated)
+            self.assertEqual(read_text_file(root / "笔记.md"), "通过可信入口更新")
+            after_update = await self.evidence(project.id)
+            self.assertEqual(after_update.manifest, directory_manifest(root))
+            self.assertIn("外部写入.md", after_update.manifest)
+
+        target = await self.external_rename(project, "含证据改名")
+        listed = await self.candidates(project)
+        self.assertEqual([item["name"] for item in listed], [target.name])
+
+    async def test_ownership_evidence_refresh_rejects_other_workspace(self):
+        project = await self.create("证据隔离")
+        before = (await self.evidence(project.id)).manifest
+        (Path(project.root_path) / "外部新增.md").write_text(
+            "合成内容", encoding="utf-8"
+        )
+        self.assertFalse(
+            await self.service.refresh_ownership_evidence(str(uuid4()), project.id)
+        )
+        self.assertEqual((await self.evidence(project.id)).manifest, before)
+        self.assertTrue(
+            await self.service.refresh_ownership_evidence(
+                project.workspace_id, project.id
+            )
+        )
+        self.assertNotEqual((await self.evidence(project.id)).manifest, before)
+
+    async def test_agent_writes_refresh_evidence_and_agent_reads_do_not(self):
+        from memora.application.agent_memory import AgentMemory
+
+        workspace = await self.workspace()
+        project = await self.service.create(
+            workspace, "助手", agent_request=str(uuid4())
+        )
+        root = Path(project.root_path)
+        agents = AgentService(self.sessions, self.service)
+        credential = await agents.manage(workspace, project.owner_agent_id, "issue")
+        actor = await agents.authenticate(credential["token"])
+        memory = AgentMemory(agents, actor)
+        self.assertEqual(
+            (await self.evidence(project.id)).manifest, directory_manifest(root)
+        )
+
+        created = await memory.create(project.id, "agent.md", "Agent 初始")
+        self.assertEqual(
+            (await self.evidence(project.id)).manifest, directory_manifest(root)
+        )
+        (root / "外部.md").write_text("外部内容", encoding="utf-8")
+        before_read = (await self.evidence(project.id)).manifest
+        self.assertEqual(
+            await memory.read(project.id, "agent.md"),
+            {
+                **created,
+                "content": "Agent 初始",
+            },
+        )
+        self.assertEqual((await self.evidence(project.id)).manifest, before_read)
+
+        updated = await memory.update(
+            project.id, "agent.md", "Agent 更新", created["sha256"]
+        )
+        self.assertEqual(
+            (await self.evidence(project.id)).manifest, directory_manifest(root)
+        )
+        self.assertIn("外部.md", (await self.evidence(project.id)).manifest)
+        await memory.delete(project.id, "agent.md", updated["sha256"])
+        after_delete = await self.evidence(project.id)
+        self.assertEqual(after_delete.manifest, directory_manifest(root))
+        self.assertNotIn("agent.md", after_delete.manifest)
+
+        target = await self.external_rename(project, "Agent 改名")
+        listed = await self.candidates(project)
+        self.assertEqual([item["name"] for item in listed], [target.name])
+
+
+class OwnershipQuarantineTests(ReassociationBase):
+    async def test_replaced_directory_is_quarantined_and_never_retrusted(self):
+        workspace = await self.workspace()
+        project = await self.create("替换目录")
+        await self.trusted_write(project)
+        root = Path(project.root_path)
+        before = (await self.evidence(project.id)).manifest
+        await asyncio.to_thread(shutil.rmtree, root)
+        await asyncio.to_thread(root.mkdir)
+        marker = root / "替身.md"
+        marker.write_text("已被替换", encoding="utf-8")
+        with patch(
+            "memora.application.projects.directory_root_identity",
+            return_value=(999999, 999999),
+        ):
+            body, text = await self.storage_view(workspace)
+            entry = next(item for item in body["projects"] if item["id"] == project.id)
+            self.assertEqual(entry["directory_status"], "conflict")
+            self.assertIn("隔离", entry["hint"])
+            self.assertNotIn(str(self.root), text)
+            evidence = await self.evidence(project.id)
+            self.assertIsNotNone(evidence.quarantined_at)
+            self.assertEqual(evidence.quarantine_reason, "directory_replaced")
+            self.assertEqual(evidence.manifest, before)
+            with self.assertRaises(ProjectQuarantined):
+                await self.service.project_root(
+                    workspace, await self.project(project.id)
+                )
+            self.assertFalse(
+                await self.service.refresh_ownership_evidence(workspace.id, project.id)
+            )
+            unchanged = await self.evidence(project.id)
+            self.assertEqual(unchanged.manifest, before)
+            self.assertEqual(unchanged.quarantined_at, evidence.quarantined_at)
+            user = SimpleNamespace(id=self.owner, email="test@example.com")
+            with (
+                patch("memora.api.dependencies.projects", self.service),
+                patch(
+                    "memora.api.dependencies.user_workspace",
+                    new=AsyncMock(return_value=workspace),
+                ),
+                self.assertRaises(HTTPException) as caught,
+            ):
+                async with project_access(user, project.id, Action.WRITE):
+                    self.fail("quarantined directory must not grant human access")
+        self.assertEqual(caught.exception.status_code, 409)
+        self.assertIn("quarantined", caught.exception.detail.lower())
+        self.assertEqual(marker.read_text(encoding="utf-8"), "已被替换")
+        self.assertEqual(
+            await asyncio.to_thread(lambda: list(root.iterdir())), [marker]
+        )
+
+    async def test_agent_write_cannot_retrust_replaced_directory(self):
+        from memora.application.agent_memory import AgentMemory
+
+        workspace = await self.workspace()
+        project = await self.service.create(
+            workspace, "隔离助手", agent_request=str(uuid4())
+        )
+        await self.trusted_write(project)
+        root = Path(project.root_path)
+        before = (await self.evidence(project.id)).manifest
+        await asyncio.to_thread(shutil.rmtree, root)
+        await asyncio.to_thread(root.mkdir)
+        marker = root / "替身.md"
+        marker.write_text("替换内容", encoding="utf-8")
+        agents = AgentService(self.sessions, self.service)
+        credential = await agents.manage(workspace, project.owner_agent_id, "issue")
+        actor = await agents.authenticate(credential["token"])
+        memory = AgentMemory(agents, actor)
+        with patch(
+            "memora.application.projects.directory_root_identity",
+            return_value=(888888, 888888),
+        ):
+            with self.assertRaises(ProjectQuarantined):
+                await memory.create(project.id, "agent.md", "不应写入")
+            self.assertFalse((root / "agent.md").exists())
+            self.assertEqual(marker.read_text(encoding="utf-8"), "替换内容")
+            evidence = await self.evidence(project.id)
+            self.assertIsNotNone(evidence.quarantined_at)
+            self.assertEqual(evidence.manifest, before)
+            self.assertFalse(
+                await self.service.refresh_ownership_evidence(workspace.id, project.id)
+            )
+
+
+class IndexCheckpointTests(ReassociationBase):
+    @staticmethod
+    def status_for(
+        manifest,
+        *,
+        phase="idle",
+        last_indexed_at="2026-01-01T00:00:00+00:00",
+        stage_phase="idle",
+        stage_pending=0,
+    ):
+        files = json.loads(manifest)["files"]
+        observed = {
+            item["path"]: {"checksum": item["sha256"], "size": item["size"]}
+            for item in files
+        }
+        count = len(observed)
+        return {
+            "total_files": count,
+            "files_on_disk": count,
+            "phase": phase,
+            "last_indexed_at": last_indexed_at,
+            "stages": {
+                name: {"phase": stage_phase, "pending": stage_pending}
+                for name in ("files", "relations", "embeddings")
+            },
+            "observed_files": observed,
+        }
+
+    async def test_checkpoint_predicate_requires_exact_idle_snapshot(self):
+        project = await self.create("检查点项目")
+        self.write_note(project, "笔记.md", "检查点")
+        manifest = directory_manifest(Path(project.root_path))
+        predicate = ProjectService._index_checkpoint_matches
+        self.assertTrue(
+            predicate(self.status_for(manifest), manifest),
+            "idle status matching the manifest must be accepted",
+        )
+        self.assertFalse(
+            predicate(self.status_for(manifest, phase="pending"), manifest)
+        )
+        self.assertFalse(
+            predicate(self.status_for(manifest, last_indexed_at=None), manifest)
+        )
+        self.assertFalse(
+            predicate(self.status_for(manifest, stage_phase="pending"), manifest)
+        )
+        self.assertFalse(
+            predicate(self.status_for(manifest, stage_pending=1), manifest)
+        )
+        checksum = self.status_for(manifest)
+        path = next(iter(checksum["observed_files"]))
+        checksum["observed_files"][path]["checksum"] = "0" * 64
+        self.assertFalse(predicate(checksum, manifest))
+        extra = self.status_for(manifest)
+        extra["observed_files"]["未知.md"] = {"checksum": "a" * 64, "size": 1}
+        extra["total_files"] = len(extra["observed_files"])
+        extra["files_on_disk"] = extra["total_files"]
+        self.assertFalse(predicate(extra, manifest))
+        mismatch = self.status_for(manifest)
+        mismatch["files_on_disk"] += 1
+        self.assertFalse(predicate(mismatch, manifest))
+        never_with_files = self.status_for(
+            manifest, phase="never_indexed", last_indexed_at=None
+        )
+        self.assertFalse(predicate(never_with_files, manifest))
+
+        empty_root = self.root / "空清单"
+        empty_root.mkdir()
+        empty_manifest = directory_manifest(empty_root)
+        self.assertEqual(json.loads(empty_manifest)["files"], [])
+        self.assertTrue(
+            predicate(
+                self.status_for(
+                    empty_manifest, phase="never_indexed", last_indexed_at=None
+                ),
+                empty_manifest,
+            )
+        )
+        # An idle pass over an empty manifest is also a valid checkpoint even
+        # though there is nothing to observe.
+        self.assertTrue(predicate(self.status_for(empty_manifest), empty_manifest))
+
+    async def test_bm_metadata_rewrite_waits_for_verified_index_checkpoint(self):
+        project = await self.create("引擎改写项目")
+        note = self.write_note(project, "笔记.md", "---\ntitle: 原始\n---\n正文")
+        self.assertTrue(
+            await self.service.refresh_ownership_evidence(
+                project.workspace_id, project.id
+            )
+        )
+        old_manifest = (await self.evidence(project.id)).manifest
+        external = str(uuid4())
+        async with self.sessions() as session:
+            await session.execute(
+                update(Project)
+                .where(Project.id == project.id)
+                .values(memory_project_id=external)
+            )
+            await session.commit()
+        note.write_text(
+            "---\ntitle: 原始\npermalink: rewritten\n---\n正文",
+            encoding="utf-8",
+        )
+        new_manifest = directory_manifest(Path(project.root_path))
+        self.assertNotEqual(old_manifest, new_manifest)
+        rows = [(1, external, project.root_path)]
+        stale = self.status_for(old_manifest)
+        with (
+            patch(
+                "memora.application.projects.running_runtime_url",
+                return_value="http://engine",
+            ),
+            patch(
+                "memora.application.projects.read_project_registry",
+                side_effect=lambda *_: rows,
+            ),
+            patch(
+                "memora.application.projects.project_index_status",
+                new=AsyncMock(return_value=stale),
+            ),
+        ):
+            for _ in range(2):
+                self.assertFalse(
+                    await self.service.refresh_ownership_evidence(
+                        project.workspace_id, project.id
+                    )
+                )
+                current = await self.evidence(project.id)
+                self.assertEqual(current.manifest, old_manifest)
+                self.assertIsNotNone(current.pending_checkpoint_at)
+        with (
+            patch(
+                "memora.application.projects.running_runtime_url",
+                return_value="http://engine",
+            ),
+            patch(
+                "memora.application.projects.read_project_registry",
+                side_effect=lambda *_: rows,
+            ),
+            patch(
+                "memora.application.projects.project_index_status",
+                new=AsyncMock(
+                    return_value=self.status_for(new_manifest, phase="pending")
+                ),
+            ),
+        ):
+            self.assertFalse(
+                await self.service.finalize_ownership_checkpoint(
+                    project.workspace_id, project.id
+                )
+            )
+            self.assertEqual((await self.evidence(project.id)).manifest, old_manifest)
+        with (
+            patch(
+                "memora.application.projects.running_runtime_url",
+                return_value="http://engine",
+            ),
+            patch(
+                "memora.application.projects.read_project_registry",
+                side_effect=lambda *_: rows,
+            ),
+            patch(
+                "memora.application.projects.project_index_status",
+                new=AsyncMock(return_value=self.status_for(new_manifest)),
+            ),
+        ):
+            await self.service.finalize_pending_checkpoints()
+        finalized = await self.evidence(project.id)
+        self.assertEqual(finalized.manifest, new_manifest)
+        self.assertIsNone(finalized.pending_checkpoint_at)
+        target = await self.external_rename(project, "改写后候选")
+        listed = await self.candidates(project)
+        self.assertEqual([item["name"] for item in listed], [target.name])
+
+    async def test_offline_created_project_first_index_rewrite_becomes_candidate(self):
+        # P1-1: a project created while the engine was offline records evidence
+        # at creation with no deferred checkpoint. Basic Memory's first index
+        # pass later rewrites Markdown metadata in place. The background
+        # reconciler must notice that same-file-set rewrite and, once the index
+        # is idle, adopt it -- otherwise the stale evidence yields zero
+        # candidates after an external rename.
+        project = await self.create("离线创建项目")
+        note = self.write_note(project, "笔记.md", "---\ntitle: 原始\n---\n正文")
+        self.assertTrue(
+            await self.service.refresh_ownership_evidence(
+                project.workspace_id, project.id
+            )
+        )
+        snapshot = await self.evidence(project.id)
+        self.assertIsNone(snapshot.pending_checkpoint_at)
+        old_manifest = snapshot.manifest
+        external = str(uuid4())
+        async with self.sessions() as session:
+            await session.execute(
+                update(Project)
+                .where(Project.id == project.id)
+                .values(memory_project_id=external)
+            )
+            await session.commit()
+        # First index rewrites the front matter but keeps the same file set.
+        note.write_text(
+            "---\ntitle: 原始\npermalink: rewritten\n---\n正文", encoding="utf-8"
+        )
+        new_manifest = directory_manifest(Path(project.root_path))
+        self.assertNotEqual(old_manifest, new_manifest)
+        rows = [(1, external, project.root_path)]
+        with (
+            patch(
+                "memora.application.projects.running_runtime_url",
+                return_value="http://engine",
+            ),
+            patch(
+                "memora.application.projects.read_project_registry",
+                side_effect=lambda *_: list(rows),
+            ),
+            patch(
+                "memora.application.projects.project_index_status",
+                new=AsyncMock(return_value=self.status_for(new_manifest)),
+            ),
+        ):
+            # The reconciler opens a deferred checkpoint without adopting yet.
+            await self.service.reconcile_ownership_evidence()
+            deferred = await self.evidence(project.id)
+            self.assertEqual(deferred.manifest, old_manifest)
+            self.assertIsNotNone(deferred.pending_checkpoint_at)
+            # Only the idle-index verification adopts the rewritten snapshot.
+            await self.service.finalize_pending_checkpoints()
+        finalized = await self.evidence(project.id)
+        self.assertEqual(finalized.manifest, new_manifest)
+        self.assertIsNone(finalized.pending_checkpoint_at)
+        target = await self.external_rename(project, "首索引候选")
+        listed = await self.candidates(project)
+        self.assertEqual([item["name"] for item in listed], [target.name])
+
+    async def test_offline_engine_never_adopts_deferred_snapshot(self):
+        # P1-3 (A): once a checkpoint is deferred, a stopped engine must never
+        # finalize it. Offline is not proof that the index is idle over this
+        # snapshot, so a deferred rewrite stays pending rather than being
+        # promoted to trusted evidence.
+        from memora.infrastructure.db.models import ProjectOwnershipEvidence
+
+        project = await self.create("离线定稿项目")
+        note = self.write_note(project, "笔记.md", "---\ntitle: 原始\n---\n正文")
+        self.assertTrue(
+            await self.service.refresh_ownership_evidence(
+                project.workspace_id, project.id
+            )
+        )
+        old_manifest = (await self.evidence(project.id)).manifest
+        note.write_text(
+            "---\ntitle: 原始\npermalink: rewritten\n---\n正文", encoding="utf-8"
+        )
+        async with self.sessions() as session:
+            row = await session.get(
+                ProjectOwnershipEvidence, (self.workspace_id, project.id)
+            )
+            row.pending_checkpoint_at = datetime.now(UTC)
+            await session.commit()
+        with patch(
+            "memora.application.projects.running_runtime_url", return_value=None
+        ):
+            self.assertFalse(
+                await self.service.finalize_ownership_checkpoint(
+                    project.workspace_id, project.id
+                )
+            )
+        unchanged = await self.evidence(project.id)
+        self.assertEqual(unchanged.manifest, old_manifest)
+        self.assertIsNotNone(unchanged.pending_checkpoint_at)
+
+    async def test_checkpoint_rejects_manifest_file_absent_from_observed(self):
+        # P1-3 (B): the observed snapshot must be exactly the recorded file set.
+        # A manifest that records a file the engine never reported means the
+        # evidence holds content the directory no longer contains, so it cannot
+        # be adopted.
+        project = await self.create("缺观测文件项目")
+        self.write_note(project, "a.md", "A")
+        self.write_note(project, "b.md", "B")
+        manifest = directory_manifest(Path(project.root_path))
+        self.assertEqual(len(json.loads(manifest)["files"]), 2)
+        status = self.status_for(manifest)
+        dropped = next(iter(status["observed_files"]))
+        del status["observed_files"][dropped]
+        status["total_files"] = len(status["observed_files"])
+        status["files_on_disk"] = status["total_files"]
+        self.assertFalse(ProjectService._index_checkpoint_matches(status, manifest))
+
+    async def test_added_file_while_stopped_is_not_folded_into_evidence(self):
+        # P1-3 negative: an unknown file appearing while the engine was stopped
+        # was never captured at a trusted checkpoint. The reconciler must not
+        # fold it into the trusted evidence, even when the engine later reports
+        # a fully idle index over that changed directory.
+        project = await self.create("停引擎加文件项目")
+        self.write_note(project, "笔记.md", "合成笔记")
+        self.assertTrue(
+            await self.service.refresh_ownership_evidence(
+                project.workspace_id, project.id
+            )
+        )
+        old_manifest = (await self.evidence(project.id)).manifest
+        external = str(uuid4())
+        async with self.sessions() as session:
+            await session.execute(
+                update(Project)
+                .where(Project.id == project.id)
+                .values(memory_project_id=external)
+            )
+            await session.commit()
+        self.write_note(project, "未知.md", "未知内容")
+        changed_manifest = directory_manifest(Path(project.root_path))
+        self.assertNotEqual(old_manifest, changed_manifest)
+        rows = [(1, external, project.root_path)]
+        with (
+            patch(
+                "memora.application.projects.running_runtime_url",
+                return_value="http://engine",
+            ),
+            patch(
+                "memora.application.projects.read_project_registry",
+                side_effect=lambda *_: list(rows),
+            ),
+            patch(
+                "memora.application.projects.project_index_status",
+                new=AsyncMock(return_value=self.status_for(changed_manifest)),
+            ),
+        ):
+            await self.service.reconcile_ownership_evidence()
+            await self.service.finalize_pending_checkpoints()
+        current = await self.evidence(project.id)
+        self.assertEqual(current.manifest, old_manifest)
+        self.assertIsNone(current.pending_checkpoint_at)
+
+
+class EngineStartGateTests(ReassociationBase):
+    async def test_engine_start_refuses_when_another_registered_path_is_missing(self):
+        # P1-2: two registered projects are externally renamed at once. While
+        # reassociating one, publication keeps the other's entry at its now
+        # missing path to preserve its upstream UUID -- but the engine must not
+        # start, or Basic Memory would recreate that directory from scratch.
+        from memora.api import dependencies as dependency_module
+
+        first = await self.create("甲项目")
+        await self.trusted_write(first)
+        second = await self.create("乙项目")
+        await self.trusted_write(second)
+        first_target = await self.external_rename(first, "甲候选")
+        second_target = await self.external_rename(second, "乙候选")
+        first = await self.project(first.id)
+        second = await self.project(second.id)
+        workspace = await self.workspace()
+        # Match the storage the engine mode actually starts from (shared vs
+        # per-user), so the test exercises whichever config holds the registry.
+        storage = self.service.storage(workspace)
+        # The registry still points at the missing original directories.
+        self.assertIn(registry_key(first.root_path), await self.config_paths())
+        self.assertIn(registry_key(second.root_path), await self.config_paths())
+        self.assertFalse(path_exists(first.root_path))
+        self.assertFalse(path_exists(second.root_path))
+        with (
+            patch.object(dependency_module, "projects", new=self.service),
+            self.service.publication_scope({first.id}),
+            self.assertLogs("memora.application.projects", level="WARNING") as logs,
+        ):
+            # Publication preserves both entries but refuses to hand the start
+            # gate a missing registered path.
+            self.assertFalse(await dependency_module.publish_before_start(storage))
+        joined_logs = "\n".join(logs.output)
+        self.assertIn("missing", joined_logs)
+        self.assertNotIn(first.root_path, joined_logs)
+        self.assertNotIn(second.root_path, joined_logs)
+        self.assertNotIn(str(self.root), joined_logs)
+        self.assertTrue(first.id in joined_logs or second.id in joined_logs)
+        # The two entries are preserved at their missing paths -- that is
+        # exactly what the start gate refuses. Their presence proves the
+        # refusal comes from the registered project paths, not from a synthetic
+        # placeholder that Basic Memory would seed on its own.
+        preserved_paths = await self.config_paths()
+        self.assertIn(registry_key(first.root_path), preserved_paths)
+        self.assertIn(registry_key(second.root_path), preserved_paths)
+        self.assertNotIn(registry_key(str(storage.placeholder_dir)), preserved_paths)
+        # The engine never spawned: neither missing directory was recreated and
+        # the reassociation targets still hold the original content.
+        self.assertFalse(path_exists(first.root_path))
+        self.assertFalse(path_exists(second.root_path))
+        self.assertEqual(read_text_file(first_target / "笔记.md"), "合成笔记")
+        self.assertEqual(read_text_file(second_target / "笔记.md"), "合成笔记")
+
+    async def test_engine_start_safe_rejects_symlinked_registered_path(self):
+        # A registered project path replaced by a symlink is just as unsafe to
+        # start over: Basic Memory would follow it and write outside the
+        # workspace. The start gate must refuse.
+        project = await self.create("链接项目")
+        await self.trusted_write(project)
+        project = await self.project(project.id)
+        workspace = await self.workspace()
+        storage = self.service.storage(workspace)
+        original = Path(project.root_path)
+        moved = original.with_name("链接真身")
+        await asyncio.to_thread(os.rename, original, moved)
+        try:
+            await asyncio.to_thread(
+                os.symlink, moved, original, target_is_directory=True
+            )
+        except (OSError, NotImplementedError):
+            self.skipTest("当前平台不支持创建符号链接")
+        self.assertTrue(await asyncio.to_thread(original.is_symlink))
+        with self.assertLogs("memora.application.projects", level="WARNING") as logs:
+            self.assertFalse(await self.service.engine_start_safe(storage))
+        joined_logs = "\n".join(logs.output)
+        self.assertIn(project.id, joined_logs)
+        self.assertIn("symlink", joined_logs)
+        self.assertNotIn(str(original), joined_logs)
+        self.assertNotIn(str(moved), joined_logs)
+        self.assertNotIn(str(self.root), joined_logs)
+
+    async def test_engine_start_safe_symlink_refusal_omits_absolute_path(self):
+        # Verify the symlink refusal and log sanitization path even on hosts
+        # where creating real symlinks requires elevated privileges.
+        project = await self.create("链接脱敏")
+        await self.trusted_write(project)
+        project = await self.project(project.id)
+        workspace = await self.workspace()
+        storage = self.service.storage(workspace)
+        original = Path(project.root_path)
+        target_key = registry_key(str(original))
+        real_is_symlink = Path.is_symlink
+
+        def fake_is_symlink(path: Path) -> bool:
+            try:
+                if registry_key(str(path)) == target_key:
+                    return True
+            except (OSError, RuntimeError):
+                pass
+            return real_is_symlink(path)
+
+        with (
+            patch.object(
+                Path, "is_symlink", autospec=True, side_effect=fake_is_symlink
+            ),
+            self.assertLogs("memora.application.projects", level="WARNING") as logs,
+        ):
+            self.assertFalse(await self.service.engine_start_safe(storage))
+        joined_logs = "\n".join(logs.output)
+        self.assertIn(project.id, joined_logs)
+        self.assertIn("symlink", joined_logs)
+        self.assertNotIn(str(original), joined_logs)
+        self.assertNotIn(str(self.root), joined_logs)
+        self.assertNotIn(project.name, joined_logs)
+
+    async def test_indexed_search_logs_sanitized_reason_on_registry_mismatch(self):
+        from memora.application.search import indexed_search
+
+        project = await self.create("检索诊断")
+        await self.trusted_write(project)
+        workspace = await self.workspace()
+        expected = str(uuid4())
+        async with self.sessions() as session:
+            await session.execute(
+                update(Project)
+                .where(Project.id == project.id)
+                .values(memory_project_id=expected)
+            )
+            await session.commit()
+        project = await self.project(project.id)
+        with (
+            patch(
+                "memora.application.search.resolve_project_bindings",
+                new=AsyncMock(
+                    return_value={Path(project.root_path): (str(uuid4()), 7)}
+                ),
+            ),
+            self.assertLogs("memora.application.search", level="WARNING") as logs,
+            self.assertRaises(ProjectRegistryUnavailable),
+        ):
+            await indexed_search(
+                self.service,
+                workspace,
+                [project],
+                "secretquery",
+                "indexed",
+                scoped=True,
+            )
+        joined_logs = "\n".join(logs.output)
+        self.assertIn(project.id, joined_logs)
+        self.assertIn("binding_mismatch", joined_logs)
+        self.assertNotIn(project.root_path, joined_logs)
+        self.assertNotIn("secretquery", joined_logs)
+
+    async def test_uncoordinated_start_defers_for_pending_bound_task_without_rewriting_config(
+        self,
+    ):
+        from memora.api import dependencies as dependency_module
+        from memora.application.indexing import IndexService
+        from memora.domain.projects import directory_key
+        from memora.infrastructure.project_storage import SharedEngineStorage
+
+        first = await self.create("待恢复甲")
+        await self.trusted_write(first)
+        second = await self.create("已完成乙")
+        await self.trusted_write(second)
+        external_first = str(uuid4())
+        async with self.sessions() as session:
+            await session.execute(
+                update(Project)
+                .where(Project.id == first.id)
+                .values(memory_project_id=external_first)
+            )
+            await session.commit()
+        first = await self.project(first.id)
+        second = await self.project(second.id)
+        target_first = await self.external_rename(first, "甲新目录")
+        workspace = await self.workspace()
+        user_storage = self.service.user_storage(workspace)
+        shared_storage = SharedEngineStorage.for_root(self.root)
+        # Seed a committed reassociation task for `first` carrying its original UUID.
+        manifest = directory_manifest(target_first)
+        async with self.sessions() as session:
+            await session.execute(
+                update(Project)
+                .where(Project.id == first.id)
+                .values(
+                    directory_name=target_first.name,
+                    directory_key=directory_key(target_first.name),
+                    root_path=str(target_first),
+                    memory_project_id=None,
+                    revision=1,
+                )
+            )
+            session.add(
+                ProjectRenameTask(
+                    workspace_id=workspace.id,
+                    project_id=first.id,
+                    request_id=str(uuid4()),
+                    operation="reassociate",
+                    source_name=first.name,
+                    target_name=first.name,
+                    source_directory=first.directory_name or "",
+                    target_directory=target_first.name,
+                    source_memory_project_id=external_first,
+                    move_directory=False,
+                    expected_revision=0,
+                    applied_revision=1,
+                    stage="committed",
+                    manifest=manifest,
+                )
+            )
+            await session.commit()
+        before_paths = await self.config_paths(workspace)
+        self.assertIn(registry_key(first.root_path), before_paths)
+        self.assertIn(registry_key(second.root_path), before_paths)
+
+        with (
+            patch.object(dependency_module, "projects", new=self.service),
+            patch.object(self.service, "_publish_all", new=AsyncMock()) as publish_all,
+        ):
+            # Both user and shared uncoordinated starts defer BEFORE rewriting config.
+            self.assertFalse(await dependency_module.publish_before_start(user_storage))
+            self.assertFalse(
+                await dependency_module.publish_before_start(shared_storage)
+            )
+            publish_all.assert_not_awaited()
+
+        # Config still holds the exact pre-check entries (no premature pruning).
+        self.assertEqual(await self.config_paths(workspace), before_paths)
+
+        # Direct _publish_all without include scope also preserves the bound entry
+        # when its recorded directory is still safe (missing or matching identity).
+        from memora.infrastructure.runtime.layout import shared_engine
+
+        with self.assertLogs("memora.application.projects", level="WARNING") as logs:
+            self.assertTrue(
+                await self.service._publish_all([workspace], shared=shared_engine())
+            )
+            # Emit one benign warning so assertLogs never fails on the clean happy path.
+            import logging
+
+            logging.getLogger("memora.application.projects").warning("check")
+        self.assertNotIn("暂不登记到引擎", "\n".join(logs.output))
+        self.assertIn(registry_key(first.root_path), await self.config_paths(workspace))
+
+        # Coordinated publication scope is still permitted to proceed.
+        with (
+            patch.object(dependency_module, "projects", new=self.service),
+            self.service.publication_scope({first.id}),
+        ):
+            self.assertTrue(await dependency_module.publish_before_start(user_storage))
+
+        # Background retry tick defers shared engine startup while bound task is pending.
+        index = IndexService.__new__(IndexService)
+        index.root = self.root
+        index.projects = self.service
+        with (
+            patch("memora.application.indexing.shared_engine", return_value=True),
+            patch(
+                "memora.application.indexing.manager.runtime_active",
+                return_value=False,
+            ),
+            patch(
+                "memora.application.indexing.manager.index_claimed",
+                return_value=False,
+            ),
+            patch(
+                "memora.application.indexing.manager.ensure_api_server",
+                new=AsyncMock(),
+            ) as ensure_server,
+            patch.object(self.service, "reconcile_ownership_evidence", new=AsyncMock()),
+            patch.object(self.service, "finalize_pending_checkpoints", new=AsyncMock()),
+            patch.object(self.service, "sync_active", new=AsyncMock()),
+        ):
+            await index._retry_registry_once()
+            ensure_server.assert_not_awaited()
+
+            # Once the task completes, the next background cycle may start normally.
+            async with self.sessions() as session:
+                await session.execute(
+                    update(ProjectRenameTask)
+                    .where(ProjectRenameTask.project_id == first.id)
+                    .values(stage="completed")
+                )
+                await session.commit()
+            await index._retry_registry_once()
+            ensure_server.assert_awaited_once()
+
+    async def test_blocked_binding_no_longer_gates_engine_start_or_peer_sync(self):
+        # A blocked relocation task can never auto-recover, so it must not hold
+        # the shared engine's start gate shut, nor veto an unrelated workspace's
+        # ordinary sync. Its own upstream UUID protection must still apply while
+        # a recoverable (committed) task is pending.
+        from memora.api import dependencies as dependency_module
+        from memora.infrastructure.project_storage import SharedEngineStorage
+
+        blocked = await self.create("阻塞甲")
+        await self.trusted_write(blocked)
+        external = str(uuid4())
+        async with self.sessions() as session:
+            await session.execute(
+                update(Project)
+                .where(Project.id == blocked.id)
+                .values(memory_project_id=external)
+            )
+            session.add(
+                ProjectRenameTask(
+                    workspace_id=self.workspace_id,
+                    project_id=blocked.id,
+                    request_id=str(uuid4()),
+                    operation="reassociate",
+                    source_name=blocked.name,
+                    target_name=blocked.name,
+                    source_directory=blocked.directory_name or "",
+                    target_directory=blocked.directory_name or "",
+                    source_memory_project_id=external,
+                    move_directory=False,
+                    expected_revision=0,
+                    applied_revision=blocked.revision,
+                    stage="blocked",
+                )
+            )
+            await session.commit()
+        storage = SharedEngineStorage.for_root(self.root)
+
+        # A still-recoverable bound task must keep gating startup so Basic Memory
+        # never rewrites the registry while a UUID is mid-recovery.
+        async with self.sessions() as session:
+            await session.execute(
+                update(ProjectRenameTask)
+                .where(ProjectRenameTask.project_id == blocked.id)
+                .values(stage="committed")
+            )
+            await session.commit()
+        self.assertTrue(await self.service.has_pending_relocation_bindings(storage))
+        with (
+            patch.object(dependency_module, "projects", new=self.service),
+            patch.object(self.service, "_publish_all", new=AsyncMock()) as publish_all,
+        ):
+            self.assertFalse(await dependency_module.publish_before_start(storage))
+            publish_all.assert_not_awaited()
+
+        # A blocked bound task is isolated rather than a startup gate: the engine
+        # may start and ordinary publication still proceeds, preserving its entry.
+        async with self.sessions() as session:
+            await session.execute(
+                update(ProjectRenameTask)
+                .where(ProjectRenameTask.project_id == blocked.id)
+                .values(stage="blocked")
+            )
+            await session.commit()
+        self.assertFalse(await self.service.has_pending_relocation_bindings(storage))
+        with (
+            patch.object(dependency_module, "projects", new=self.service),
+            patch.object(
+                self.service, "_publish_all", new=AsyncMock(return_value=True)
+            ) as publish_all,
+        ):
+            self.assertTrue(await dependency_module.publish_before_start(storage))
+            publish_all.assert_awaited_once()
+
+        # In shared mode another workspace's blocked task must not defer a healthy
+        # workspace's ordinary sync, and the blocked project's own workspace still
+        # syncs its other projects instead of stalling on the blocked task.
+        other_owner = str(uuid4())
+        other_workspace = Workspace(
+            id=str(uuid4()),
+            owner_id=other_owner,
+            data_dir=str(self.root / "users" / other_owner),
+        )
+        async with self.sessions.begin() as session:
+            session.add(other_workspace)
+        await self.service.create(other_workspace, "健康乙")
+        with (
+            patch("memora.application.projects.shared_engine", return_value=True),
+            patch.object(
+                self.service, "_synchronize_locked", new=AsyncMock(return_value=True)
+            ) as sync_locked,
+        ):
+            self.assertTrue(await self.service.synchronize(other_workspace))
+            self.assertEqual(sync_locked.await_count, 1)
+            sync_locked.reset_mock()
+            self.assertTrue(await self.service.synchronize(await self.workspace()))
+            self.assertEqual(sync_locked.await_count, 1)
+
+
+class SharedModeIndependenceTests(ReassociationBase):
+    async def _committed_task(self, workspace, project):
+        async with self.sessions() as session:
+            current = await session.scalar(
+                select(Project).where(Project.id == project.id)
+            )
+            task = ProjectRenameTask(
+                workspace_id=workspace.id,
+                project_id=current.id,
+                request_id=str(uuid4()),
+                source_name=current.name,
+                target_name=current.name,
+                source_directory=current.directory_name,
+                target_directory=current.directory_name,
+                move_directory=True,
+                expected_revision=current.revision,
+                stage="committed",
+                manifest=directory_manifest(Path(current.root_path)),
+            )
+            session.add(task)
+            await session.commit()
+        return task
+
+    async def _stage(self, workspace_id, project_id):
+        async with self.sessions() as session:
+            return await session.scalar(
+                select(ProjectRenameTask.stage).where(
+                    ProjectRenameTask.workspace_id == workspace_id,
+                    ProjectRenameTask.project_id == project_id,
+                )
+            )
+
+    async def test_shared_mode_workspace_recovers_its_own_task_despite_peer_pending(
+        self,
+    ):
+        # P1-4: in shared engine mode one owner's unfinished recovery task must
+        # not block another owner from processing its own task. The old guard
+        # (`any(task.workspace_id != workspace.id ...)` over the whole pending
+        # set) returned False for every workspace, freezing all recovery.
+        first = await self.create("甲项目")
+        await self.trusted_write(first)
+        other_owner = str(uuid4())
+        other_workspace = Workspace(
+            id=str(uuid4()),
+            owner_id=other_owner,
+            data_dir=str(self.root / "users" / other_owner),
+            sync_pending=True,
+        )
+        async with self.sessions.begin() as session:
+            session.add(other_workspace)
+        other_project = await self.service.create(other_workspace, "乙项目")
+        await self.trusted_write(other_project)
+        await self._committed_task(await self.workspace(), first)
+        await self._committed_task(other_workspace, other_project)
+
+        finished: list[str] = []
+
+        async def finish(workspace, task):
+            finished.append(task.project_id)
+            async with self.sessions() as session:
+                row = await session.scalar(
+                    select(ProjectRenameTask).where(
+                        ProjectRenameTask.workspace_id == workspace.id,
+                        ProjectRenameTask.project_id == task.project_id,
+                    )
+                )
+                row.stage = "completed"
+                await session.commit()
+            return True
+
+        with (
+            patch("memora.application.projects.shared_engine", return_value=True),
+            patch.object(self.service, "_finish_committed_task", side_effect=finish),
+        ):
+            self.assertTrue(await self.service.synchronize(await self.workspace()))
+        # This workspace finished only its own task...
+        self.assertEqual(finished, [first.id])
+        self.assertEqual(await self._stage(self.workspace_id, first.id), "completed")
+        # ...while the other workspace's task is untouched, its registration
+        # preserved for that owner's own recovery pass.
+        self.assertEqual(
+            await self._stage(other_workspace.id, other_project.id), "committed"
+        )
+
+
+class CoordinatedRecoveryTests(ReassociationBase):
+    async def test_multiple_bound_missing_projects_keep_uuids_and_recover_together(
+        self,
+    ):
+        first = await self.create("甲项目")
+        await self.trusted_write(first)
+        second = await self.create("乙项目")
+        await self.trusted_write(second)
+        external_first = str(uuid4())
+        external_second = str(uuid4())
+        async with self.sessions() as session:
+            await session.execute(
+                update(Project)
+                .where(Project.id == first.id)
+                .values(memory_project_id=external_first)
+            )
+            await session.execute(
+                update(Project)
+                .where(Project.id == second.id)
+                .values(memory_project_id=external_second)
+            )
+            await session.commit()
+        first = await self.project(first.id)
+        second = await self.project(second.id)
+        target_first = await self.external_rename(first, "甲候选")
+        target_second = await self.external_rename(second, "乙候选")
+        rows = [
+            (1, external_first, first.root_path),
+            (2, external_second, second.root_path),
+        ]
+        candidates = {}
+        for item in (first, second):
+            listed = await self.candidates(item)
+            self.assertEqual(len(listed), 1)
+            candidates[item.id] = listed[0]["candidate_id"]
+        request_first = str(uuid4())
+        request_second = str(uuid4())
+        with (
+            patch("memora.application.projects.runtime_active", return_value=False),
+            patch(
+                "memora.application.projects.read_project_registry",
+                side_effect=lambda *_: list(rows),
+            ),
+            patch(
+                "memora.application.projects.update_project_path",
+                new=AsyncMock(),
+            ) as update_path,
+            patch("memora.application.projects.sync_registry", new=AsyncMock()),
+        ):
+            for item, request_id in (
+                (first, request_first),
+                (second, request_second),
+            ):
+                with self.assertRaises(ProjectRegistryUnavailable):
+                    await self.reassociate(
+                        item.id, candidates[item.id], request_id=request_id
+                    )
+            update_path.assert_not_awaited()
+        self.assertEqual(
+            (await self.task(request_first)).source_memory_project_id,
+            external_first,
+        )
+        self.assertEqual(
+            (await self.task(request_second)).source_memory_project_id,
+            external_second,
+        )
+        configured = await self.config_paths()
+        self.assertLessEqual(
+            {registry_key(str(target_first)), registry_key(str(target_second))},
+            configured,
+        )
+
+        service = ProjectService(self.sessions, self.root, self.runtime)
+        external_by_project = {
+            first.id: external_first,
+            second.id: external_second,
+        }
+
+        async def apply_path(url, external, path):
+            self.assertEqual(url, "http://engine")
+            for index, (internal, existing, _) in enumerate(rows):
+                if existing == external:
+                    rows[index] = (internal, existing, str(path))
+                    break
+            else:
+                self.fail(f"unknown external ID {external}")
+
+        async def resolve(workspace, item):
+            return external_by_project[item.id]
+
+        with (
+            patch("memora.application.projects.runtime_active", return_value=True),
+            patch.object(
+                service,
+                "_runtime_ensure",
+                new=AsyncMock(return_value={"running": True, "url": "http://engine"}),
+            ),
+            patch(
+                "memora.application.projects.read_project_registry",
+                side_effect=lambda *_: list(rows),
+            ),
+            patch(
+                "memora.application.projects.update_project_path",
+                side_effect=apply_path,
+            ) as update_path,
+            patch("memora.application.projects.sync_registry", new=AsyncMock()) as sync,
+            patch.object(
+                service,
+                "resolve_memory_id",
+                new=AsyncMock(side_effect=resolve),
+            ),
+        ):
+            self.assertTrue(await service.synchronize(await self.workspace()))
+        self.assertEqual(update_path.await_count, 2)
+        self.assertEqual(sync.await_count, 2)
+        for request_id, item, external, target in (
+            (request_first, first, external_first, target_first),
+            (request_second, second, external_second, target_second),
+        ):
+            task = await self.task(request_id)
+            self.assertEqual(task.stage, "completed")
+            self.assertEqual(task.source_memory_project_id, external)
+            restored = await self.project(item.id)
+            self.assertEqual(restored.memory_project_id, external)
+            self.assertEqual(restored.directory_name, target.name)
+            self.assertEqual(Path(restored.root_path), target)
+        self.assertEqual(
+            {item[1]: item[2] for item in rows},
+            {
+                external_first: str(target_first),
+                external_second: str(target_second),
+            },
+        )
+        configured = await self.config_paths()
+        self.assertLessEqual(
+            {registry_key(str(target_first)), registry_key(str(target_second))},
+            configured,
+        )
+        self.assertFalse((await self.workspace()).sync_pending)
+
+
+class NullSourceRecoveryTests(ReassociationBase):
+    async def test_committed_tasks_without_source_binding_recover_and_show_in_storage(
+        self,
+    ):
+        first = await self.create("未绑定甲")
+        await self.trusted_write(first)
+        second = await self.create("未绑定乙")
+        await self.trusted_write(second)
+        target_first = await self.external_rename(first, "未绑定甲候选")
+        target_second = await self.external_rename(second, "未绑定乙候选")
+        first_candidate = (await self.candidates(first))[0]
+        second_candidate = (await self.candidates(second))[0]
+        requests = {}
+        with (
+            patch("memora.application.projects.runtime_active", return_value=False),
+            patch(
+                "memora.infrastructure.config.workspace_configs.sync_project_registry",
+                new=AsyncMock(side_effect=OSError),
+            ),
+        ):
+            for item, candidate in (
+                (first, first_candidate),
+                (second, second_candidate),
+            ):
+                request_id = str(uuid4())
+                requests[item.id] = request_id
+                with self.assertRaises(ProjectRegistryUnavailable):
+                    await self.reassociate(
+                        item.id, candidate["candidate_id"], request_id=request_id
+                    )
+        for item, request_id in (
+            (first, requests[first.id]),
+            (second, requests[second.id]),
+        ):
+            task = await self.task(request_id)
+            self.assertEqual(task.operation, "reassociate")
+            self.assertEqual(task.stage, "committed")
+            self.assertIsNone(task.source_memory_project_id)
+            self.assertEqual(
+                (await self.project(item.id)).directory_name,
+                task.target_directory,
+            )
+        body, text = await self.storage_view()
+        entries = {item["id"]: item for item in body["projects"]}
+        for item in (first, second):
+            entry = entries[item.id]
+            self.assertEqual(
+                entry["task"],
+                {
+                    "operation": "reassociate",
+                    "stage": "committed",
+                    "retryable": True,
+                },
+            )
+        self.assertNotIn(str(self.root), text)
+
+        service = ProjectService(self.sessions, self.root, self.runtime)
+        with patch("memora.application.projects.runtime_active", return_value=False):
+            self.assertTrue(await service.synchronize(await self.workspace()))
+        for item, request_id in (
+            (first, requests[first.id]),
+            (second, requests[second.id]),
+        ):
+            task = await self.task(request_id)
+            self.assertEqual(task.stage, "completed")
+            self.assertEqual(
+                (await self.project(item.id)).directory_name,
+                task.target_directory,
+            )
+        configured = await self.config_paths()
+        self.assertLessEqual(
+            {
+                registry_key(str(target_first)),
+                registry_key(str(target_second)),
+            },
+            configured,
+        )
+        body, _ = await self.storage_view()
+        entries = {item["id"]: item for item in body["projects"]}
+        for item in (first, second):
+            self.assertEqual(entries[item.id]["directory_status"], "ready")
+            self.assertIsNone(entries[item.id]["task"])
+
+
+class CaseOnlyReassociationTests(ReassociationBase):
+    async def test_external_case_only_rename_is_missing_and_recovers_without_path_leak(
+        self,
+    ):
+        from memora.api.dependencies import MISSING_DIRECTORY_HINT
+
+        workspace = await self.workspace()
+        project = await self.create("Reports")
+        await self.trusted_write(project)
+        root = Path(project.root_path)
+        temporary = root.with_name("Reports-external-temp")
+        target = root.with_name("REPORTS")
+        await asyncio.to_thread(os.rename, root, temporary)
+        await asyncio.to_thread(os.rename, temporary, target)
+        storage = self.service.user_storage(workspace)
+        self.assertEqual(
+            await asyncio.to_thread(
+                project_directory_state, storage, project.directory_name
+            ),
+            "missing",
+        )
+        body, text = await self.storage_view(workspace)
+        entry = next(item for item in body["projects"] if item["id"] == project.id)
+        self.assertEqual(entry["directory_status"], "missing")
+        self.assertEqual(entry["hint"], MISSING_DIRECTORY_HINT)
+        self.assertIsNone(entry["task"])
+        self.assertNotIn(str(self.root), text)
+        listed = await self.candidates(project)
+        self.assertEqual([item["name"] for item in listed], ["REPORTS"])
+        updated = await self.reassociate(project.id, listed[0]["candidate_id"])
+        self.assertEqual(updated.name, "Reports")
+        self.assertEqual(updated.directory_name, "REPORTS")
+        self.assertEqual(Path(updated.root_path), target)
+        self.assertEqual(updated.revision, 1)
+        self.assertEqual(read_text_file(target / "笔记.md"), "合成笔记")
+        body, text = await self.storage_view(workspace)
+        entry = next(item for item in body["projects"] if item["id"] == project.id)
+        self.assertEqual(entry["directory_status"], "ready")
+        self.assertIn("REPORTS", entry["path"])
+        self.assertIsNone(entry["task"])
+        self.assertNotIn(str(self.root), text)
 
 
 if __name__ == "__main__":

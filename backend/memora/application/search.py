@@ -1,5 +1,7 @@
 """Search only projects authorized by the caller's identity policy."""
 
+import logging
+
 import httpx
 
 from memora.application.projects import (
@@ -15,6 +17,8 @@ from memora.infrastructure.notes.adapter import (
 )
 from memora.infrastructure.notes.views import resolve_project_bindings
 from memora.infrastructure.runtime.layout import shared_engine
+
+logger = logging.getLogger(__name__)
 
 
 class SemanticUnavailable(Exception):
@@ -36,18 +40,34 @@ async def indexed_search(
 ) -> list[dict[str, str]]:
     storage = registry.storage(workspace)
     history = registry.user_storage(workspace)
+    workspace_id = getattr(workspace, "id", "unknown")
     roots = [await registry.project_root(workspace, p) for p in projects]
     if any(not p.memory_project_id for p in projects):
+        missing = [p.id for p in projects if not p.memory_project_id]
+        logger.warning(
+            "工作区 %s 索引检索被拒绝（missing_memory_id）：%s",
+            workspace_id,
+            ",".join(missing),
+        )
         raise ProjectRegistryUnavailable
     bindings = await resolve_project_bindings(storage, set(roots))
     targets: dict[int, SearchTarget] = {}
     for project, root in zip(projects, roots, strict=True):
         binding = bindings.get(root)
-        if (
-            not binding
-            or binding[0] != project.memory_project_id
-            or binding[1] in targets
-        ):
+        if not binding or binding[0] != project.memory_project_id:
+            logger.warning(
+                "工作区 %s 项目 %s 索引检索被拒绝（%s）",
+                workspace_id,
+                project.id,
+                "binding_missing" if not binding else "binding_mismatch",
+            )
+            raise ProjectRegistryUnavailable
+        if binding[1] in targets:
+            logger.warning(
+                "工作区 %s 项目 %s 索引检索被拒绝（binding_duplicate_internal_id）",
+                workspace_id,
+                project.id,
+            )
             raise ProjectRegistryUnavailable
         targets[binding[1]] = SearchTarget(
             project.id,
@@ -68,6 +88,11 @@ async def indexed_search(
         # The engine answered with results that do not match the authorized
         # project numbering, so the whole request is refused as a mapping
         # problem instead of returning a partial result.
+        logger.warning(
+            "工作区 %s 索引检索被拒绝（search_result_identity_mismatch）：%s",
+            workspace_id,
+            ",".join(p.id for p in projects),
+        )
         raise ProjectRegistryUnavailable from error
     except (
         ProjectRegistryUnavailable,

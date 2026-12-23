@@ -537,6 +537,76 @@ def project_directory_occupied(
     return False
 
 
+def candidate_directories(storage: UserStorage) -> list[str]:
+    """List only real, valid direct child directories, never following links."""
+    root = storage.project_root_dir
+    _check_existing_chain(storage.data_root, root)
+    if not root.exists():
+        return []
+    if _is_link(root) or not root.is_dir():
+        raise StoragePathViolation("项目目录无效")
+    result: list[str] = []
+    try:
+        entries = list(os.scandir(root))
+    except OSError as error:
+        raise StorageConflict("无法扫描项目目录") from error
+    for entry in entries:
+        path = Path(entry.path)
+        try:
+            if _is_link(path) or not entry.is_dir(follow_symlinks=False):
+                continue
+            validate_directory_name(entry.name)
+        except (OSError, ValueError):
+            continue
+        result.append(entry.name)
+    return sorted(result)
+
+
+def candidate_directory_manifest(storage: UserStorage, name: str) -> str | None:
+    """Hash one existed direct child only if it is still the exact safe directory."""
+    try:
+        if project_directory_state(storage, name) != "exists":
+            return None
+        path = storage.project_root(validate_directory_name(name))
+        if path.parent != storage.project_root_dir:
+            return None
+        if _is_link(path) or not path.is_dir():
+            return None
+        return directory_manifest(path)
+    except (OSError, ValueError):
+        return None
+
+
+def manifest_root_identity(manifest: str) -> tuple[int, int] | None:
+    """Return the filesystem identity of the directory proven by a manifest."""
+    try:
+        value = json.loads(manifest)
+        root = value.get("root") if isinstance(value, dict) else None
+        if (
+            isinstance(root, list)
+            and len(root) == 2
+            and all(
+                isinstance(part, int) and not isinstance(part, bool) for part in root
+            )
+        ):
+            return root[0], root[1]
+    except (TypeError, ValueError):
+        return None
+    return None
+
+
+def directory_root_identity(path: Path) -> tuple[int, int] | None:
+    """Return the current identity of a directory without following links."""
+    try:
+        root = Path(path)
+        if _is_link(root) or not root.is_dir():
+            return None
+        info = root.stat(follow_symlinks=False)
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino
+
+
 def directory_manifest(path: Path) -> str:
     """Hash every regular file and record every directory without following links."""
     root = Path(path)

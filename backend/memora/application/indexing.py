@@ -79,18 +79,29 @@ class IndexService:
         """The storage that owns the engine serving this scope right now."""
         return workspace_storage(self.root, workspace)
 
+    async def _retry_registry_once(self) -> None:
+        if shared_engine():
+            storage = SharedEngineStorage.for_root(self.root)
+            key = storage.engine_start_dir
+            if not manager.runtime_active(key) and not manager.index_claimed(key):
+                async with self.projects.coordinate():
+                    if (
+                        not manager.runtime_active(key)
+                        and not manager.index_claimed(key)
+                        and not await self.projects.has_pending_relocation_bindings(
+                            storage
+                        )
+                    ):
+                        await manager.ensure_api_server(storage, self.root)
+        await self.projects.reconcile_ownership_evidence()
+        await self.projects.finalize_pending_checkpoints()
+        await self.projects.sync_active()
+
     async def _retry_registry(self) -> None:
         while True:
             await asyncio.sleep(5)
             try:
-                if shared_engine():
-                    storage = SharedEngineStorage.for_root(self.root)
-                    key = storage.engine_start_dir
-                    if not manager.runtime_active(key) and not manager.index_claimed(
-                        key
-                    ):
-                        await manager.ensure_api_server(storage, self.root)
-                await self.projects.sync_active()
+                await self._retry_registry_once()
             except (SQLAlchemyError, OSError, ValueError):
                 await asyncio.sleep(25)
 

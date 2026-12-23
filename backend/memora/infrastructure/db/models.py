@@ -161,6 +161,10 @@ class ProjectRenameTask(Base):
             "'completed','rolled_back','blocked')",
             name="ck_project_rename_stage",
         ),
+        CheckConstraint(
+            "operation IN ('rename','reassociate')",
+            name="ck_project_rename_operation",
+        ),
     )
 
     id: Mapped[str] = mapped_column(
@@ -171,6 +175,10 @@ class ProjectRenameTask(Base):
     )
     project_id: Mapped[str] = mapped_column(Uuid(as_uuid=False), index=True)
     request_id: Mapped[str] = mapped_column(String(36))
+    operation: Mapped[str] = mapped_column(
+        String(16), default="rename", server_default=text("'rename'"), nullable=False
+    )
+    candidate_id: Mapped[str | None] = mapped_column(Uuid(as_uuid=False), nullable=True)
     source_name: Mapped[str] = mapped_column(String(128))
     target_name: Mapped[str] = mapped_column(String(128))
     source_directory: Mapped[str] = mapped_column(String(255))
@@ -190,6 +198,59 @@ class ProjectRenameTask(Base):
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class ProjectOwnershipEvidence(Base):
+    __tablename__ = "project_ownership_evidence"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["workspace_id", "project_id"],
+            ["project.workspace_id", "project.id"],
+            name="fk_project_evidence_project",
+            ondelete="CASCADE",
+        ),
+    )
+    workspace_id: Mapped[str] = mapped_column(Uuid(as_uuid=False), primary_key=True)
+    project_id: Mapped[str] = mapped_column(Uuid(as_uuid=False), primary_key=True)
+    directory_name: Mapped[str] = mapped_column(String(255))
+    manifest: Mapped[str] = mapped_column(Text)
+    quarantined_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    quarantine_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    pending_checkpoint_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class ProjectReassociationCandidate(Base):
+    __tablename__ = "project_reassociation_candidate"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["workspace_id", "project_id"],
+            ["project.workspace_id", "project.id"],
+            name="fk_project_candidate_project",
+            ondelete="CASCADE",
+        ),
+    )
+    id: Mapped[str] = mapped_column(
+        Uuid(as_uuid=False), primary_key=True, default=lambda: str(uuid4())
+    )
+    workspace_id: Mapped[str] = mapped_column(Uuid(as_uuid=False), index=True)
+    project_id: Mapped[str] = mapped_column(Uuid(as_uuid=False), index=True)
+    directory_name: Mapped[str] = mapped_column(String(255))
+    directory_key: Mapped[str] = mapped_column(String(255))
+    manifest: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    consumed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )
 
 

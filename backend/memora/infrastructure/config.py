@@ -57,6 +57,22 @@ class WorkspaceConfigStore:
     async def read(self, storage: ConfigStorage) -> dict[str, object]:
         return await asyncio.to_thread(self._read, storage)
 
+    async def registered_path_keys(self, storage: ConfigStorage) -> set[str]:
+        """Return normalized paths currently registered, without modifying config."""
+        return await asyncio.to_thread(self._registered_path_keys, storage)
+
+    def _registered_path_keys(self, storage: ConfigStorage) -> set[str]:
+        config = self._read(storage)
+        entries = config.get("projects")
+        if not isinstance(entries, dict):
+            return set()
+        keys: set[str] = set()
+        for value in entries.values():
+            key = self._path_key(value)
+            if key is not None:
+                keys.add(key)
+        return keys
+
     async def initialize(
         self,
         storage: ConfigStorage,

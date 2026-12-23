@@ -78,6 +78,12 @@ export type Agent = {
   }[];
 };
 
+export type WorkspaceStorageTask = {
+  operation: "rename" | "reassociate";
+  stage: "prepared" | "directory_moved" | "committed" | "blocked";
+  retryable: boolean;
+};
+
 export type WorkspaceStorageEntry = {
   id: string;
   name: string;
@@ -87,6 +93,7 @@ export type WorkspaceStorageEntry = {
   is_default: boolean;
   archived: boolean;
   hint: string;
+  task: WorkspaceStorageTask | null;
 };
 
 export type WorkspaceStorage = {
@@ -95,4 +102,14 @@ export type WorkspaceStorage = {
   shared_engine: boolean;
   sync_pending: boolean;
   projects: WorkspaceStorageEntry[];
+};
+
+export type ReassociationCandidate = {
+  candidate_id: string;
+  name: string;
+  expires_at: string;
+};
+
+export type ReassociationCandidates = {
+  candidates: ReassociationCandidate[];
 };

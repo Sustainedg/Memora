@@ -46,6 +46,23 @@ class ProjectRename(BaseModel):
     request_id: str = Field(pattern="^[a-f0-9-]{36}$")
 
 
+class ProjectReassociate(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    candidate_id: str = Field(pattern="^[a-f0-9-]{36}$")
+    expected_version: int = Field(ge=0)
+    request_id: str = Field(pattern="^[a-f0-9-]{36}$")
+
+
+class ProjectReassociationCandidate(BaseModel):
+    candidate_id: str
+    name: str
+    expires_at: str
+
+
+class ProjectReassociationCandidates(BaseModel):
+    candidates: list[ProjectReassociationCandidate]
+
+
 class ProjectResponse(BaseModel):
     id: str
     name: str

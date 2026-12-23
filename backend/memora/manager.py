@@ -97,8 +97,19 @@ async def terminate_process(process: asyncio.subprocess.Process) -> None:
 
 
 def runtime_active(home: Path) -> bool:
-    process = _api_processes.get(home)
+    key = getattr(home, "engine_start_dir", home)
+    process = _api_processes.get(key)
     return process is not None and process.returncode is None
+
+
+def running_runtime_url(home: Path) -> str | None:
+    """Return the endpoint of a live engine without starting a new process."""
+    key = getattr(home, "engine_start_dir", home)
+    process = _api_processes.get(key)
+    port = _ports.get(key)
+    if process is None or process.returncode is not None or port is None:
+        return None
+    return f"http://127.0.0.1:{port}"
 
 
 @asynccontextmanager

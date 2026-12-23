@@ -2,6 +2,7 @@
 
 import asyncio
 import heapq
+import logging
 import os
 import re
 import sqlite3
@@ -10,6 +11,8 @@ from pathlib import Path
 from typing import Protocol
 
 from memora.infrastructure.config import workspace_configs
+
+logger = logging.getLogger(__name__)
 
 WIKILINK = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]")
 
@@ -265,12 +268,13 @@ def _sqlite_registry(database_path: Path) -> list[tuple[int, str, str]] | None:
         return None
     try:
         with closing(
-            sqlite3.connect(database_path.as_uri() + "?mode=ro", uri=True)
+            sqlite3.connect(database_path.as_uri() + "?mode=ro", uri=True, timeout=5.0)
         ) as connection:
             return connection.execute(
                 "SELECT id,external_id,path FROM project"
             ).fetchall()
-    except sqlite3.Error:
+    except sqlite3.Error as error:
+        logger.warning("读取引擎项目登记失败（%s）", type(error).__name__)
         return None
 
 

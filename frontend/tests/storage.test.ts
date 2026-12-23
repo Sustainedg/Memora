@@ -49,6 +49,7 @@ const entry = (
   is_default: true,
   archived: false,
   hint: "",
+  task: null,
   ...over,
 });
 
@@ -472,4 +473,503 @@ it("closes an open rename form and drops a late result after an account switch",
   expect(state.refresh).not.toHaveBeenCalled();
   expect(wrapper.text()).toContain("新账号项目");
   expect(wrapper.text()).not.toContain("旧账号名称");
+});
+
+it("reassociates a missing project only after choosing a short-lived candidate without raw paths", async () => {
+  const missing = entry({
+    id: "p1",
+    name: "缺失项目",
+    path: "users/u1/project/缺失项目",
+    directory_status: "missing",
+    registration: "registered",
+  });
+  const candidateId = "11111111-1111-4111-8111-111111111111";
+  routeApi(body({ projects: [missing] }), []);
+  mocks.api.mockImplementation((url: string) => {
+    if (url === "workspace/storage")
+      return Promise.resolve(body({ projects: [missing] }));
+    if (url === "workspace/projects/archived") return Promise.resolve([]);
+    if (url === "workspace/projects/p1/reassociation-candidates")
+      return Promise.resolve({
+        candidates: [
+          {
+            candidate_id: candidateId,
+            name: "外部改名",
+            expires_at: "2026-12-22T12:05:00Z",
+          },
+        ],
+      });
+    return Promise.reject(new Error("unexpected request: " + url));
+  });
+  state.projects.value = [project({ name: "缺失项目", revision: 3 })];
+  mocks.send.mockResolvedValue(project({ name: "缺失项目", revision: 4 }));
+  const wrapper = mountProjects();
+  await flushPromises();
+
+  const row = wrapper
+    .findAll(".projectrow")
+    .find((item) => item.text().includes("users/u1/project/缺失项目"))!;
+  await row
+    .findAll("button")
+    .find((button) => button.text().includes("重新关联"))!
+    .trigger("click");
+  await flushPromises();
+
+  const form = wrapper.find("form.reassociate");
+  expect(form.exists()).toBe(true);
+  expect(form.text()).toContain("原项目「缺失项目」");
+  expect(form.text()).toContain("外部改名");
+  expect(form.findAll('input[type="text"]')).toHaveLength(0);
+  await form.find('input[aria-label="候选目录 外部改名"]').setValue(true);
+  await form.trigger("submit");
+  await flushPromises();
+
+  expect(mocks.send).toHaveBeenCalledTimes(1);
+  const [url, method, payload] = mocks.send.mock.calls[0];
+  expect(url).toBe("workspace/projects/p1/reassociate");
+  expect(method).toBe("POST");
+  const sent = payload as Record<string, unknown>;
+  expect(sent).toMatchObject({
+    candidate_id: candidateId,
+    expected_version: 3,
+  });
+  expect(typeof sent.request_id).toBe("string");
+  expect(Object.keys(sent).sort()).toEqual([
+    "candidate_id",
+    "expected_version",
+    "request_id",
+  ]);
+  expect(state.toast).toHaveBeenCalledWith("已重新关联项目目录");
+  expect(state.refresh).toHaveBeenCalled();
+  expect(
+    mocks.api.mock.calls.filter(([called]) => called === "workspace/storage")
+      .length,
+  ).toBeGreaterThanOrEqual(2);
+  expect(wrapper.find("form.reassociate").exists()).toBe(false);
+});
+
+it("offers only offline recovery when no proven candidate exists", async () => {
+  const missing = entry({
+    id: "p1",
+    name: "缺失项目",
+    path: "users/u1/project/缺失项目",
+    directory_status: "missing",
+  });
+  routeApi(body({ projects: [missing] }), []);
+  mocks.api.mockImplementation((url: string) => {
+    if (url === "workspace/storage")
+      return Promise.resolve(body({ projects: [missing] }));
+    if (url === "workspace/projects/archived") return Promise.resolve([]);
+    if (url === "workspace/projects/p1/reassociation-candidates")
+      return Promise.resolve({ candidates: [] });
+    return Promise.reject(new Error("unexpected request: " + url));
+  });
+  state.projects.value = [project({ name: "缺失项目" })];
+  const wrapper = mountProjects();
+  await flushPromises();
+  const row = wrapper
+    .findAll(".projectrow")
+    .find((item) => item.text().includes("users/u1/project/缺失项目"))!;
+  await row
+    .findAll("button")
+    .find((button) => button.text().includes("重新关联"))!
+    .trigger("click");
+  await flushPromises();
+
+  const form = wrapper.find("form.reassociate");
+  expect(form.exists()).toBe(true);
+  expect(form.text()).toContain("未找到");
+  expect(form.text()).toContain("离线恢复");
+  expect(form.text()).toContain("不会自动认领");
+  expect(
+    form.find('button[type="submit"]').attributes("disabled"),
+  ).toBeDefined();
+  expect(form.findAll('input[type="radio"]')).toHaveLength(0);
+});
+
+it("clears an expired candidate and reloads candidates on conflict", async () => {
+  const missing = entry({
+    id: "p1",
+    name: "缺失项目",
+    path: "users/u1/project/缺失项目",
+    directory_status: "missing",
+  });
+  const first = "11111111-1111-4111-8111-111111111111";
+  const second = "22222222-2222-4222-8222-222222222222";
+  let listings = 0;
+  routeApi(body({ projects: [missing] }), []);
+  mocks.api.mockImplementation((url: string) => {
+    if (url === "workspace/storage")
+      return Promise.resolve(body({ projects: [missing] }));
+    if (url === "workspace/projects/archived") return Promise.resolve([]);
+    if (url === "workspace/projects/p1/reassociation-candidates") {
+      listings += 1;
+      return Promise.resolve({
+        candidates: [
+          {
+            candidate_id: listings === 1 ? first : second,
+            name: listings === 1 ? "旧候选" : "新候选",
+            expires_at: "2026-12-22T12:05:00Z",
+          },
+        ],
+      });
+    }
+    return Promise.reject(new Error("unexpected request: " + url));
+  });
+  state.projects.value = [project({ name: "缺失项目" })];
+  mocks.send.mockRejectedValue({
+    status: 409,
+    message: "候选目录已失效，请重新查找候选",
+  });
+  const wrapper = mountProjects();
+  await flushPromises();
+  const row = wrapper
+    .findAll(".projectrow")
+    .find((item) => item.text().includes("users/u1/project/缺失项目"))!;
+  await row
+    .findAll("button")
+    .find((button) => button.text().includes("重新关联"))!
+    .trigger("click");
+  await flushPromises();
+  const form = wrapper.find("form.reassociate");
+  await form.find('input[aria-label="候选目录 旧候选"]').setValue(true);
+  await form.trigger("submit");
+  await flushPromises();
+
+  expect(wrapper.find("form.reassociate").text()).toContain("候选目录已失效");
+  expect(wrapper.find('input[aria-label="候选目录 旧候选"]').exists()).toBe(
+    false,
+  );
+  const reload = wrapper
+    .findAll("form.reassociate button")
+    .find((button) => button.text().includes("重新查找"))!;
+  await reload.trigger("click");
+  await flushPromises();
+  expect(wrapper.find("form.reassociate").text()).toContain("新候选");
+  expect(listings).toBe(2);
+});
+
+it("keeps the same candidate and request id for an offline retry", async () => {
+  const missing = entry({
+    id: "p1",
+    name: "缺失项目",
+    path: "users/u1/project/缺失项目",
+    directory_status: "missing",
+  });
+  const candidateId = "33333333-3333-4333-8333-333333333333";
+  routeApi(body({ projects: [missing] }), []);
+  mocks.api.mockImplementation((url: string) => {
+    if (url === "workspace/storage")
+      return Promise.resolve(body({ projects: [missing] }));
+    if (url === "workspace/projects/archived") return Promise.resolve([]);
+    if (url === "workspace/projects/p1/reassociation-candidates")
+      return Promise.resolve({
+        candidates: [
+          {
+            candidate_id: candidateId,
+            name: "离线候选",
+            expires_at: "2026-12-22T12:05:00Z",
+          },
+        ],
+      });
+    return Promise.reject(new Error("unexpected request: " + url));
+  });
+  state.projects.value = [project({ name: "缺失项目" })];
+  mocks.send
+    .mockRejectedValueOnce({
+      status: 503,
+      message: "引擎登记暂不可用，请稍后重试",
+    })
+    .mockResolvedValueOnce(project({ name: "缺失项目", revision: 1 }));
+  const wrapper = mountProjects();
+  await flushPromises();
+  const row = wrapper
+    .findAll(".projectrow")
+    .find((item) => item.text().includes("users/u1/project/缺失项目"))!;
+  await row
+    .findAll("button")
+    .find((button) => button.text().includes("重新关联"))!
+    .trigger("click");
+  await flushPromises();
+  const form = wrapper.find("form.reassociate");
+  await form.find('input[aria-label="候选目录 离线候选"]').setValue(true);
+  await form.trigger("submit");
+  await flushPromises();
+  expect(wrapper.find("form.reassociate").text()).toContain("引擎登记暂不可用");
+  expect(
+    (
+      wrapper.find('input[aria-label="候选目录 离线候选"]')
+        .element as HTMLInputElement
+    ).checked,
+  ).toBe(true);
+  await wrapper.find("form.reassociate").trigger("submit");
+  await flushPromises();
+  expect(mocks.send).toHaveBeenCalledTimes(2);
+  const firstSend = mocks.send.mock.calls[0][2] as Record<string, unknown>;
+  const secondSend = mocks.send.mock.calls[1][2] as Record<string, unknown>;
+  expect(secondSend.request_id).toBe(firstSend.request_id);
+  expect(secondSend.candidate_id).toBe(candidateId);
+  expect(wrapper.find("form.reassociate").exists()).toBe(false);
+});
+
+it("drops a late candidate response after an account switch", async () => {
+  const missing = entry({
+    id: "p1",
+    name: "旧账号缺失",
+    path: "users/u1/project/旧账号缺失",
+    directory_status: "missing",
+  });
+  let finish!: (value: unknown) => void;
+  mocks.api.mockImplementation((url: string) => {
+    if (url === "workspace/projects/archived") return Promise.resolve([]);
+    if (url === "workspace/storage")
+      return Promise.resolve(body({ projects: [missing] }));
+    if (url === "workspace/projects/p1/reassociation-candidates")
+      return new Promise((resolve) => (finish = resolve));
+    return Promise.reject(new Error("unexpected request: " + url));
+  });
+  state.projects.value = [project({ name: "旧账号缺失" })];
+  const wrapper = mountProjects();
+  await flushPromises();
+  const row = wrapper
+    .findAll(".projectrow")
+    .find((item) => item.text().includes("users/u1/project/旧账号缺失"))!;
+  await row
+    .findAll("button")
+    .find((button) => button.text().includes("重新关联"))!
+    .trigger("click");
+  await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+  state.projects.value = [project({ id: "p2", name: "新账号项目" })];
+  await flushPromises();
+  expect(wrapper.find("form.reassociate").exists()).toBe(false);
+  finish({
+    candidates: [
+      {
+        candidate_id: "44444444-4444-4444-8444-444444444444",
+        name: "旧账号候选",
+        expires_at: "2026-12-22T12:05:00Z",
+      },
+    ],
+  });
+  await flushPromises();
+  expect(wrapper.find("form.reassociate").exists()).toBe(false);
+  expect(wrapper.text()).not.toContain("旧账号候选");
+  expect(state.toast).not.toHaveBeenCalled();
+});
+
+it("closes a pending reassociation form and drops its late result after an account switch", async () => {
+  const missing = entry({
+    id: "p1",
+    name: "旧账号缺失",
+    path: "users/u1/project/旧账号缺失",
+    directory_status: "missing",
+  });
+  const candidateId = "55555555-5555-4555-8555-555555555555";
+  let finish!: (value: unknown) => void;
+  mocks.api.mockImplementation((url: string) => {
+    if (url === "workspace/projects/archived") return Promise.resolve([]);
+    if (url === "workspace/storage")
+      return Promise.resolve(body({ projects: [missing] }));
+    if (url === "workspace/projects/p1/reassociation-candidates")
+      return Promise.resolve({
+        candidates: [
+          {
+            candidate_id: candidateId,
+            name: "旧账号候选",
+            expires_at: "2026-12-22T12:05:00Z",
+          },
+        ],
+      });
+    return Promise.reject(new Error("unexpected request: " + url));
+  });
+  mocks.send.mockImplementationOnce(
+    () => new Promise<unknown>((resolve) => (finish = resolve)),
+  );
+  state.projects.value = [project({ name: "旧账号缺失", revision: 2 })];
+  const wrapper = mountProjects();
+  await flushPromises();
+  const row = wrapper
+    .findAll(".projectrow")
+    .find((item) => item.text().includes("users/u1/project/旧账号缺失"))!;
+  await row
+    .findAll("button")
+    .find((button) => button.text().includes("重新关联"))!
+    .trigger("click");
+  await flushPromises();
+  const form = wrapper.find("form.reassociate");
+  await form.find('input[aria-label="候选目录 旧账号候选"]').setValue(true);
+  await form.trigger("submit");
+  await flushPromises();
+  expect(mocks.send).toHaveBeenCalledTimes(1);
+
+  state.projects.value = [project({ id: "p2", name: "新账号项目" })];
+  await flushPromises();
+  expect(wrapper.find("form.reassociate").exists()).toBe(false);
+  expect(wrapper.text()).toContain("新账号项目");
+  expect(wrapper.text()).not.toContain("旧账号候选");
+  finish(project({ name: "旧账号缺失", revision: 3 }));
+  await flushPromises();
+  expect(wrapper.find("form.reassociate").exists()).toBe(false);
+  expect(wrapper.text()).not.toContain("旧账号候选");
+  expect(state.toast).not.toHaveBeenCalled();
+  expect(state.refresh).not.toHaveBeenCalled();
+});
+
+it("keeps the reassociation request id across a refresh that changes revision", async () => {
+  const missing = entry({
+    id: "p1",
+    name: "缺失项目",
+    path: "users/u1/project/缺失项目",
+    directory_status: "missing",
+  });
+  const candidateId = "66666666-6666-4666-8666-666666666666";
+  mocks.api.mockImplementation((url: string) => {
+    if (url === "workspace/storage")
+      return Promise.resolve(body({ projects: [missing] }));
+    if (url === "workspace/projects/archived") return Promise.resolve([]);
+    if (url === "workspace/projects/p1/reassociation-candidates")
+      return Promise.resolve({
+        candidates: [
+          {
+            candidate_id: candidateId,
+            name: "刷新候选",
+            expires_at: "2026-12-22T12:05:00Z",
+          },
+        ],
+      });
+    return Promise.reject(new Error("unexpected request: " + url));
+  });
+  state.projects.value = [project({ name: "缺失项目", revision: 2 })];
+  mocks.send
+    .mockRejectedValueOnce({
+      status: 503,
+      message: "引擎登记暂不可用，请稍后重试",
+    })
+    .mockResolvedValueOnce(project({ name: "缺失项目", revision: 3 }));
+  const wrapper = mountProjects();
+  await flushPromises();
+  const row = wrapper
+    .findAll(".projectrow")
+    .find((item) => item.text().includes("users/u1/project/缺失项目"))!;
+  await row
+    .findAll("button")
+    .find((button) => button.text().includes("重新关联"))!
+    .trigger("click");
+  await flushPromises();
+  const form = wrapper.find("form.reassociate");
+  await form.find('input[aria-label="候选目录 刷新候选"]').setValue(true);
+  await form.trigger("submit");
+  await flushPromises();
+
+  state.projects.value = [project({ name: "缺失项目", revision: 4 })];
+  await flushPromises();
+  await wrapper.find("form.reassociate").trigger("submit");
+  await flushPromises();
+
+  expect(mocks.send).toHaveBeenCalledTimes(2);
+  const first = mocks.send.mock.calls[0][2] as Record<string, unknown>;
+  const second = mocks.send.mock.calls[1][2] as Record<string, unknown>;
+  expect(first.expected_version).toBe(2);
+  expect(second.expected_version).toBe(4);
+  expect(second.request_id).toBe(first.request_id);
+  expect(second.candidate_id).toBe(candidateId);
+});
+
+it("offers reassociation for a conflict entry such as a quarantined directory", async () => {
+  const conflict = entry({
+    id: "p1",
+    name: "被替换项目",
+    path: "users/u1/project/被替换项目",
+    directory_status: "conflict",
+    hint: "项目目录已被替换并隔离，请通过重新关联恢复原始目录",
+  });
+  mocks.api.mockImplementation((url: string) => {
+    if (url === "workspace/storage")
+      return Promise.resolve(body({ projects: [conflict] }));
+    if (url === "workspace/projects/archived") return Promise.resolve([]);
+    if (url === "workspace/projects/p1/reassociation-candidates")
+      return Promise.resolve({ candidates: [] });
+    return Promise.reject(new Error("unexpected request: " + url));
+  });
+  state.projects.value = [project({ name: "被替换项目" })];
+  const wrapper = mountProjects();
+  await flushPromises();
+  const row = wrapper
+    .findAll(".projectrow")
+    .find((item) => item.text().includes("users/u1/project/被替换项目"))!;
+  expect(row.text()).toContain("目录异常");
+  await row
+    .findAll("button")
+    .find((button) => button.text().includes("重新关联"))!
+    .trigger("click");
+  await flushPromises();
+  expect(wrapper.find("form.reassociate").exists()).toBe(true);
+  expect(wrapper.find("form.reassociate").text()).toContain("未找到");
+});
+
+it("shows a persisted reassociation task and retries manual sync", async () => {
+  const withTask = entry({
+    id: "p1",
+    name: "待登记项目",
+    directory_status: "ready",
+    registration: "unregistered",
+    task: {
+      operation: "reassociate",
+      stage: "committed",
+      retryable: true,
+    },
+  });
+  const blocked = entry({
+    id: "p2",
+    name: "阻塞项目",
+    path: "users/u1/project/阻塞项目",
+    directory_status: "missing",
+    registration: "unregistered",
+    is_default: false,
+    task: {
+      operation: "rename",
+      stage: "blocked",
+      retryable: false,
+    },
+  });
+  mocks.api.mockImplementation((url: string) => {
+    if (url === "workspace/storage")
+      return Promise.resolve(body({ projects: [withTask, blocked] }));
+    if (url === "workspace/projects/archived") return Promise.resolve([]);
+    return Promise.reject(new Error("unexpected request: " + url));
+  });
+  state.projects.value = [
+    project({ name: "待登记项目" }),
+    project({ id: "p2", name: "阻塞项目", is_default: false }),
+  ];
+  mocks.send.mockResolvedValue({ synced: true });
+  const wrapper = mountProjects();
+  await flushPromises();
+
+  const readyRow = wrapper
+    .findAll(".projectrow")
+    .find((item) => item.text().includes("users/u1/project/个人知识库"))!;
+  expect(readyRow.text()).toContain("重新关联任务：登记变更待同步");
+  const retry = readyRow
+    .findAll("button")
+    .find((button) => button.text().includes("重试同步"))!;
+  expect(retry.exists()).toBe(true);
+
+  const blockedRow = wrapper
+    .findAll(".projectrow")
+    .find((item) => item.text().includes("users/u1/project/阻塞项目"))!;
+  expect(blockedRow.text()).toContain("改名任务：已阻塞，请核实存储状态");
+  expect(
+    blockedRow.findAll("button").some((b) => b.text().includes("重试同步")),
+  ).toBe(false);
+
+  await retry.trigger("click");
+  await flushPromises();
+  expect(mocks.send).toHaveBeenCalledWith("workspace/projects/sync", "POST");
+  expect(state.toast).toHaveBeenCalledWith("项目登记已同步");
+  expect(state.refresh).toHaveBeenCalled();
+  expect(
+    mocks.api.mock.calls.filter(([called]) => called === "workspace/storage")
+      .length,
+  ).toBeGreaterThanOrEqual(2);
 });

@@ -126,21 +126,32 @@ class AgentMemory:
 
     async def create(self, project_id: str, path: str, content: str) -> dict[str, str]:
         async with self.scope(project_id, AgentAction.CREATE) as store:
-            return asdict(await markdown_files.create(store.root, path, content))
+            result = asdict(await markdown_files.create(store.root, path, content))
+            await self.agents.projects.refresh_ownership_evidence(
+                self.actor.workspace_id, project_id
+            )
+            return result
 
     async def update(
         self, project_id: str, path: str, content: str, expected_sha256: str
     ) -> dict[str, str]:
         async with self.scope(project_id, AgentAction.UPDATE) as store:
-            return asdict(
+            result = asdict(
                 await markdown_files.update(
                     store.root, path, content, expected_sha256, history=store.history
                 )
             )
+            await self.agents.projects.refresh_ownership_evidence(
+                self.actor.workspace_id, project_id
+            )
+            return result
 
     async def delete(self, project_id: str, path: str, expected_sha256: str) -> None:
         async with self.scope(project_id, AgentAction.DELETE) as store:
             await markdown_files.delete(store.root, path, expected_sha256)
+            await self.agents.projects.refresh_ownership_evidence(
+                self.actor.workspace_id, project_id
+            )
 
     async def export(self, project_id: str, path: str) -> bytes:
         async with self.scope(project_id, AgentAction.EXPORT) as store:

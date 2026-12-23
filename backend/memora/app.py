@@ -1,6 +1,7 @@
 """FastAPI application assembly and process lifecycle."""
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -25,6 +26,8 @@ from memora.infrastructure.db.session import (
     engine,
 )
 
+logger = logging.getLogger(__name__)
+
 
 @asynccontextmanager
 async def lifespan(application: FastAPI) -> AsyncIterator[None]:
@@ -32,10 +35,30 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     await asyncio.to_thread(DATA_ROOT.mkdir, parents=True, exist_ok=True)
     await assert_database_current()
     from memora.api.dependencies import projects
+    from memora.application.projects import (
+        ProjectPathViolation,
+        ProjectRegistryUnavailable,
+        ProjectStorageMissing,
+    )
 
-    await projects.prepare_engine()
-    await projects.recover()
-    await projects.report_unmanaged()
+    # A missing or replaced project directory keeps its engine publication
+    # refused, but it must never take down the management UI, authentication,
+    # storage diagnostics or the recovery endpoints.
+    for step, operation in (
+        ("prepare_engine", projects.prepare_engine),
+        ("recover", projects.recover),
+        ("report_unmanaged", projects.report_unmanaged),
+    ):
+        try:
+            await operation()
+        except (
+            ProjectRegistryUnavailable,
+            ProjectStorageMissing,
+            ProjectPathViolation,
+            OSError,
+            ValueError,
+        ) as error:
+            logger.warning("启动阶段 %s 未完成，稍后重试：%s", step, error)
     from memora.application.indexing import IndexService
     from memora.application.installations import InstallationService
     from memora.application.updates import UpdateService

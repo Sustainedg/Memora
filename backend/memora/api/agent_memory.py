@@ -15,6 +15,7 @@ from memora.application.agent_memory import (
 from memora.application.projects import (
     ProjectNotFound,
     ProjectPathViolation,
+    ProjectQuarantined,
     ProjectRegistryUnavailable,
     ProjectRenameBlocked,
     ProjectStorageMissing,
@@ -95,6 +96,8 @@ async def memory_errors() -> AsyncIterator[None]:
         ) from error
     except IndexUnavailable as error:
         raise HTTPException(503, "Index unavailable") from error
+    except ProjectQuarantined as error:
+        raise HTTPException(503, "Project directory is quarantined") from error
     except (ProjectPathViolation, ProjectStorageMissing, OSError) as error:
         raise HTTPException(503, "Project storage unavailable") from error
 

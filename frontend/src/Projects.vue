@@ -12,7 +12,14 @@ import {
   ClipboardCopy,
   Pencil,
 } from "@lucide/vue";
-import type { Project, WorkspaceStorage } from "./api/contracts";
+import type {
+  Project,
+  ReassociationCandidate,
+  ReassociationCandidates,
+  WorkspaceStorage,
+  WorkspaceStorageEntry,
+  WorkspaceStorageTask,
+} from "./api/contracts";
 import { api, send, projectsUrl, storageUrl } from "./api/client";
 import { useResource } from "./api/resource";
 import { projects, current, choose, refresh, toast } from "./state";
@@ -25,13 +32,72 @@ const archived = ref<Project[]>([]),
   editing = ref<Project | null>(null),
   renameName = ref(""),
   renameMove = ref(false),
-  renameError = ref("");
+  renameError = ref(""),
+  reassociateEntry = ref<WorkspaceStorageEntry | null>(null),
+  reassociateCandidates = ref<ReassociationCandidate[]>([]),
+  reassociateSelected = ref(""),
+  reassociateLoading = ref(false),
+  reassociatePending = ref(false),
+  reassociateError = ref(""),
+  taskPending = ref("");
 let alive = true,
   renameKey = "",
-  renameSignature = "";
-onBeforeUnmount(() => (alive = false));
+  renameSignature = "",
+  reassociateKey = "",
+  reassociateSignature = "",
+  reassociateSerial = 0,
+  reassociateAbort: AbortController | undefined;
+onBeforeUnmount(() => {
+  alive = false;
+  reassociateAbort?.abort();
+});
 const storage = useResource<WorkspaceStorage>(storageUrl);
 const copied = ref("");
+const reassociateOrigin = computed(() =>
+  projects.value.find((item) => item.id === reassociateEntry.value?.id),
+);
+const reassociateExpiry = computed(() => {
+  const candidate = reassociateCandidates.value[0];
+  return candidate ? new Date(candidate.expires_at).toLocaleTimeString() : "";
+});
+function projectForStorage(p: WorkspaceStorageEntry) {
+  return projects.value.find((item) => item.id === p.id);
+}
+const taskLabels: Record<string, string> = {
+  rename: "改名任务",
+  reassociate: "重新关联任务",
+  prepared: "待恢复",
+  directory_moved: "目录已移动，待完成",
+  committed: "登记变更待同步",
+  blocked: "已阻塞，请核实存储状态",
+};
+function taskLabel(task: WorkspaceStorageTask) {
+  return `${taskLabels[task.operation] ?? "迁移任务"}：${
+    taskLabels[task.stage] ?? task.stage
+  }`;
+}
+async function retryTask(p: WorkspaceStorageEntry) {
+  if (taskPending.value) return;
+  taskPending.value = p.id;
+  try {
+    const result = await send<{ synced: boolean }>(
+      projectsUrl + "/sync",
+      "POST",
+    );
+    if (!alive || !projects.value.some((item) => item.id === p.id)) return;
+    toast(
+      result.synced
+        ? "项目登记已同步"
+        : "仍有未完成的迁移任务，请检查存储状态后再试",
+    );
+    await Promise.all([list(), refresh(), storage.load()]);
+  } catch (e) {
+    if (!alive || !projects.value.some((item) => item.id === p.id)) return;
+    toast(e);
+  } finally {
+    if (alive) taskPending.value = "";
+  }
+}
 const renameTarget = computed(() => renameName.value.trim());
 const caseOnly = computed(() => {
   const current = editing.value?.name;
@@ -60,6 +126,21 @@ function openRename(p: Project) {
 function closeRename() {
   if (!pending.value) editing.value = null;
 }
+function clearReassociation() {
+  reassociateAbort?.abort();
+  reassociateAbort = undefined;
+  reassociateSerial += 1;
+  reassociateEntry.value = null;
+  reassociateCandidates.value = [];
+  reassociateSelected.value = "";
+  reassociateLoading.value = false;
+  reassociateError.value = "";
+  reassociateKey = "";
+  reassociateSignature = "";
+}
+function closeReassociation() {
+  if (!reassociatePending.value) clearReassociation();
+}
 watch(projects, () => {
   if (
     editing.value &&
@@ -70,7 +151,127 @@ watch(projects, () => {
     renameKey = "";
     renameSignature = "";
   }
+  if (
+    reassociateEntry.value &&
+    !projects.value.some((item) => item.id === reassociateEntry.value?.id)
+  ) {
+    clearReassociation();
+  }
 });
+async function loadReassociateCandidates(id: string) {
+  reassociateAbort?.abort();
+  const controller = new AbortController();
+  reassociateAbort = controller;
+  const serial = ++reassociateSerial;
+  reassociateLoading.value = true;
+  reassociateError.value = "";
+  try {
+    const data = await api<ReassociationCandidates>(
+      projectsUrl + "/" + id + "/reassociation-candidates",
+      { signal: controller.signal },
+    );
+    if (
+      !alive ||
+      controller.signal.aborted ||
+      serial !== reassociateSerial ||
+      reassociateEntry.value?.id !== id
+    )
+      return;
+    reassociateCandidates.value = data.candidates;
+    if (
+      !data.candidates.some(
+        (item) => item.candidate_id === reassociateSelected.value,
+      )
+    )
+      reassociateSelected.value = "";
+  } catch (e) {
+    if (
+      !alive ||
+      controller.signal.aborted ||
+      serial !== reassociateSerial ||
+      reassociateEntry.value?.id !== id
+    )
+      return;
+    reassociateCandidates.value = [];
+    reassociateSelected.value = "";
+    reassociateError.value = (e as Error).message;
+  } finally {
+    if (alive && serial === reassociateSerial) reassociateLoading.value = false;
+  }
+}
+function openReassociation(entry: WorkspaceStorageEntry) {
+  if (reassociatePending.value || reassociateLoading.value) return;
+  if (!projectForStorage(entry)) {
+    toast("项目列表尚未就绪，请先刷新项目");
+    return;
+  }
+  reassociateAbort?.abort();
+  reassociateEntry.value = entry;
+  reassociateCandidates.value = [];
+  reassociateSelected.value = "";
+  reassociateError.value = "";
+  reassociateKey = "";
+  reassociateSignature = "";
+  void loadReassociateCandidates(entry.id);
+}
+function reloadReassociateCandidates() {
+  const entry = reassociateEntry.value;
+  if (!entry || reassociatePending.value || reassociateLoading.value) return;
+  reassociateSelected.value = "";
+  reassociateKey = "";
+  reassociateSignature = "";
+  void loadReassociateCandidates(entry.id);
+}
+async function reassociate() {
+  const entry = reassociateEntry.value;
+  const origin = reassociateOrigin.value;
+  const selected = reassociateCandidates.value.find(
+    (item) => item.candidate_id === reassociateSelected.value,
+  );
+  if (reassociatePending.value || reassociateLoading.value || !entry) return;
+  if (!origin || !selected) {
+    reassociateError.value = "请选择要重新关联的候选目录";
+    return;
+  }
+  // Revision changes when a committed task is retried or the project list is
+  // refreshed; keeping it out of the signature preserves the original request
+  // id for the same public project/candidate pair.
+  const signature = JSON.stringify([origin.id, selected.candidate_id]);
+  if (signature !== reassociateSignature) {
+    reassociateSignature = signature;
+    reassociateKey = requestKey();
+  }
+  const requestId = reassociateKey;
+  reassociatePending.value = true;
+  reassociateError.value = "";
+  try {
+    await send<Project>(
+      projectsUrl + "/" + origin.id + "/reassociate",
+      "POST",
+      {
+        candidate_id: selected.candidate_id,
+        expected_version: origin.revision,
+        request_id: requestId,
+      },
+    );
+    if (!alive || !projects.value.some((item) => item.id === origin.id)) return;
+    clearReassociation();
+    toast("已重新关联项目目录");
+    await Promise.all([refresh(), storage.load()]);
+  } catch (e) {
+    if (!alive || !projects.value.some((item) => item.id === origin.id)) return;
+    if ((e as { status?: number }).status === 409) {
+      reassociateCandidates.value = [];
+      reassociateSelected.value = "";
+      reassociateKey = "";
+      reassociateSignature = "";
+    }
+    reassociateError.value = (e as Error).message;
+    toast(e);
+  } finally {
+    if (alive) reassociatePending.value = false;
+  }
+}
 async function rename() {
   if (pending.value || !editing.value) return;
   const target = editing.value;
@@ -387,16 +588,116 @@ async function act(
           <small v-else-if="!p.archived && p.registration === 'unregistered'"
             >待同步</small
           >
+          <small v-if="p.task" class="error">{{ taskLabel(p.task) }}</small>
           <p>
             <code>{{ p.path }}</code>
           </p>
           <p class="error" v-if="p.hint">{{ p.hint }}</p>
         </div>
         <div class="spacer"></div>
+        <button
+          v-if="!p.archived && p.task?.retryable"
+          class="outline"
+          :disabled="
+            Boolean(taskPending) || reassociatePending || reassociateLoading
+          "
+          @click="retryTask(p)"
+        >
+          <RotateCcw />重试同步
+        </button>
+        <button
+          v-if="
+            !p.archived &&
+            (p.directory_status === 'missing' ||
+              p.directory_status === 'conflict') &&
+            projectForStorage(p)
+          "
+          class="outline"
+          :disabled="
+            Boolean(taskPending) || reassociatePending || reassociateLoading
+          "
+          @click="openReassociation(p)"
+        >
+          <FolderOpen />重新关联
+        </button>
         <button v-if="p.path" class="outline" @click="copyPath(p.path)">
           <ClipboardCopy />{{ copied === p.path ? "已复制" : "复制相对路径" }}
         </button>
       </div>
+      <form
+        v-if="reassociateEntry"
+        class="panel reassociate"
+        @submit.prevent="reassociate"
+      >
+        <div class="head">
+          <h2><FolderOpen />重新关联原项目</h2>
+          <button
+            type="button"
+            class="outline"
+            :disabled="reassociatePending"
+            @click="closeReassociation"
+          >
+            取消
+          </button>
+        </div>
+        <p>
+          原项目<b>「{{ reassociateEntry.name }}」</b>，相对目录：<code>{{
+            reassociateEntry.path
+          }}</code>
+        </p>
+        <p>
+          请确认这是同一原项目，并选择它此前使用的目录。候选仅用于核验此前保存的文件证据，有效期
+          5 分钟；系统不会按相似名称匹配或自动认领。
+        </p>
+        <p v-if="reassociateLoading">正在查找候选目录…</p>
+        <template v-else>
+          <label
+            v-for="candidate in reassociateCandidates"
+            :key="candidate.candidate_id"
+            class="row"
+          >
+            <input
+              v-model="reassociateSelected"
+              type="radio"
+              name="reassociation-candidate"
+              :value="candidate.candidate_id"
+              :disabled="reassociatePending"
+              :aria-label="'候选目录 ' + candidate.name"
+            />
+            <span>{{ candidate.name }}</span>
+          </label>
+          <p v-if="!reassociateCandidates.length">
+            未找到与原项目此前保存证据一致的候选目录。请先离线恢复原目录及其中的原始文件，再刷新核对；系统不会自动认领未知目录或相似名称。
+          </p>
+          <p v-else>候选有效期至 {{ reassociateExpiry }}，过期后需重新查找。</p>
+        </template>
+        <p v-if="reassociateError" class="error" role="alert">
+          {{ reassociateError }}
+        </p>
+        <div class="row">
+          <button
+            type="submit"
+            class="primary"
+            :disabled="
+              reassociatePending ||
+              reassociateLoading ||
+              !reassociateCandidates.length ||
+              !reassociateSelected
+            "
+          >
+            确认重新关联
+          </button>
+          <button
+            v-if="!reassociateLoading"
+            type="button"
+            class="outline"
+            :disabled="reassociatePending"
+            @click="reloadReassociateCandidates"
+          >
+            重新查找候选
+          </button>
+        </div>
+      </form>
     </template>
     <p class="empty" v-else-if="!storage.error.value">正在读取存储信息…</p>
   </section>

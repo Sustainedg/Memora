@@ -1,5 +1,6 @@
 """Shared application services injected by HTTP routers."""
 
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ from memora.application.agents import AgentService
 from memora.application.projects import (
     ProjectNotFound,
     ProjectPathViolation,
+    ProjectQuarantined,
     ProjectRegistryUnavailable,
     ProjectService,
     ProjectStorageMissing,
@@ -21,6 +23,8 @@ from memora.auth import user_workspace
 from memora.infrastructure.db.models import Project, User, Workspace
 from memora.infrastructure.db.session import DATA_ROOT, sessions
 from memora.manager import ensure_api_server, set_publisher
+
+logger = logging.getLogger(__name__)
 
 projects = ProjectService(sessions, DATA_ROOT, ensure_api_server)
 agents = AgentService(sessions, projects)
@@ -37,22 +41,39 @@ async def publish_before_start(storage: object) -> bool:
         UserStorage,
     )
 
+    include = projects.publication_include()
     if isinstance(storage, SharedEngineStorage):
+        # Do not rewrite the shared project map or spawn the engine while an
+        # uncoordinated start would race an unresolved bound relocation task.
+        if not include and await projects.has_pending_relocation_bindings(storage):
+            logger.warning("共享引擎存在待恢复的已绑定迁移任务，暂缓普通启动")
+            return False
         # The shared engine serves every owner.
-        return await projects._publish_all(
+        published = await projects._publish_all(
             await projects.maintenance_workspaces(),
             shared=True,
-            include_project_ids=projects.publication_include(),
+            include_project_ids=include,
         )
+        # A published map that still registers a now-missing directory must not
+        # start the engine: Basic Memory would recreate that directory and
+        # clobber a project awaiting offline reassociation.
+        return published and await projects.engine_start_safe(storage)
     if not isinstance(storage, UserStorage):
         return True
     for workspace in await projects.maintenance_workspaces():
         if projects.user_storage(workspace) == storage:
-            return await projects._publish_all(
+            if not include and await projects.has_pending_relocation_bindings(storage):
+                logger.warning(
+                    "工作区 %s 存在待恢复的已绑定迁移任务，暂缓普通启动",
+                    workspace.id,
+                )
+                return False
+            published = await projects._publish_all(
                 [workspace],
                 shared=False,
-                include_project_ids=projects.publication_include(),
+                include_project_ids=include,
             )
+            return published and await projects.engine_start_safe(storage)
     return True
 
 
@@ -118,6 +139,10 @@ async def project_root(workspace: Workspace, project: Project) -> Path:
     """Return the service-validated filesystem root for the authorized Project."""
     try:
         return await projects.project_root(workspace, project)
+    except ProjectQuarantined as error:
+        raise HTTPException(
+            409, "Project directory was replaced and is quarantined"
+        ) from error
     except ProjectStorageMissing as error:
         raise HTTPException(409, "Original project directory is missing") from error
     except ProjectPathViolation as error:

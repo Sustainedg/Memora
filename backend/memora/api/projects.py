@@ -14,6 +14,7 @@ from memora.application.projects import (
     ProjectNameConflict,
     ProjectNotFound,
     ProjectPathViolation,
+    ProjectQuarantined,
     ProjectRegistryUnavailable,
     ProjectRenameBlocked,
     ProjectRenameUnsupported,
@@ -31,6 +32,8 @@ from memora.domain.agents import AgentConflict
 from memora.infrastructure.db.models import Project, User
 from memora.schemas import (
     ProjectCreate,
+    ProjectReassociate,
+    ProjectReassociationCandidates,
     ProjectRename,
     ProjectResponse,
     ScopedSearch,
@@ -60,6 +63,10 @@ def _raise_project_error(
         raise HTTPException(409, "项目版本已变化，请刷新后重试") from error
     if isinstance(error, ProjectRenameBlocked):
         raise HTTPException(409, "项目迁移任务需要处理后再重试") from error
+    if isinstance(error, ProjectQuarantined):
+        raise HTTPException(
+            409, "项目目录已被替换并隔离，请通过重新关联恢复原始目录"
+        ) from error
     if isinstance(error, ProjectStorageMissing):
         raise HTTPException(409, MISSING_DIRECTORY_HINT) from error
     if isinstance(error, ProjectRenameUnsupported):
@@ -198,7 +205,63 @@ async def rename_project(
         ProjectVersionConflict,
         ProjectRenameBlocked,
         ProjectRenameUnsupported,
+        ProjectQuarantined,
         ProjectStorageMissing,
+        ProjectPathViolation,
+        ProjectRegistryUnavailable,
+    ) as error:
+        _raise_project_error(error)
+
+
+@router.get(
+    "/{project_id}/reassociation-candidates",
+    response_model=ProjectReassociationCandidates,
+)
+async def reassociation_candidates(
+    project_id: str,
+    response: Response,
+    user: User = Depends(authenticated_user),
+) -> ProjectReassociationCandidates:
+    workspace = await user_workspace(user)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return ProjectReassociationCandidates(
+            candidates=await project_service.reassociation_candidates(
+                workspace, project_id
+            )
+        )
+    except (
+        ProjectNotFound,
+        ProjectPathViolation,
+        ProjectRegistryUnavailable,
+    ) as error:
+        _raise_project_error(error)
+
+
+@router.post("/{project_id}/reassociate", response_model=ProjectResponse)
+async def reassociate_project(
+    project_id: str,
+    data: ProjectReassociate,
+    user: User = Depends(authenticated_user),
+) -> ProjectResponse:
+    workspace = await user_workspace(user)
+    try:
+        return _response(
+            await project_service.reassociate(
+                workspace,
+                project_id,
+                data.candidate_id,
+                expected_version=data.expected_version,
+                request_id=data.request_id,
+            )
+        )
+    except ProjectRenameBlocked as error:
+        raise HTTPException(
+            409, "候选目录已失效或项目状态已变化，请重新查找候选或处理未决迁移后重试"
+        ) from error
+    except (
+        ProjectNotFound,
+        ProjectVersionConflict,
         ProjectPathViolation,
         ProjectRegistryUnavailable,
     ) as error:
@@ -242,6 +305,10 @@ async def restore_project(
     workspace = await user_workspace(user)
     try:
         return _response(await project_service.restore(workspace, project_id))
+    except ProjectQuarantined as error:
+        raise HTTPException(
+            409, "Project directory was replaced and is quarantined"
+        ) from error
     except ProjectStorageMissing as error:
         raise HTTPException(409, "Original project directory is missing") from error
     except (ProjectNotFound, ProjectPathViolation, ProjectRegistryUnavailable) as error:
@@ -253,6 +320,10 @@ async def sync_registry(user: User = Depends(authenticated_user)) -> dict[str, b
     workspace = await user_workspace(user)
     try:
         return {"synced": await project_service.synchronize(workspace)}
+    except ProjectQuarantined as error:
+        raise HTTPException(
+            409, "Project directory was replaced and is quarantined"
+        ) from error
     except ProjectStorageMissing as error:
         # The workspace stays pending; the user can restore the directory.
         raise HTTPException(409, "Original project directory is missing") from error
