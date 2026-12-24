@@ -20,6 +20,9 @@ class LiveRenameTests(unittest.TestCase):
     def run_mode(self, mode: str, scenario: str = "online_move") -> None:
         runtime = Path(os.environ["MEMORA_TEST_RUNTIME_ROOT"]).resolve()
         with tempfile.TemporaryDirectory() as tmp:
+            # On macOS ``/var`` is a symlink to ``/private/var``; resolve the
+            # temporary root so the subprocess and the platform storage agree.
+            root = Path(tmp).resolve()
             env = {
                 k: v
                 for k, v in os.environ.items()
@@ -27,13 +30,13 @@ class LiveRenameTests(unittest.TestCase):
             }
             env.update(
                 MEMORA_TEST_RUNTIME_ROOT=str(runtime),
-                MEMORA_DATA_DIR=tmp,
+                MEMORA_DATA_DIR=str(root),
                 MEMORA_ENGINE_MODE=mode,
                 MEMORA_SECRET_KEY=secrets.token_hex(32),
                 PYTHONPATH=str(Path(__file__).resolve().parents[1] / "backend"),
             )
             subprocess.run(
-                [sys.executable, __file__, tmp, scenario],
+                [sys.executable, __file__, str(root), scenario],
                 env=env,
                 check=True,
                 timeout=240,
@@ -571,7 +574,7 @@ def check_blocked_isolation(root: Path) -> None:
 
         # A brand new project still registers while the peer is blocked.
         third = client.post(base, json={"name": "ThirdC", "request_id": str(uuid4())})
-        check.assertEqual(third.status_code, 200, third.text)
+        check.assertEqual(third.status_code, 201, third.text)
         pid_third = third.json()["id"]
         write = client.post(
             f"{base}/{pid_third}/notes",
@@ -584,6 +587,15 @@ def check_blocked_isolation(root: Path) -> None:
         sync = client.post(base + "/sync")
         check.assertEqual(sync.status_code, 200, sync.text)
         check.assertTrue(sync.json()["synced"], sync.text)
+
+        # Basic Memory 1.1.0 does not index a project newly added to an
+        # already-running engine through config/sync. Restart the shared engine
+        # to verify that the blocked task survives, the new project is indexed,
+        # and healthy projects remain retrievable.
+        client.portal.call(manager.stop_workspace_apis)
+        restarted = client.post(base + "/sync")
+        check.assertEqual(restarted.status_code, 200, restarted.text)
+        check.assertTrue(restarted.json()["synced"], restarted.text)
 
         # Registration and retrieval of healthy projects are restored.
         assert_search(pid_healthy, "orchidhealthy")

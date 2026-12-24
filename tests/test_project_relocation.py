@@ -74,7 +74,7 @@ class RelocationBase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        self.root = Path(await asyncio.to_thread(os.path.realpath, self.temporary.name))
         self.owner = str(uuid4())
         self.workspace_id = str(uuid4())
         self.engine = create_async_engine(

@@ -1,6 +1,6 @@
 # ADR-0014 项目改名与目录迁移任务
 
-- 状态：B1 已实现并验证 Windows、SQLite、BM 1.1.0 的 isolated 与 shared 在线改名迁移；B2 外部改名后重新关联已实现隔离测试，真实 BM 在线复验待补
+- 状态：B1 已实现并验证 Windows、SQLite、BM 1.1.0 的 isolated 与 shared 在线改名迁移；B2 已实现并通过 macOS、SQLite、BM 1.1.0 的 isolated 与 shared 在线重新关联复验；真实浏览器、NAS、Linux/Docker 与 PostgreSQL 组合待验证
 - 日期：2026-12-22
 - 关联：`docs/architecture.md`、`docs/storage-bm-execution-plan.md`、ADR-0010、ADR-0013
 
@@ -31,8 +31,9 @@
 - `GET /api/workspace/projects/{project_id}/reassociation-candidates` 仅允许所有者列出本人工作区下未被占用的直接子目录：排除归档/删除项目占用、其他未完成迁移任务的目标和临时目录、符号链接/联接点、非法名称、重复目录键以及目录清单与证据不一致的候选。候选不包含物理路径，只返回短期 `candidate_id`、目录名与过期时间。候选记录保存在 `project_reassociation_candidate`，默认 5 分钟有效且成功使用一次后消费。
 - `POST /api/workspace/projects/{project_id}/reassociate` 采用严格请求模型，只接受 `candidate_id`、`expected_version` 和 `request_id`，禁止原始路径字段。服务端在 Workspace 锁、项目门和索引维护互斥内复验候选归属、未过期/未消费、目录清单完全一致、源目录仍缺失、无占用及外部绑定状态，然后在单个事务中创建 `reassociate` 类型的持久化任务（不移动文件）、更新项目目录与根路径、清空旧引擎映射、递增修订号、消费候选并记录审计；提交后沿用 B1 的引擎登记、失败保留 `committed` 与恢复重试流程。无法证明是原项目时不建立授权，未知目录和未知内容保留离线恢复路径，不继承已有 Agent 授权。
 - 数据库迁移 `0011_project_reassociation` 增加 `project_ownership_evidence` 与 `project_reassociation_candidate` 表；前端在缺失目录行提供「重新关联」，展示具体原项目与相对路径，要求用户明确选择候选并以候选 ID 提交；候选为空时只提示离线恢复，不提供原始路径输入。候选过期或冲突后清空旧候选并允许重新查找；引擎不可用时保留同一候选与请求号重试；切换账号或卸载后中止请求并丢弃迟到响应。
+- 上游行为（BM 1.1.0 实测）：运行中的引擎通过 `/v2/projects/config/sync` 新登记项目后不会自动为该目录建立索引，需要重启引擎或显式调用项目索引接口；普通同步不会隐式重启引擎。真实 BM 的 blocked 隔离验收在重启共享引擎后验证新项目登记、索引与检索，blocked 任务和原 UUID 保持不变。
 
 ## 后果
 
-- `tests/test_relocation_live.py` 使用临时数据和真实 BM 进程，检查进程重启、原项目 UUID、文件摘要、重复提交、读取与索引检索；B1 已有真实 BM 证据，B2 在线重新关联尚待真实 BM 1.1.0 复验。B2 已通过隔离测试覆盖离线/引擎登记失败保留 `committed` 后重试、其他用户/项目、占用与归档排除、候选过期/替换及未知内容拒绝。真实浏览器刷新、NAS 同步工具、Linux/Docker 与 PostgreSQL 组合仍待验证。
+- `tests/test_relocation_live.py` 使用临时数据和真实 BM 进程，检查进程重启、原项目 UUID、文件摘要、重复提交、读取与索引检索；B1 已有 Windows 真实 BM 证据，B2 在线重新关联已在 macOS、SQLite、BM 1.1.0 的 isolated 与 shared（含后台恢复优先）复验，blocked 隔离场景通过。B2 已通过隔离测试覆盖离线/引擎登记失败保留 `committed` 后重试、其他用户/项目、占用与归档排除、候选过期/替换及未知内容拒绝。真实浏览器刷新、NAS 同步工具、Linux/Docker 与 PostgreSQL 组合仍待验证。
 - 恢复入口是 `ProjectService.recover()`；blocked 任务保留目录和任务记录，需人工核实后处理，不自动覆盖或删除文件。
