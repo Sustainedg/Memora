@@ -33,11 +33,11 @@ if [ -n "$(git status --porcelain)" ]; then
   exit 1
 fi
 if ! git rev-parse "$TAG" >/dev/null 2>&1; then
-  echo "→ 本地没有 tag $TAG，在 HEAD 上创建"
+  echo "→ 本地没有 tag ${TAG}，在 HEAD 上创建"
   git tag "$TAG"
 fi
 
-echo "→ 发布 $TAG（对应版本 $APP_VERSION）"
+echo "→ 发布 ${TAG}（对应版本 ${APP_VERSION}）"
 
 # ---- 构建前端（wheel 会把 dist 打进包）----
 echo "→ 构建前端"
@@ -79,7 +79,7 @@ if gh release view "$TAG" >/dev/null 2>&1; then
   gh release upload "$TAG" "$STAGE/$ASSET" --clobber
   gh release edit "$TAG" --notes-file "$NOTES"
 elif git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
-  echo "→ 远端已有 tag $TAG，直接挂到该 tag 上"
+  echo "→ 远端已有 tag ${TAG}，直接挂到该 tag 上"
   gh release create "$TAG" "$STAGE/$ASSET" \
     --title "$APP_VERSION" \
     --notes-file "$NOTES" \
