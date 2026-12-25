@@ -9,7 +9,7 @@
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115%2B-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 [![Vue](https://img.shields.io/badge/Vue-3-42b883?logo=vuedotjs&logoColor=white)](https://vuejs.org/)
-[![Release](https://img.shields.io/badge/release-0.0.2-8b5cf6)](https://github.com/Sustainedg/Memora/releases)
+[![Release](https://img.shields.io/badge/release-0.0.3-8b5cf6)](https://github.com/Sustainedg/Memora/releases)
 
 [🚀 三分钟上手](#-三分钟上手) · [🧩 核心概念](#-核心概念) · [❓ 常见问题](#-常见问题) · [📚 文档索引](#-文档索引)
 
@@ -612,7 +612,22 @@ python scripts/check.py             # 日常运行
 
 完整的新增、变更与修复清单见 [CHANGELOG.md](CHANGELOG.md)。当前线上一览：
 
-### v0.0.2 — 2026-12-23（当前版本）
+### v0.0.3 — 2026-12-25（当前版本）
+
+- **引擎候选环境与兼容预检**：候选版本安装在独立 venv 中，不移动、不改动当前活动环境；
+  预检在临时沙箱里验证双用户五项目的配置、登记、检索、重建等能力，跨版本由旧版本真实创建
+  临时 SQLite / PostgreSQL 库并核验重写结果。结果区分 `passed` / `failed` / `not_applicable` /
+  `unverified`，未通过或未验证不会记录为已验证，候选环境会被清理。见 [ADR-0013](docs/decisions/0013-fresh-storage-layout.md)。
+- **受控引擎切换与自动回滚**：切换任务持久化为「候选安装 → 能力验证 → 备份核验 → 停旧进程 →
+  切换 → 业务复验 → 完成 / 自动恢复 / 维护阻断」；切换前生成并核验恢复点，业务复验失败会
+  自动恢复旧版本、配置、数据库、项目文件和映射，无法完整恢复时进入维护阻断并给出恢复指引。
+  PostgreSQL 部署暂不支持本地可验证数据库快照，有迁移风险的切换会被拒绝并保持原引擎。
+- **管理员引擎管理界面**：展示活动环境、指针状态、候选版本、兼容预检记录、任务阶段、回滚与
+  维护阻断/恢复指引；严格区分 PyPI 可安装列表与已验证列表，未实测组合标注「跨版本未验证」或「未验证」。
+- **真实引擎验收**：完成 Basic Memory 1.0.0 → 1.1.0 的 isolated / shared 受控切换与失败回滚
+  演练，并补齐真实 BM 1.1.0 在线重新关联与 blocked 隔离验收。
+
+### v0.0.2 — 2026-12-23
 
 - **更名为 Memora**：发行版、命令、包名、环境变量前缀统一为 `memora` / `MEMORA_`，同时保留
   `basic-memory-platform` 旧命令与 `BMP_` 旧变量、旧包名、旧数据目录，升级无需改脚本。
