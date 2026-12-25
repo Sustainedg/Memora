@@ -17,6 +17,10 @@ from memora.domain.projects import validate_directory_name
 
 MAX_PATH_LENGTH = 2048
 _RAW_SEPARATOR = re.compile(r"[\\/]+")
+LEGACY_RUNTIME_DIRECTORY = "basic-memory-runtime"
+RUNTIME_ENVIRONMENTS_DIRECTORY = "basic-memory-environments"
+RUNTIME_POINTER_FILE = "engine-runtime.json"
+RUNTIME_COMPATIBILITY_FILE = "engine-compatibility.json"
 
 
 class StoragePathViolation(ValueError):
@@ -256,6 +260,103 @@ class SharedEngineStorage:
     @property
     def placeholder_dir(self) -> Path:
         return self.config_dir / "empty"
+
+
+@dataclass(frozen=True)
+class RuntimeEnvironments:
+    """Deployment-wide engine environments and durable upgrade metadata.
+
+    These paths deliberately live outside every user's sync root and outside the
+    shared engine data directory. The legacy ``basic-memory-runtime`` stays the
+    compatible environment whenever no active pointer exists.
+    """
+
+    data_root: Path
+
+    @classmethod
+    def for_root(cls, data_root: str | Path) -> RuntimeEnvironments:
+        root = _absolute_path(data_root, label="数据根目录").resolve()
+        if root.exists() and (not root.is_dir() or _is_link(root)):
+            raise StoragePathViolation("数据根目录无效")
+        return cls(root)
+
+    @property
+    def legacy_root(self) -> Path:
+        return self.data_root / LEGACY_RUNTIME_DIRECTORY
+
+    @property
+    def environments_root(self) -> Path:
+        return self.data_root / RUNTIME_ENVIRONMENTS_DIRECTORY
+
+    @property
+    def pointer_file(self) -> Path:
+        return self.data_root / RUNTIME_POINTER_FILE
+
+    @property
+    def compatibility_file(self) -> Path:
+        return self.data_root / RUNTIME_COMPATIBILITY_FILE
+
+    def environment_root(self, environment_id: str) -> Path:
+        canonical = _canonical_uuid(environment_id, label="环境标识")
+        return self.environments_root / canonical
+
+    def ensure_environments_root(self) -> Path:
+        if not self.data_root.is_dir() or _is_link(self.data_root):
+            raise StoragePathViolation("数据根目录无效")
+        _ensure_directory(self.environments_root, self.data_root)
+        return self.environments_root
+
+
+@dataclass(frozen=True)
+class PreflightSandbox:
+    """Isolated temporary sandbox used by engine compatibility preflight."""
+
+    root: Path
+
+    @classmethod
+    def for_root(cls, root: str | Path) -> PreflightSandbox:
+        path = _absolute_path(root, label="预检沙箱")
+        # Check the link before resolving: a link to a directory would otherwise
+        # be reported as a plain directory and silently accepted.
+        if _is_link(path) or (path.exists() and not path.is_dir()):
+            raise StoragePathViolation("预检沙箱目录无效")
+        return cls(path.resolve())
+
+    @property
+    def cache_dir(self) -> Path:
+        return self.root / "preflight-cache"
+
+    @property
+    def temp_dir(self) -> Path:
+        return self.root / "preflight-tmp"
+
+    @property
+    def home_dir(self) -> Path:
+        return self.root / "preflight-home"
+
+    @property
+    def log_dir(self) -> Path:
+        return self.root / "preflight-logs"
+
+    def user(self, owner_id: str) -> UserStorage:
+        return UserStorage.for_owner(self.root, owner_id)
+
+    def shared(self) -> SharedEngineStorage:
+        return SharedEngineStorage.for_root(self.root)
+
+    def ensure(self) -> PreflightSandbox:
+        if not self.root.exists():
+            self.root.mkdir(mode=0o700)
+        if _is_link(self.root) or not self.root.is_dir():
+            raise StoragePathViolation("预检沙箱目录无效")
+        for directory in (
+            self.cache_dir,
+            self.temp_dir,
+            self.home_dir,
+            self.log_dir,
+        ):
+            _ensure_directory(directory, self.root)
+        return self
 
 
 def _create_chain(path: Path, root: Path) -> None:

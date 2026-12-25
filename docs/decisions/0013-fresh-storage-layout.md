@@ -1,6 +1,6 @@
 # ADR-0013 全新安装的存储布局与 Basic Memory 升级边界
 
-- 状态：目标方案（尚未验收）
+- 状态：目标方案（C1 已实现；C2 未开始，整体尚未验收）
 - 日期：2026-12-21
 - 关联：`docs/storage-bm-execution-plan.md`、ADR-0008、ADR-0009、ADR-0011、ADR-0012
 

@@ -769,6 +769,19 @@ class PlatformAuthTests(unittest.TestCase):
     def _storage_headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.member_token}"}
 
+    def test_engine_compatibility_records_are_administrator_only(self) -> None:
+        url = "/api/admin/engine/compatibility"
+        admin = {"Authorization": f"Bearer {self.admin_token}"}
+        response = self.client.get(url, headers=admin)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertEqual(response.json(), {"records": [], "invalid": False})
+        self.assertEqual(self.client.get(url).status_code, 401)
+        forbidden = self.client.get(
+            url, headers={"Authorization": f"Bearer {self.member_token}"}
+        )
+        self.assertEqual(forbidden.status_code, 403)
+
     def test_workspace_storage_reports_relative_paths_and_statuses(self) -> None:
         """The human storage view never leaks absolute paths and never starts engines."""
         from memora.manager import runtime_active

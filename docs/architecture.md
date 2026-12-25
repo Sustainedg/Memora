@@ -15,12 +15,16 @@
 
 运行时有 isolated 与 shared 两种部署方式，详见 [ADR-0008](decisions/0008-shared-engine.md)。下文个人引擎配置、维护和数据库描述适用于 isolated。shared 将这些职责集中到管理员，共用一个回环 API 进程和引擎数据库。
 
+引擎解释器只由部署级指针 `engine-runtime.json` 决定：未设置指针时使用 `basic-memory-runtime` 兼容环境；指针存在但非法、指向缺失环境或版本不一致时拒绝启动引擎，不回退旧环境。候选版本安装在 `basic-memory-environments/<UUID>/` 的独立 venv 中，使用最终路径创建，不移动已创建的 venv，也不改动当前活动环境。候选安装与预检共用一次部署级互斥，互斥窗口覆盖整个预检：期间拒绝新的引擎启动、重启、索引维护和平台升级，已运行引擎的读写与本地笔记读写不受影响。预检的隔离引擎进程由 `infrastructure/runtime/preflight.py` 单独调度，只服务临时沙箱，不复用 `manager.py` 的产品进程调度。
+
 - 后端是 Python、FastAPI 和异步 SQLAlchemy，代码分层为 api（路由与依赖注入）、application（用例服务）、domain（领域规则与模型）、infrastructure（数据库、配置、笔记存储与适配器）；app.py 只负责应用组装和进程生命周期。
 - 平台元数据包含 User、Workspace、Project、ProjectRenameTask、Agent、AgentCredential、ProjectAgentGrant 和 AuditEvent。一个 User 通过唯一的 owner_id 拥有一个 Workspace。WorkspaceMember 尚未实现。
 - 用户数据位于 MEMORA_DATA_DIR/users/{user_id}/，只包含 config/ 与 project/ 两类内容；每个项目是 project/ 下的一个以项目名命名的目录（初始项目为 project/个人知识库/）。相对同步根为 users/{user_id}/project/。独立模式传入个人配置目录，共享模式传入 MEMORA_DATA_DIR/shared-engine/config。GET /api/workspace/storage 只向本人返回这些相对路径与目录状态（missing、conflict、ready）和登记状态（registered、unregistered；归档项目为 archived），绝不返回绝对路径，也不允许客户端提交根路径。
 - MEMORA_DATABASE_URL 决定部署数据库类型。独立模式按 Workspace 创建 SQLite 文件或 PostgreSQL 数据库。共享模式每个部署使用一个引擎库，与平台库分开。
 - 平台更名为 Memora：发行包、命令、Python 包和环境变量前缀分别是 `memora`、`memora`、`memora` 和 `MEMORA_`。旧命令、`BMP_` 变量、旧包名和旧数据目录通过 `compat/` 与回退读取保留，见 [ADR-0012](decisions/0012-memora-rename.md)。
 - Basic Memory 作为独立安装包运行。独立模式为每个活跃 Workspace 启动一个回环 API 子进程。共享模式由后台启动一个回环 API 子进程，禁止通用代理。
+- 引擎候选预检只在临时沙箱中进行：合成两个用户与五个项目（中文名、含空格名和 Agent 前缀目录），跨版本时由旧版本真实创建临时 SQLite 或 PostgreSQL 库及其副本，重写并核验所有绝对路径、配置、数据库连接和回环端口，候选进程不得写回原目录、原数据库或继承个人密钥。能力结果区分 passed、failed、not_applicable 和 unverified；任一项 failed 或 unverified 都不记录为已验证，安装包版本一致或 HTTP 200 不足以放行。兼容记录写入部署级 `engine-compatibility.json`，按平台版本、BM 来源与目标版本、模式、数据库、操作系统和功能配置区分，不含绝对路径；`GET /api/admin/engine/compatibility` 仅管理员可读，损坏记录报告 invalid 而不是猜测。
+- 候选预检未通过（包括返回 `verified=false` 的记录而非抛出异常）时，候选环境同样被删除；只有已验证的候选环境保留供后续切换使用。引擎进程环境变量改为显式白名单，未列出的主机变量与凭据不会传入引擎进程。
 - 人类用户 JWT 保护项目路由。项目列表、摘要、图谱、笔记读写和 Basic Memory API 代理都校验认证用户所属的 Workspace 与平台 Project ID；兼容笔记路由只访问默认项目。
 - 平台认证依赖统一处理缺失和失效的用户凭证，返回 401 和 `WWW-Authenticate: Bearer`。管理员权限不足返回 403。前端只在 401 对应当前令牌时通知登录失效。
 - 用户可创建、切换、设置默认、改名、归档和恢复 Project。Project 维护独立于 `permission_version` 的 `revision`。改名默认只改显示名。显式移动目录时，`ProjectRenameTask` 保存源和目标、修订号、目录身份、文件清单和已核实的 BM 项目 UUID。排空读写后同卷排他移动，在数据库提交前、重新登记时及开放访问前复验目录。发现两端共存、替换、新写入或归属不明时保留现场并转为 `blocked`。未决项目禁止人类与 Agent 访问，普通发布排除这些项目。

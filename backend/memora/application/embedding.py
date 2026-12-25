@@ -4,7 +4,9 @@ import asyncio
 import json
 from pathlib import Path
 
-from memora.manager import RuntimeStorage, runtime_python, workspace_environment
+from memora import manager
+from memora.infrastructure.runtime.environments import RuntimeSelectionInvalid
+from memora.manager import RuntimeStorage
 
 _MAX_WORKER_OUTPUT = 65_536
 _WORKER = Path(__file__).resolve().parents[1] / "worker.py"
@@ -28,17 +30,26 @@ class EmbeddingService:
     def __init__(self, data_root: Path) -> None:
         self._data_root = data_root
 
-    async def check(self, storage: RuntimeStorage, settings: dict[str, object]) -> None:
-        python = runtime_python(self._data_root)
+    async def _python(self) -> Path:
+        try:
+            python = await asyncio.to_thread(manager.runtime_python, self._data_root)
+        except RuntimeSelectionInvalid as error:
+            # A corrupted or mismatched engine pointer is an unavailable runtime,
+            # not an unhandled error the settings route would surface as a 500.
+            raise EmbeddingRuntimeUnavailable from error
         if not await asyncio.to_thread(python.exists):
             raise EmbeddingRuntimeUnavailable
+        return python
+
+    async def check(self, storage: RuntimeStorage, settings: dict[str, object]) -> None:
+        python = await self._python()
         process = await asyncio.create_subprocess_exec(
             str(python),
             str(_WORKER),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
-            env=workspace_environment(storage),
+            env=manager.workspace_environment(storage),
         )
         request = settings | {"action": "test"}
         try:
@@ -59,13 +70,14 @@ class EmbeddingService:
             raise EmbeddingCheckFailed
 
     async def rebuild(self, storage: RuntimeStorage, project: str, full: bool) -> None:
+        python = await self._python()
         process = await asyncio.create_subprocess_exec(
-            str(runtime_python(self._data_root)),
+            str(python),
             str(_WORKER),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
-            env=workspace_environment(storage),
+            env=manager.workspace_environment(storage),
         )
         try:
             payload = {"action": "index", "project": project, "full": full}

@@ -141,3 +141,16 @@ class IndexJobTests(unittest.IsolatedAsyncioTestCase):
                 "never-persist-in-job",
                 self.storage.snapshot_file.read_text(encoding="utf-8"),
             )
+
+    async def test_restart_reports_a_damaged_pointer_as_runtime_missing(self):
+        from memora import manager
+        from memora.infrastructure.runtime import environments
+
+        layout = environments.RuntimeEnvironments.for_root(self.data_root)
+        layout.pointer_file.write_text("{", encoding="utf-8")
+        with patch.object(manager, "ensure_api_server", return_value={"running": True}):
+            await self.service.restart(self.workspace)
+            await asyncio.wait_for(self.service.tasks["one"], 3)
+        updated = await self.service.current(self.workspace)
+        self.assertEqual(updated.status, "failed")
+        self.assertEqual(updated.error, "runtime_missing")

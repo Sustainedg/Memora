@@ -9,6 +9,7 @@ from sqlalchemy import func, select
 from memora.api.dependencies import project_root
 from memora.api.dependencies import projects as project_service
 from memora.api.workspace import RebuildRequest
+from memora.application.engine_preflight import CompatibilityStore
 from memora.application.indexing import IndexBusy, IndexJob
 from memora.application.installations import (
     Installation,
@@ -195,3 +196,21 @@ async def shared_restart(
         raise HTTPException(409, "共享引擎正在维护") from error
     except OSError as error:
         raise HTTPException(503, "无法保存维护任务") from error
+
+
+@router.get("/admin/engine/compatibility")
+async def engine_compatibility(
+    response: Response,
+    _: User = Depends(administrator),
+) -> dict[str, object]:
+    """Verified engine compatibility evidence, never absolute paths or secrets."""
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        records = await asyncio.to_thread(CompatibilityStore(DATA_ROOT).records)
+    except ValueError:
+        # Corrupt evidence is reported as invalid instead of being guessed at.
+        return {"records": [], "invalid": True}
+    return {
+        "records": [record.model_dump(mode="json") for record in records],
+        "invalid": False,
+    }

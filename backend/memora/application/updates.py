@@ -24,7 +24,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field, ValidationError
 
-from memora import __version__
+from memora import __version__, manager
 from memora.infrastructure.runtime import releases
 from memora.infrastructure.runtime.releases import ReleaseError
 
@@ -134,10 +134,16 @@ class UpdateService:
         async with self._lock:
             if self._task and not self._task.done():
                 raise UpdateBusy
+            if not manager.claim_platform_update():
+                raise UpdateBusy
             job = UpdateJob(action="install", target=version)
-            await asyncio.to_thread(self._write, job)
-            self.current = job
-            self._task = asyncio.create_task(self._run(job), name="memora-update")
+            try:
+                await asyncio.to_thread(self._write, job)
+                self.current = job
+                self._task = asyncio.create_task(self._run(job), name="memora-update")
+            except BaseException:
+                manager.release_platform_update()
+                raise
             return job.model_copy(deep=True)
 
     async def rollback(self, version: str) -> UpdateJob:
@@ -145,10 +151,16 @@ class UpdateService:
         async with self._lock:
             if self._task and not self._task.done():
                 raise UpdateBusy
+            if not manager.claim_platform_update():
+                raise UpdateBusy
             job = UpdateJob(action="rollback", target=version)
-            await asyncio.to_thread(self._write, job)
-            self.current = job
-            self._task = asyncio.create_task(self._run(job), name="memora-update")
+            try:
+                await asyncio.to_thread(self._write, job)
+                self.current = job
+                self._task = asyncio.create_task(self._run(job), name="memora-update")
+            except BaseException:
+                manager.release_platform_update()
+                raise
             return job.model_copy(deep=True)
 
     async def restart(self) -> None:
@@ -185,6 +197,7 @@ class UpdateService:
         finally:
             job.finished_at = datetime.now(UTC)
             await self._finish(job)
+            manager.release_platform_update()
 
     async def _install(self, job: UpdateJob, stage: Callable[[str], None]) -> None:
         if job.target:

@@ -3,15 +3,48 @@
 import asyncio
 import os
 import re
+import shutil
 import sys
 import time
-from importlib.metadata import Distribution
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
+from uuid import uuid4
 
 import httpx
 from packaging.version import Version
 from pydantic import BaseModel, ValidationError
+
+from memora.infrastructure.project_storage import (
+    RuntimeEnvironments,
+    StoragePathViolation,
+)
+from memora.infrastructure.runtime.environments import (
+    RuntimeSelectionInvalid,
+    active_environment,
+    environment_python,
+    environment_version,
+    new_pointer,
+    runtime_python,
+    sites,
+    write_pointer,
+)
+
+__all__ = [
+    "CandidateEnvironment",
+    "Catalog",
+    "InstallError",
+    "Progress",
+    "environment_python",
+    "environment_version",
+    "install_candidate",
+    "install_package",
+    "installed_version",
+    "installation_status",
+    "pip_event",
+    "releases",
+    "runtime_python",
+]
 
 
 class Progress(Protocol):
@@ -30,6 +63,7 @@ class Catalog(BaseModel):
     latest_version: str | None
     versions: list[str]
     update_available: bool
+    selection_error: str | None = None
 
 
 class FileInfo(BaseModel):
@@ -40,40 +74,14 @@ class Index(BaseModel):
     releases: dict[str, list[FileInfo]]
 
 
-def runtime_python(data_root: Path) -> Path:
-    return (
-        data_root
-        / "basic-memory-runtime"
-        / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    )
-
-
-def _sites(env: Path) -> list[Path]:
-    if os.name == "nt":
-        return [env / "Lib" / "site-packages"]
-    return list((env / "lib").glob("python*/site-packages"))
-
-
-def _version(data_root: Path) -> str | None:
-    """Read dist-info without starting pip or decoding localized console text."""
-    python = runtime_python(data_root)
-    if not python.is_file():
-        return None
-    env = python.parent.parent
-    versions = set()
-    for site in _sites(env):
-        for dist in site.glob("basic_memory-*.dist-info"):
-            try:
-                metadata = Distribution.at(dist).metadata
-                if metadata.get("Name", "").lower().replace("_", "-") == "basic-memory":
-                    versions.add(Version(metadata.get("Version", "")))
-            except (OSError, ValueError):
-                continue
-    return str(max(versions)) if versions else None
-
-
 async def installed_version(data_root: Path) -> str | None:
-    return await asyncio.to_thread(_version, data_root)
+    def read() -> str | None:
+        selection = active_environment(data_root)
+        if not selection.python.is_file():
+            return None
+        return environment_version(selection.root)
+
+    return await asyncio.to_thread(read)
 
 
 async def releases() -> list[str]:
@@ -97,7 +105,12 @@ async def releases() -> list[str]:
 async def installation_status(
     data_root: Path, *, local_only: bool = False
 ) -> dict[str, object]:
-    current = await installed_version(data_root)
+    selection_error: str | None = None
+    try:
+        current = await installed_version(data_root)
+    except RuntimeSelectionInvalid:
+        current = None
+        selection_error = "invalid_runtime_pointer"
     options = [] if local_only else await releases()
     latest = options[0] if options else None
     return Catalog(
@@ -108,6 +121,7 @@ async def installation_status(
         update_available=bool(
             current and latest and Version(latest) > Version(current)
         ),
+        selection_error=selection_error,
     ).model_dump()
 
 
@@ -141,7 +155,7 @@ def _name(name: str) -> str:
 def _written(env: Path, planned: set[str], started: int) -> int:
     """Count only planned distributions with RECORD written during this invocation."""
     seen = set()
-    for site in _sites(env):
+    for site in sites(env):
         for info in site.glob("*.dist-info"):
             name = _name(info.name.removesuffix(".dist-info").rsplit("-", 1)[0])
             try:
@@ -221,12 +235,16 @@ async def _run(command: list[str], progress: Progress, timeout_seconds: int) -> 
 
 
 async def install_package(root: Path, version: str, progress: Progress) -> str:
-    python = runtime_python(root)
+    try:
+        selection = await asyncio.to_thread(active_environment, root)
+    except RuntimeSelectionInvalid as error:
+        # An untrusted pointer must never be bypassed by creating the legacy
+        # environment: that would silently change which interpreter runs.
+        raise InstallError("runtime_selection_invalid") from error
+    python = selection.python
     progress("environment", "")
     if not python.is_file():
-        await _run(
-            [sys.executable, "-m", "venv", str(python.parent.parent)], progress, 120
-        )
+        await _run([sys.executable, "-m", "venv", str(selection.root)], progress, 120)
     progress("resolving", "basic-memory")
     await _run(
         [
@@ -245,7 +263,76 @@ async def install_package(root: Path, version: str, progress: Progress) -> str:
         900,
     )
     progress("verifying", "")
-    installed = await installed_version(root)
+    installed = await asyncio.to_thread(environment_version, selection.root)
     if installed != version:
         raise InstallError("verification_failed")
+    if not selection.legacy:
+        # Upgrading the active environment in place keeps the pointer and the
+        # installed package consistent; nothing else is switched by this path.
+        await asyncio.to_thread(
+            write_pointer, root, new_pointer(selection.environment_id, installed)
+        )
     return installed
+
+
+@dataclass(frozen=True)
+class CandidateEnvironment:
+    """One isolated candidate runtime, created at its final path."""
+
+    environment_id: str
+    root: Path
+    python: Path
+    version: str
+
+
+async def install_candidate(
+    data_root: Path, version: str, progress: Progress
+) -> CandidateEnvironment:
+    """Create a fresh candidate environment without touching the active one."""
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) or len(version) > 32:
+        raise InstallError("invalid_version")
+    try:
+        layout = RuntimeEnvironments.for_root(data_root)
+        layout.ensure_environments_root()
+    except (StoragePathViolation, OSError) as error:
+        raise InstallError("environment_failed") from error
+    environment_id = str(uuid4())
+    try:
+        env_root = layout.environment_root(environment_id)
+    except (StoragePathViolation, ValueError) as error:
+        raise InstallError("environment_failed") from error
+    if env_root.exists() or env_root.is_symlink():
+        raise InstallError("environment_conflict")
+    attempted = False
+    try:
+        progress("environment", "")
+        attempted = True
+        await _run([sys.executable, "-m", "venv", str(env_root)], progress, 120)
+        python = environment_python(env_root)
+        if not python.is_file():
+            raise InstallError("environment_failed")
+        progress("resolving", "basic-memory")
+        await _run(
+            [
+                str(python),
+                "-m",
+                "pip",
+                "install",
+                "--no-input",
+                "--disable-pip-version-check",
+                "--progress-bar",
+                "off",
+                f"basic-memory=={version}",
+            ],
+            progress,
+            900,
+        )
+        progress("verifying", "")
+        installed = await asyncio.to_thread(environment_version, env_root)
+        if installed != version:
+            raise InstallError("verification_failed")
+        return CandidateEnvironment(environment_id, env_root, python, installed)
+    except BaseException:
+        if attempted and env_root.parent == layout.environments_root:
+            await asyncio.to_thread(shutil.rmtree, env_root, ignore_errors=True)
+        raise

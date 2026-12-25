@@ -14,9 +14,12 @@ from sqlalchemy.engine import make_url
 from memora.infrastructure.deployment import data_root as resolve_data_root
 from memora.infrastructure.deployment import load_config
 from memora.infrastructure.project_storage import prepare_engine_paths
+from memora.infrastructure.runtime.environments import RuntimeSelectionInvalid
 from memora.infrastructure.runtime.packages import (
+    CandidateEnvironment,
     InstallError,
     Progress,
+    install_candidate,
     install_package,
     releases,
     runtime_python,
@@ -41,6 +44,28 @@ _install_lock = asyncio.Lock()
 _maintenance: set[Path] = set()
 _index_users: set[Path] = set()
 _install_requested = False
+_platform_update = False
+
+#: The only host variables an engine process may inherit. Everything else
+#: (credentials, platform overrides, cache locations) is dropped by omission.
+_ALLOWED_ENGINE_ENV = {
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "OS",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TMP",
+    "TEMP",
+    "TMPDIR",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+}
 
 #: Republishes the authorized project map before any engine process starts.
 _publisher: Callable[[RuntimeStorage], Awaitable[bool]] | None = None
@@ -56,7 +81,7 @@ def set_publisher(
 
 def claim_install() -> bool:
     global _install_requested
-    if _install_requested or _index_users or _maintenance:
+    if _install_requested or _index_users or _maintenance or _platform_update:
         return False
     _install_requested = True
     return True
@@ -67,12 +92,31 @@ def release_install() -> None:
     _install_requested = False
 
 
+def claim_platform_update() -> bool:
+    """Reserve the deployment against engine installs, indexing and restarts."""
+    global _platform_update
+    if _platform_update or _install_requested or _index_users or _maintenance:
+        return False
+    _platform_update = True
+    return True
+
+
+def release_platform_update() -> None:
+    global _platform_update
+    _platform_update = False
+
+
 def index_claimed(home: Path) -> bool:
     return home in _index_users or home in _maintenance
 
 
 def claim_index(home: Path) -> bool:
-    if _install_requested or home in _index_users or home in _maintenance:
+    if (
+        _install_requested
+        or _platform_update
+        or home in _index_users
+        or home in _maintenance
+    ):
         return False
     _index_users.add(home)
     return True
@@ -122,7 +166,7 @@ async def index_maintenance(home: Path) -> AsyncIterator[None]:
     """
     key = getattr(home, "engine_start_dir", home)
     async with _api_locks.setdefault(key, asyncio.Lock()):
-        if _install_lock.locked() or key in _maintenance:
+        if _install_lock.locked() or _platform_update or key in _maintenance:
             raise RuntimeError("Runtime busy")
         _maintenance.add(key)
         try:
@@ -188,16 +232,14 @@ async def provision_workspace_database(workspace_id: str) -> dict[str, str]:
 
 def workspace_environment(storage: RuntimeStorage) -> dict[str, str]:
     """Build an isolated Basic Memory environment without host per-user overrides."""
-    environment = os.environ.copy()
-    for key in tuple(environment):
-        if key.startswith(("BASIC_MEMORY_", "MEMORA_", "BMP_")) or key in {
-            "OPENAI_API_KEY",
-            "OPENAI_BASE_URL",
-            "FASTEMBED_CACHE_PATH",
-        }:
-            environment.pop(key)
+    # An allowlist, not a denylist: a host variable that was never named here
+    # (including any new credential suffix) cannot reach the engine process.
+    environment = {
+        key: os.environ[key] for key in _ALLOWED_ENGINE_ENV if key in os.environ
+    }
     environment["BASIC_MEMORY_CONFIG_DIR"] = str(storage.basic_memory_dir)
     environment["BASIC_MEMORY_HOME"] = str(storage.placeholder_dir)
+    environment["PYTHONUTF8"] = "1"
     return environment
 
 
@@ -212,11 +254,43 @@ async def install_or_upgrade(
         raise InstallError("invalid_version")
     target = version or options[0]
     async with _install_lock:
-        if _maintenance or _index_users:
+        if _maintenance or _index_users or _platform_update:
             raise InstallError("index_busy")
         progress("stopping", "")
         await stop_workspace_apis()
         return await install_package(data_root, target, progress)
+
+
+async def install_candidate_locked(
+    data_root: Path, *, version: str, progress: Progress
+) -> CandidateEnvironment:
+    """Install one candidate while the caller holds ``candidate_reservation()``."""
+    if not _install_lock.locked():
+        raise InstallError("install_busy")
+    return await install_candidate(data_root, version, progress)
+
+
+@asynccontextmanager
+async def candidate_reservation() -> AsyncIterator[None]:
+    """Hold the whole deployment still while a candidate is installed and verified.
+
+    A preflight reads the active interpreter and the real project
+    configuration, so an install, index run, maintenance task or platform
+    update that slipped in between would make its evidence describe a
+    deployment that no longer exists. The claim covers both steps.
+    """
+    if not claim_install():
+        raise InstallError("install_busy")
+    try:
+        async with _install_lock:
+            if _maintenance or _index_users or _platform_update:
+                raise InstallError("index_busy")
+            # Existing engine processes keep serving local requests. New starts,
+            # restarts, index maintenance and platform updates are refused while
+            # the candidate is being prepared and verified.
+            yield
+    finally:
+        release_install()
 
 
 def _installing() -> dict[str, object]:
@@ -227,11 +301,21 @@ async def ensure_api_server(
     storage: RuntimeStorage, data_root: Path
 ) -> dict[str, object]:
     """Start this workspace's private Basic Memory HTTP API on loopback."""
+    # Deployment-wide guards run before any storage access: an update or install
+    # must never touch a workspace runtime, not even to resolve its lock key.
+    if _platform_update:
+        return {"running": False, "reason": "Platform update in progress"}
     key = storage.engine_start_dir
     if key in _maintenance:
         return {"running": False, "reason": "Index maintenance"}
+    # A candidate install or preflight holds the deployment lock, but an engine
+    # that is already serving must keep answering local requests. Only starting
+    # a new process needs the free lock.
     if _install_lock.locked():
-        return _installing()
+        running = running_runtime_url(storage)
+        if running is None:
+            return _installing()
+        return {"running": True, "url": running}
     async with _api_locks.setdefault(key, asyncio.Lock()):
         return await _ensure_api_server(storage, data_root)
 
@@ -241,13 +325,18 @@ async def _ensure_api_server(
 ) -> dict[str, object]:
     """Perform the start-or-check work while the workspace lock is held."""
     key = storage.engine_start_dir
-    if _install_lock.locked():
-        return _installing()
-    python = runtime_python(data_root)
-    if not python.exists():
-        return {"running": False, "reason": "Basic Memory is not installed"}
+    if _platform_update:
+        return {"running": False, "reason": "Platform update in progress"}
     process = _api_processes.get(key)
     if process is None or process.returncode is not None or key not in _ports:
+        if _install_lock.locked():
+            return _installing()
+        try:
+            python = runtime_python(data_root)
+        except RuntimeSelectionInvalid:
+            return {"running": False, "reason": "Runtime selection invalid"}
+        if not python.exists():
+            return {"running": False, "reason": "Basic Memory is not installed"}
         async with _install_lock:
             # Every engine process is started here, so the authorized project
             # map is republished at the only point that can spawn one. A failed
@@ -279,6 +368,8 @@ async def _ensure_api_server(
             if process.returncode is None:
                 process.kill()
             await asyncio.wait_for(process.wait(), 5)
+            _api_processes.pop(key, None)
+            _ports.pop(key, None)
             if isinstance(error, asyncio.CancelledError):
                 raise
             return {"running": False, "reason": "Runtime failed to bind"}
@@ -311,8 +402,12 @@ async def _ensure_api_server(
 
 async def restart_workspace(storage: RuntimeStorage, data_root: Path) -> bool:
     """Reload this workspace's configuration without stopping other tenants."""
+    # Deployment-wide guards run before any storage access so a platform update
+    # never touches a workspace runtime, not even to resolve its lock key.
+    if _install_lock.locked() or _platform_update:
+        return False
     key = storage.engine_start_dir
-    if _install_lock.locked() or key in _maintenance or key in _index_users:
+    if key in _maintenance or key in _index_users:
         return False
     async with _api_locks.setdefault(key, asyncio.Lock()):
         process = _api_processes.pop(key, None)

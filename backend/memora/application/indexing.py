@@ -22,6 +22,7 @@ from memora.infrastructure.project_storage import (
     SharedEngineStorage,
     UserStorage,
 )
+from memora.infrastructure.runtime.environments import RuntimeSelectionInvalid
 from memora.infrastructure.runtime.layout import (
     SharedEngine,
     shared_engine,
@@ -258,9 +259,13 @@ class IndexService:
                 else nullcontext()
             ):
                 if job.operation == "restart":
-                    if not await asyncio.to_thread(
-                        manager.runtime_python(self.root).is_file
-                    ):
+                    try:
+                        python = await asyncio.to_thread(
+                            manager.runtime_python, self.root
+                        )
+                    except RuntimeSelectionInvalid as error:
+                        raise EmbeddingRuntimeUnavailable from error
+                    if not await asyncio.to_thread(python.is_file):
                         raise EmbeddingRuntimeUnavailable
                     async with asyncio.timeout(120):
                         async with manager.index_maintenance(key):

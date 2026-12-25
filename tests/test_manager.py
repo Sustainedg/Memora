@@ -51,12 +51,14 @@ class RuntimeConfigurationTests(unittest.TestCase):
                     "OPENAI_API_KEY": "host-secret",
                     "BASIC_MEMORY_DATABASE_URL": "postgresql://shared",
                     "MEMORA_SECRET_KEY": "platform-secret",
+                    "UNRELATED_HOST_SETTING": "host-only",
                 },
             ):
                 environment = manager.workspace_environment(storage)
             self.assertNotIn("OPENAI_API_KEY", environment)
             self.assertNotIn("BASIC_MEMORY_DATABASE_URL", environment)
             self.assertNotIn("MEMORA_SECRET_KEY", environment)
+            self.assertNotIn("UNRELATED_HOST_SETTING", environment)
             self.assertEqual(
                 environment["BASIC_MEMORY_CONFIG_DIR"], str(storage.basic_memory_dir)
             )
