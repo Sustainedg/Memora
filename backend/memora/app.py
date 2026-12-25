@@ -63,7 +63,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     from memora.application.indexing import IndexService
     from memora.application.installations import InstallationService
     from memora.application.updates import UpdateService
-    from memora.manager import stop_workspace_apis
+    from memora.infrastructure.engines.factory import default_engine
 
     installs = InstallationService(DATA_ROOT, session_factory=sessions)
     await installs.recover()
@@ -80,7 +80,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         await application.state.indexing.close()
         await installs.close()
         await updates.close()
-        await stop_workspace_apis()
+        await default_engine(DATA_ROOT).runtime.stop_all()
         await engine.dispose()
 
 

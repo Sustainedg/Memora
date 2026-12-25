@@ -3,7 +3,6 @@
 import asyncio
 from pathlib import Path
 
-import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict
@@ -28,12 +27,11 @@ from memora.application.projects import (
     ProjectStorageMissing,
 )
 from memora.auth import authenticated_user, user_workspace
+from memora.domain.engine import EngineUnavailableError
 from memora.infrastructure.db.models import Project, User, Workspace
-from memora.infrastructure.db.session import DATA_ROOT
-from memora.infrastructure.notes.views import (
-    resolve_project_bindings,
+from memora.infrastructure.notes.local_views import (
+    local_summary_async,
     workspace_graph,
-    workspace_summary,
 )
 from memora.infrastructure.project_storage import (
     StoragePathViolation,
@@ -41,19 +39,43 @@ from memora.infrastructure.project_storage import (
     project_directory_state,
 )
 from memora.infrastructure.runtime.layout import shared_engine
-from memora.manager import (
-    ensure_api_server,
-    restart_workspace,
-    runtime_active,
-    switch_maintenance_active,
-)
 
 router = APIRouter(prefix="/api", tags=["workspace"])
+
+
+def switch_maintenance_active() -> bool:
+    return projects.engine.runtime.is_switch_maintenance_active()
 
 
 def _require_private_engine() -> None:
     if shared_engine():
         raise HTTPException(403, "Private engine required")
+
+
+async def _project_summary(
+    engine: object,
+    scope: object,
+    root: Path | None,
+    memory_project_id: str | None,
+    *,
+    include_previews: bool = True,
+    vectors_only: bool = False,
+) -> dict[str, object]:
+    """Compose the local Project summary with engine-owned vector statistics."""
+    summary = await local_summary_async(
+        root,
+        include_previews=include_previews,
+        scan_notes=not vectors_only,
+    )
+    vectors = await engine.indexing.vector_stats(scope, memory_project_id)
+    summary["vectors"] = vectors.to_dict()
+    try:
+        config = await engine.config.read_raw_config(scope)
+    except (OSError, ValueError):
+        config = {}
+    if config:
+        summary["database_backend"] = config.get("database_backend", "sqlite")
+    return summary
 
 
 class RebuildRequest(BaseModel):
@@ -93,17 +115,23 @@ async def vector_status(
     )
     async with project_access(user, project_id, Action.SUMMARY) as access:
         workspace, project = access.workspace, access.project
-        storage = projects.storage(workspace)
+        engine = projects.engine
+        scope = engine.scope_for_workspace(workspace)
         external = await projects.resolve_memory_id(workspace, project)
         if project.memory_project_id and project.memory_project_id != external:
             external = None
-        stats = await workspace_summary(
-            storage, access.root, external, include_previews=False, vectors_only=True
+        stats = await _project_summary(
+            engine,
+            scope,
+            access.root,
+            external,
+            include_previews=False,
+            vectors_only=True,
         )
         return {
             "job": job,
             "vectors": stats["vectors"],
-            "running": runtime_active(storage.engine_start_dir),
+            "running": engine.runtime.is_running(scope),
             "sync_pending": workspace.sync_pending or not external,
         }
 
@@ -203,15 +231,18 @@ async def workspace_storage_view(
         # Read the engine registry at most once per request instead of once per
         # ready project, so a PostgreSQL-backed engine never opens a connection
         # for every row in the storage view.
+        engine = projects.engine
         bindings = (
-            await resolve_project_bindings(projects.storage(workspace), ready_roots)
+            await engine.registry.resolve_bindings(
+                engine.scope_for_workspace(workspace), ready_roots
+            )
             if ready_roots
             else {}
         )
         for entry, item, root, archived in prepared:
             if not archived and root is not None:
                 binding = bindings.get(root)
-                external = binding[0] if binding else None
+                external = binding.external_id if binding else None
                 entry["registration"] = (
                     "registered"
                     if external and item.memory_project_id == external
@@ -261,21 +292,27 @@ async def dashboard_status(
 ) -> dict[str, object]:
     async with project_access(user, project_id, Action.SUMMARY) as access:
         workspace, project = access.workspace, access.project
-        storage = projects.storage(workspace)
-        runtime = await ensure_api_server(storage, DATA_ROOT)
+        engine = projects.engine
+        scope = engine.scope_for_workspace(workspace)
+        status = await engine.runtime.ensure_ready(scope)
+        runtime: dict[str, object] = {"running": status.running}
+        if status.reason:
+            runtime["reason"] = status.reason
+        if status.installing:
+            runtime["installing"] = True
         root = access.root
         memory_project_id = (
             await projects.resolve_memory_id(workspace, project)
-            if runtime.get("running")
+            if status.running
             else None
         )
         if project.memory_project_id and project.memory_project_id != memory_project_id:
             memory_project_id = None
-        summary = await workspace_summary(storage, root, memory_project_id)
+        summary = await _project_summary(engine, scope, root, memory_project_id)
         return {
             **summary,
             "project": project_payload(project),
-            "runtime": {k: v for k, v in runtime.items() if k != "url"},
+            "runtime": runtime,
             "sync_pending": workspace.sync_pending or not memory_project_id,
             "api_base": ""
             if shared_engine()
@@ -308,46 +345,49 @@ async def _proxy_project_memory(
         or any(segment in {".", ".."} for segment in path.split("/"))
     ):
         raise HTTPException(404, "Basic Memory route not found")
-    storage = projects.storage(workspace)
-    runtime = await ensure_api_server(storage, DATA_ROOT)
-    if not runtime.get("running"):
-        raise HTTPException(
-            503, str(runtime.get("reason", "Basic Memory is unavailable"))
-        )
+    engine = projects.engine
+    if engine.proxy is None:
+        raise HTTPException(404, "Basic Memory route not found")
+    if not engine.capabilities.supports_http_proxy:
+        raise HTTPException(403, "Private engine required")
+    scope = engine.scope_for_workspace(workspace)
+    status = await engine.runtime.ensure_ready(scope)
+    if not status.running:
+        raise HTTPException(503, str(status.reason or "Basic Memory is unavailable"))
 
     memory_project_id = await projects.resolve_memory_id(workspace, project)
     if not memory_project_id or (
         project.memory_project_id and project.memory_project_id != memory_project_id
     ):
         raise HTTPException(409, "Project mapping needs synchronization")
-    runtime_url = runtime.get("url")
-    if not isinstance(runtime_url, str):
-        raise HTTPException(503, "Basic Memory API has no active endpoint")
     try:
-        async with httpx.AsyncClient(timeout=60, trust_env=False) as client:
-            upstream = await client.request(
-                request.method,
-                f"{runtime_url}/v2/projects/{memory_project_id}/{path}",
-                params=[
-                    (k, v)
-                    for k, v in request.query_params.multi_items()
-                    if k != "project_id"
-                ],
-                content=await request.body(),
-                headers={
-                    key: value
-                    for key, value in request.headers.items()
-                    if key.lower() not in {"host", "authorization", "content-length"}
-                },
-            )
-    except httpx.HTTPError as error:
-        raise HTTPException(
-            502, "Could not reach the workspace Basic Memory API"
-        ) from error
+        upstream = await engine.proxy.forward_project_request(
+            scope,
+            memory_project_id,
+            method=request.method,
+            path=path,
+            query_params=[
+                (k, v)
+                for k, v in request.query_params.multi_items()
+                if k != "project_id"
+            ],
+            headers={
+                key: value
+                for key, value in request.headers.items()
+                if key.lower() not in {"host", "authorization", "content-length"}
+            },
+            body=await request.body(),
+        )
+    except EngineUnavailableError as error:
+        if error.code == "proxy_unreachable":
+            raise HTTPException(
+                502, "Could not reach the workspace Basic Memory API"
+            ) from error
+        raise HTTPException(503, str(error) or "Basic Memory is unavailable") from error
     return Response(
         content=upstream.content,
         status_code=upstream.status_code,
-        media_type=upstream.headers.get("content-type"),
+        media_type=upstream.media_type,
         headers={
             key: value
             for key, value in upstream.headers.items()
@@ -393,4 +433,6 @@ async def memory_api_proxy(
 async def restart(user: User = Depends(authenticated_user)) -> dict[str, bool]:
     workspace = await user_workspace(user)
     _require_private_engine()
-    return {"running": await restart_workspace(projects.storage(workspace), DATA_ROOT)}
+    engine = projects.engine
+    scope = engine.scope_for_workspace(workspace)
+    return {"running": await engine.runtime.restart(scope)}

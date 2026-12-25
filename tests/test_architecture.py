@@ -90,6 +90,80 @@ def path_concatenations(source: str) -> list[tuple[int, str]]:
     return sorted(found)
 
 
+# Engine interface boundary rules. Only the application composition root
+# (app.py / infrastructure.engines.factory) may assemble a concrete engine.
+ENGINE_IMPLEMENTATION_PACKAGES = (
+    "memora.infrastructure.engines.basic_memory",
+    "memora.infrastructure.engines.fake",
+)
+ENGINE_FORBIDDEN_APPLICATION_ROOTS = {
+    "memora.manager",
+    "memora.infrastructure.config",
+    "memora.infrastructure.runtime.registry",
+    "memora.infrastructure.notes.views",
+    "memora.infrastructure.notes.adapter",
+    "httpx",
+    "sqlite3",
+    "asyncpg",
+    "basic_memory",
+}
+# First-round exemptions with explicit single-line reasons. API has none.
+APPLICATION_IMPORT_EXEMPTIONS: dict[Path, frozenset[str] | None] = {
+    # C1 engine preflight is out of first-round scope.
+    Path("application/engine_preflight.py"): None,
+    # C2 controlled switch is out of first-round scope.
+    Path("application/engine_switch.py"): None,
+    # C2 recovery point handling is out of first-round scope.
+    Path("application/engine_recovery.py"): None,
+    # C2 installation job orchestration is out of first-round scope.
+    Path("application/installations.py"): None,
+    # Platform self-upgrade coordination lock is out of first-round scope.
+    Path("application/updates.py"): None,
+    # Only asyncpg is allowed here for first-run platform PostgreSQL setup.
+    Path("application/initialization.py"): frozenset({"asyncpg"}),
+}
+
+
+def _matches_root(name: str, root: str) -> bool:
+    return name == root or name.startswith(root + ".")
+
+
+def engine_interface_violation(layer: str, relative: Path, name: str) -> str | None:
+    if layer == "domain":
+        if name.startswith(ROOT.name + ".") and name.split(".")[1] != "domain":
+            return "domain imports another platform layer"
+        if name.split(".")[0] in {
+            "fastapi",
+            "starlette",
+            "sqlalchemy",
+            "alembic",
+            "httpx",
+            "basic_memory",
+            "os",
+            "pathlib",
+            "shutil",
+            "subprocess",
+            "sqlite3",
+        }:
+            return "domain imports a forbidden platform/engine/framework module"
+    if layer not in {"domain", "application", "api"}:
+        return None
+    if any(_matches_root(name, prefix) for prefix in ENGINE_IMPLEMENTATION_PACKAGES):
+        return "only app.py/factory.py may assemble a concrete engine"
+    if layer not in {"application", "api"}:
+        return None
+    if layer == "application" and relative in APPLICATION_IMPORT_EXEMPTIONS:
+        allowed = APPLICATION_IMPORT_EXEMPTIONS[relative]
+        if allowed is None:
+            return None
+        if any(_matches_root(name, root) for root in allowed):
+            return None
+    for root in ENGINE_FORBIDDEN_APPLICATION_ROOTS:
+        if _matches_root(name, root):
+            return f"{layer} imports forbidden boundary module {root}"
+    return None
+
+
 class ArchitectureTests(unittest.TestCase):
     def test_layer_dependencies(self):
         for layer in ("domain", "application"):
@@ -134,6 +208,105 @@ def read():
         names = list(imports(source, "memora.domain"))
         self.assertEqual([forbidden("domain", n) for n in names], [True, True, False])
         self.assertTrue(forbidden("application", names[0]))
+
+    def test_engine_interface_boundaries(self):
+        for layer in ("domain", "application", "api"):
+            files = sorted((ROOT / layer).rglob("*.py"))
+            self.assertTrue(files, layer)
+            for path in files:
+                package = ".".join(path.parent.relative_to(ROOT.parent).parts)
+                relative = path.relative_to(ROOT)
+                with self.subTest(path=relative):
+                    violations = [
+                        (name, reason)
+                        for name in imports(path.read_text(encoding="utf-8"), package)
+                        if (reason := engine_interface_violation(layer, relative, name))
+                    ]
+                    self.assertEqual(violations, [])
+
+    def test_engine_boundary_guard_detects_aliases_and_nested_imports(self):
+        source = """
+from memora import manager as m
+def read():
+    import httpx as client
+    from memora.infrastructure.config import workspace_configs
+    from memora.infrastructure.runtime.registry import sync_registry
+    from memora.infrastructure.notes.views import read_project_registry
+    from memora.infrastructure.notes.adapter import BasicMemoryAdapter
+    from memora.infrastructure.engines.basic_memory import dialect
+    import basic_memory as bm
+    import sqlite3 as db
+"""
+        names = list(imports(source, "memora.api.projects"))
+        violations = {
+            name
+            for name in names
+            if engine_interface_violation("api", Path("api/workspace.py"), name)
+        }
+        for required in (
+            "memora.manager",
+            "httpx",
+            "memora.infrastructure.config",
+            "memora.infrastructure.runtime.registry",
+            "memora.infrastructure.notes.views",
+            "memora.infrastructure.notes.adapter",
+            "memora.infrastructure.engines.basic_memory.dialect",
+            "basic_memory",
+            "sqlite3",
+        ):
+            self.assertTrue(
+                any(
+                    violation == required or violation.startswith(required + ".")
+                    for violation in violations
+                ),
+                required,
+            )
+        self.assertIsNotNone(
+            engine_interface_violation(
+                "application",
+                Path("application/projects.py"),
+                "memora.infrastructure.engines.basic_memory.search_client",
+            )
+        )
+        self.assertIsNone(
+            engine_interface_violation(
+                "domain",
+                Path("domain/engine.py"),
+                "memora.domain.engine",
+            )
+        )
+        self.assertIsNotNone(
+            engine_interface_violation("domain", Path("domain/engine.py"), "pathlib")
+        )
+        # The first-round initialization exemption allows only asyncpg.
+        self.assertIsNone(
+            engine_interface_violation(
+                "application", Path("application/initialization.py"), "asyncpg"
+            )
+        )
+        self.assertIsNotNone(
+            engine_interface_violation(
+                "application",
+                Path("application/initialization.py"),
+                "memora.manager",
+            )
+        )
+        self.assertIsNotNone(
+            engine_interface_violation(
+                "application",
+                Path("application/initialization.py"),
+                "httpx",
+            )
+        )
+        # API has zero exemptions.
+        self.assertIsNotNone(
+            engine_interface_violation(
+                "api", Path("api/workspace.py"), "memora.manager"
+            )
+        )
+        self.assertIsNotNone(
+            engine_interface_violation("api", Path("api/workspace.py"), "httpx")
+        )
 
     def test_configuration_does_not_export_secrets(self):
         def mutations(source: str) -> list[int]:

@@ -79,13 +79,24 @@ class IndexedSearchMappingTests(unittest.IsolatedAsyncioTestCase):
     """A stale mapping or an inconsistent numbering refuses the whole request."""
 
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.project_root = self.root / "project"
+        import json
+
+        from memora.infrastructure.project_storage import (
+            UserStorage,
+            ensure_user_layout,
+        )
+
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.storage = UserStorage.for_owner(self.root, str(uuid4()))
+        ensure_user_layout(self.storage)
+        self.project_root = self.storage.project_root("project")
         self.project_root.mkdir()
         (self.project_root / "note.md").write_text("body", encoding="utf-8")
         self.external_id = str(uuid4())
-        self.database = self.root / "memory.db"
-        database = sqlite3.connect(self.database)
+        self.storage.config_file.write_text(
+            json.dumps({"database_backend": "sqlite"}), encoding="utf-8"
+        )
+        database = sqlite3.connect(self.storage.database)
         database.executescript(
             "CREATE TABLE project (id INTEGER PRIMARY KEY, external_id TEXT, path TEXT);"
             f"INSERT INTO project VALUES (1, '{self.external_id}', "
@@ -94,47 +105,41 @@ class IndexedSearchMappingTests(unittest.IsolatedAsyncioTestCase):
         database.close()
 
     def _registry(self):
-        project = type(
-            "Project",
-            (),
-            {"id": str(uuid4()), "memory_project_id": self.external_id},
-        )()
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
 
-        class _Storage:
-            config_file = self.root / "config.json"
-            database = self.database
+        from memora.infrastructure.engines.basic_memory.config_store import (
+            BasicMemoryConfigStore,
+        )
+        from memora.infrastructure.engines.basic_memory.search_client import (
+            BasicMemorySearchClient,
+        )
+        from memora.infrastructure.engines.fake import FakeEngine
 
-        class _History:
-            def __init__(self, root):
-                self.root = root
-
-            def history_dir(self, project_id):
-                return self.root / "history"
-
-        class _Registry:
-            def storage(self, workspace):
-                return storage
-
-            def user_storage(self, workspace):
-                return history
-
-            async def project_root(self, workspace, item):
-                return project_root_path
-
-            async def runtime_url(self, workspace):
-                return "http://localhost"
-
-        storage = _Storage()
-        history = _History(self.root)
-        project_root_path = self.project_root
-        registry = _Registry()
-        return registry, project
+        engine = FakeEngine()
+        engine.search = BasicMemorySearchClient(
+            runtime=engine.runtime,
+            registry=engine.registry,
+            data_root=self.root,
+            config=BasicMemoryConfigStore(self.root),
+        )
+        workspace = SimpleNamespace(
+            id=str(uuid4()),
+            owner_id=self.storage.owner_id,
+            data_dir=str(self.storage.home),
+        )
+        project = SimpleNamespace(id=str(uuid4()), memory_project_id=self.external_id)
+        registry = SimpleNamespace(
+            engine=engine,
+            project_root=AsyncMock(return_value=self.project_root),
+        )
+        return registry, project, workspace
 
     async def test_inconsistent_numbering_is_refused_as_a_mapping_problem(self):
         from memora.application.projects import ProjectRegistryUnavailable
         from memora.application.search import indexed_search
 
-        registry, project = self._registry()
+        registry, project, workspace = self._registry()
         url = "http://localhost/v2/search/"
         response = httpx.Response(
             200,
@@ -146,18 +151,18 @@ class IndexedSearchMappingTests(unittest.IsolatedAsyncioTestCase):
             self.assertRaises(ProjectRegistryUnavailable),
         ):
             await indexed_search(
-                registry, None, [project], "pet", "indexed", scoped=True
+                registry, workspace, [project], "pet", "indexed", scoped=True
             )
 
     async def test_stale_mapping_is_refused_before_the_engine_is_called(self):
         from memora.application.projects import ProjectRegistryUnavailable
         from memora.application.search import indexed_search
 
-        registry, project = self._registry()
+        registry, project, workspace = self._registry()
         project.memory_project_id = str(uuid4())
         with patch.object(httpx.AsyncClient, "request") as request:
             with self.assertRaises(ProjectRegistryUnavailable):
                 await indexed_search(
-                    registry, None, [project], "pet", "indexed", scoped=True
+                    registry, workspace, [project], "pet", "indexed", scoped=True
                 )
             request.assert_not_called()

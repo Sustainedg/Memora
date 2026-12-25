@@ -17,7 +17,6 @@ from memora.application.projects import (
 from memora.auth import authenticated_user, user_workspace
 from memora.domain.agents import AgentConflict
 from memora.infrastructure.db.models import User
-from memora.manager import switch_maintenance_active
 
 router = APIRouter(prefix="/api/workspace/agents", tags=["Agent management"])
 
@@ -44,7 +43,7 @@ async def list_agents(
 async def create_agent(
     data: AgentCreate, user: User = Depends(authenticated_user)
 ) -> dict[str, str]:
-    if switch_maintenance_active():
+    if projects.engine.runtime.is_switch_maintenance_active():
         raise HTTPException(409, "引擎切换维护中，暂不接受写入，请稍后重试")
     try:
         project = await projects.create(

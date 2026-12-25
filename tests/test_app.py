@@ -768,7 +768,16 @@ class PlatformAuthTests(unittest.TestCase):
         base = "/api/workspace/projects"
         project_id = self.client.get(base, headers=owner).json()[0]["id"]
         url = f"{base}/{project_id}"
-        with patch("memora.api.workspace.ensure_api_server") as runtime:
+        from memora.api.dependencies import projects as project_service
+
+        with (
+            patch.object(
+                project_service.engine.runtime, "ensure_ready", new_callable=AsyncMock
+            ) as runtime,
+            patch.object(
+                project_service.engine.search, "search", new_callable=AsyncMock
+            ) as search,
+        ):
             for method, path, body in (
                 ("GET", f"/api/dashboard?project_id={project_id}", None),
                 ("GET", f"/api/workspace/graph?project_id={project_id}", None),
@@ -783,13 +792,17 @@ class PlatformAuthTests(unittest.TestCase):
                     result = self.client.request(method, path, headers=other, json=body)
                     self.assertEqual(result.status_code, 404)
             runtime.assert_not_awaited()
+            search.assert_not_awaited()
 
     def test_registry_failure_does_not_block_reads_or_duplicate_create(self) -> None:
         headers = {"Authorization": f"Bearer {self.member_token}"}
         base = "/api/workspace/projects"
         request = {"name": "Offline", "request_id": "1" * 36}
-        with patch(
-            "memora.application.projects.workspace_configs.sync_project_registry",
+        from memora.api.dependencies import projects as project_service
+
+        with patch.object(
+            project_service.engine.registry,
+            "publish_projects",
             side_effect=OSError("unavailable"),
         ) as publish:
             created = self.client.post(base, headers=headers, json=request)
@@ -1142,17 +1155,17 @@ class PlatformAuthTests(unittest.TestCase):
                 "/api/workspace/projects", headers=headers, json={"name": name}
             )
             self.assertEqual(created.status_code, 201, created.text)
-        from memora.infrastructure.notes import views
+        from memora.infrastructure.engines.basic_memory import db_inspector
 
         calls = 0
-        original = views.read_project_registry
+        original = db_inspector.read_project_registry
 
-        async def counting(storage: views.ViewStorage):
+        async def counting(storage, config):
             nonlocal calls
             calls += 1
-            return await original(storage)
+            return await original(storage, config)
 
-        with patch.object(views, "read_project_registry", side_effect=counting):
+        with patch.object(db_inspector, "read_project_registry", side_effect=counting):
             body = self.client.get("/api/workspace/storage", headers=headers).json()
         ready = [
             item
@@ -1528,9 +1541,13 @@ class PrivateAgentTests(unittest.TestCase):
         self.assertEqual(
             self.client.post(control + "/disable", headers=self.other).status_code, 404
         )
+        from memora.api.dependencies import projects as project_service
+
         with (
             patch("memora.application.projects.ProjectService.project_root") as root,
-            patch("memora.application.projects.ProjectService.runtime_url") as upstream,
+            patch.object(
+                project_service.engine.runtime, "ensure_ready", new_callable=AsyncMock
+            ) as upstream,
         ):
             for pid in (b, c, personal, "not-a-uuid", str(uuid4())):
                 if pid == c:
@@ -1675,8 +1692,11 @@ class PrivateAgentTests(unittest.TestCase):
                 self.assertEqual(set((_root / "users").glob("*/project/*")), before)
             finally:
                 db.execute("DROP TRIGGER abort_private")
-        with patch(
-            "memora.application.projects.workspace_configs.sync_project_registry",
+        from memora.api.dependencies import projects as project_service
+
+        with patch.object(
+            project_service.engine.registry,
+            "publish_projects",
             side_effect=OSError,
         ):
             created = self.client.post(self.management, headers=self.owner, json=data)
@@ -2177,13 +2197,22 @@ class StreamableMCPTests(unittest.IsolatedAsyncioTestCase):
                 ).json()
                 if p["visibility"] == "user_private"
             )
+            from memora.api.dependencies import projects as project_service
+
             with (
                 patch(
                     "memora.application.projects.ProjectService.project_root"
                 ) as root,
-                patch(
-                    "memora.application.projects.ProjectService.runtime_url"
+                patch.object(
+                    project_service.engine.runtime,
+                    "ensure_ready",
+                    new_callable=AsyncMock,
                 ) as runtime,
+                patch.object(
+                    project_service.engine.search,
+                    "search",
+                    new_callable=AsyncMock,
+                ) as runtime_search,
             ):
                 for denied in [bid, foreign, personal, "invalid"]:
                     mixed = await a.call_tool(
@@ -2205,6 +2234,7 @@ class StreamableMCPTests(unittest.IsolatedAsyncioTestCase):
                         )
                 root.assert_not_called()
                 runtime.assert_not_called()
+                runtime_search.assert_not_called()
             for name, params in [
                 ("list_projects", {"workspace_id": pid}),
                 ("read_note", {"path": "same.md"}),
@@ -2324,8 +2354,9 @@ class StartupResilienceTests(unittest.IsolatedAsyncioTestCase):
         stop = AsyncMock()
         fake_engine = SimpleNamespace(dispose=AsyncMock())
         application = SimpleNamespace(state=SimpleNamespace())
+        resolved_root = await asyncio.to_thread(lambda: _root.resolve())
         with (
-            patch.object(app_module, "DATA_ROOT", _root),
+            patch.object(app_module, "DATA_ROOT", resolved_root),
             patch.object(app_module, "assert_database_current", new=AsyncMock()),
             patch("memora.api.dependencies.projects", fake_projects),
             patch("memora.application.indexing.IndexService", FakeIndex),

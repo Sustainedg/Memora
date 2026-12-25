@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import asdict, dataclass
+from pathlib import Path
 
 from memora.application.agents import AgentService
 from memora.application.projects import (
@@ -17,15 +18,28 @@ from memora.domain.agents import (
     IndexMode,
     SearchMode,
 )
-from memora.infrastructure.notes.adapter import (
-    BasicMemoryAdapter,
-)
+from memora.infrastructure.notes import local_views
 from memora.infrastructure.notes.filesystem import markdown_files
-from memora.manager import switch_maintenance_active
 
 
 class EngineSwitchMaintenance(RuntimeError):
     """Writes are paused while a switch uses a verified recovery point."""
+
+
+@dataclass(frozen=True)
+class LocalNotes:
+    """Read-only local Project notes without an upstream HTTP adapter."""
+
+    root: Path
+    history: Path
+
+    async def graph(self) -> dict[str, list[dict[str, object]]]:
+        return await local_views.workspace_graph(self.root)
+
+    def previews(
+        self, query: str = "", paths: list[str] | None = None
+    ) -> list[dict[str, str]]:
+        return local_views.note_previews(self.root, query, paths)
 
 
 @dataclass(frozen=True)
@@ -39,9 +53,12 @@ class AgentMemory:
     @asynccontextmanager
     async def scope(
         self, project_id: str, action: AgentAction
-    ) -> AsyncIterator[BasicMemoryAdapter]:
+    ) -> AsyncIterator[LocalNotes]:
         writing = action in {AgentAction.CREATE, AgentAction.UPDATE, AgentAction.DELETE}
-        if writing and switch_maintenance_active():
+        if (
+            writing
+            and self.agents.projects.engine.runtime.is_switch_maintenance_active()
+        ):
             raise EngineSwitchMaintenance
         async with (
             self.agents.projects.workspace_lock(self.actor.workspace_id)
@@ -65,7 +82,7 @@ class AgentMemory:
                 )
                 result = "failed"
                 try:
-                    yield BasicMemoryAdapter(root, history)
+                    yield LocalNotes(root, history)
                     result = "success"
                 finally:
                     if writing or project.visibility == "workspace_shared":

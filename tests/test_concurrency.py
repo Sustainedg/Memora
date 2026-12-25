@@ -25,6 +25,13 @@ from memora.infrastructure.project_storage import (
     ensure_user_layout,
 )
 
+
+def compat_engine(root):
+    from tests import legacy_engine
+
+    return legacy_engine.compat_engine(Path(root))
+
+
 PROJECT_NAME = "个人知识库"
 
 
@@ -173,7 +180,7 @@ class ProjectRootValidationTests(unittest.IsolatedAsyncioTestCase):
             outside.mkdir()
             workspace = _ValidationWorkspace(str(storage.home), storage.owner_id)
             project = _ValidationProject(str(outside))
-            service = ProjectService(None, base)
+            service = ProjectService(None, base, engine=compat_engine(base))
             with self.assertRaises(ProjectPathViolation):
                 await asyncio.to_thread(
                     service._validate_project_root, workspace, project
@@ -183,7 +190,7 @@ class ProjectRootValidationTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
             storage = _storage(base)
-            service = ProjectService(None, base)
+            service = ProjectService(None, base, engine=compat_engine(base))
             workspace = _ValidationWorkspace(str(storage.home), storage.owner_id)
             create_project_directory(storage, PROJECT_NAME)
             sibling = create_project_directory(storage, "另一个项目")
@@ -198,7 +205,7 @@ class ProjectRootValidationTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
             storage = _storage(base)
-            service = ProjectService(None, base)
+            service = ProjectService(None, base, engine=compat_engine(base))
             workspace = _ValidationWorkspace(str(storage.home), storage.owner_id)
             root = create_project_directory(storage, PROJECT_NAME)
             project = _ValidationProject(str(root))
@@ -223,7 +230,9 @@ class RegistryCoordinationTests(unittest.IsolatedAsyncioTestCase):
             ),
             tempfile.TemporaryDirectory() as root,
         ):
-            registry = ProjectService(None, Path(root))
+            registry = ProjectService(
+                None, Path(root), engine=compat_engine(Path(root))
+            )
             entered = asyncio.Event()
             waiting = asyncio.Event()
 
@@ -262,7 +271,7 @@ class StartupPublicationTests(unittest.IsolatedAsyncioTestCase):
         ):
             base = Path(temporary)
             storage = _storage(base)
-            service = ProjectService(None, base)
+            service = ProjectService(None, base, engine=compat_engine(base))
             workspace = _ValidationWorkspace(str(storage.home), storage.owner_id)
             keep = create_project_directory(storage, PROJECT_NAME)
             gone = create_project_directory(storage, "已移走")
@@ -287,7 +296,7 @@ class StartupPublicationTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(service, "_all_for_workspace", side_effect=records),
                 patch.object(service, "_mark_pending", side_effect=mark),
                 patch(
-                    "memora.application.projects.workspace_configs.sync_project_registry",
+                    "tests.legacy_engine.workspace_configs.sync_project_registry",
                     side_effect=capture,
                 ),
             ):
@@ -311,7 +320,7 @@ class StartupPublicationTests(unittest.IsolatedAsyncioTestCase):
         ):
             base = Path(temporary)
             storage = _storage(base)
-            service = ProjectService(None, base)
+            service = ProjectService(None, base, engine=compat_engine(base))
             workspace = _ValidationWorkspace(str(storage.home), storage.owner_id)
             create_project_directory(storage, PROJECT_NAME)
 
@@ -337,7 +346,7 @@ class StartupPublicationTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(service, "_all_for_workspace", side_effect=records),
                 patch.object(service, "_mark_pending", side_effect=mark),
                 patch(
-                    "memora.application.projects.workspace_configs.sync_project_registry",
+                    "tests.legacy_engine.workspace_configs.sync_project_registry",
                     side_effect=capture,
                 ),
             ):
@@ -360,7 +369,7 @@ class ModeSwitchTests(unittest.IsolatedAsyncioTestCase):
             base = Path(temporary)
             first = _storage(base)
             second = _storage(base)
-            service = ProjectService(None, base)
+            service = ProjectService(None, base, engine=compat_engine(base))
             workspaces = [
                 _ValidationWorkspace(str(first.home), first.owner_id),
                 _ValidationWorkspace(str(second.home), second.owner_id),
@@ -384,7 +393,7 @@ class ModeSwitchTests(unittest.IsolatedAsyncioTestCase):
             with (
                 patch.object(service, "_all_for_workspace", side_effect=records),
                 patch(
-                    "memora.application.projects.workspace_configs.sync_project_registry",
+                    "tests.legacy_engine.workspace_configs.sync_project_registry",
                     side_effect=capture,
                 ),
             ):

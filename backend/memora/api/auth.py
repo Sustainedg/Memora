@@ -10,20 +10,18 @@ from memora.application.accounts import (
     ProfileConflict,
 )
 from memora.auth import authenticated_user
-from memora.infrastructure.config import workspace_configs
 from memora.infrastructure.db.models import User
 from memora.infrastructure.db.session import DATA_ROOT, sessions
 from memora.infrastructure.runtime.layout import shared_engine
-from memora.manager import switch_maintenance_active
 from memora.schemas import Credentials, LoginCredentials
 
 router = APIRouter(prefix="/api", tags=["accounts"])
-account_service = AccountService(sessions, DATA_ROOT, workspace_configs)
+account_service = AccountService(sessions, DATA_ROOT)
 
 
 @router.post("/register")
 async def register(data: Credentials) -> dict[str, str]:
-    if switch_maintenance_active():
+    if account_service.engine.runtime.is_switch_maintenance_active():
         raise HTTPException(409, "引擎切换维护中，暂不接受写入，请稍后重试")
     try:
         access_token = await account_service.register(str(data.email), data.password)

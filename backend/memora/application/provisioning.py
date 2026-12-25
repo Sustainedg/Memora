@@ -5,8 +5,8 @@ from pathlib import Path
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from memora.domain.engine import EngineDeploymentMode, EngineScope
 from memora.domain.projects import INITIAL_PROJECT_NAME, directory_key
-from memora.infrastructure.config import WorkspaceConfigStore
 from memora.infrastructure.db.models import (
     Project,
     ProjectOwnershipEvidence,
@@ -72,27 +72,43 @@ async def add_initial_ownership_evidence(
 
 
 async def publish_workspace_files(
-    store: WorkspaceConfigStore,
+    engine: object,
     storage: UserStorage,
     project_root: Path,
     database_settings: dict[str, str],
+    *,
+    workspace_id: str | None = None,
 ) -> None:
     """Create the directory and the Basic Memory config of one workspace."""
     await asyncio.to_thread(
         ensure_initial_project_directory, storage, INITIAL_PROJECT_NAME
     )
-    await store.initialize(storage, project_root, database_settings)
+    scope = EngineScope(
+        scope_id=str(workspace_id or storage.owner_id),
+        mode=EngineDeploymentMode.ISOLATED,
+        owner_id=storage.owner_id,
+        workspace_data_dir=str(storage.home),
+    )
+    await engine.registry.initialize_scope(  # type: ignore[attr-defined]
+        scope, project_root, database_settings
+    )
 
 
 async def create_workspace(
     session: AsyncSession,
     root: Path,
     user: User,
-    store: WorkspaceConfigStore,
+    engine: object,
     database_settings: dict[str, str],
 ) -> None:
     storage, project_root, project = await add_workspace_rows(session, root, user)
-    await publish_workspace_files(store, storage, project_root, database_settings)
+    await publish_workspace_files(
+        engine,
+        storage,
+        project_root,
+        database_settings,
+        workspace_id=project.workspace_id,
+    )
     await add_initial_ownership_evidence(
         session,
         project.workspace_id,

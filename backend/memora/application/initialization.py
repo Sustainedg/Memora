@@ -18,7 +18,7 @@ from memora.application.provisioning import (
     add_workspace_rows,
     publish_workspace_files,
 )
-from memora.infrastructure.config import WorkspaceConfigStore
+from memora.domain.engine import EngineDeploymentMode, EngineScope
 from memora.infrastructure.db.initialization import (
     OccupiedDatabase,
     initial_engine,
@@ -86,28 +86,17 @@ class InitialSettings(BaseModel):
             raise ValueError("API 地址必须以 http:// 或 https:// 开头")
         return address
 
-    def engine_values(self) -> dict[str, object]:
-        model, dimensions = {
-            "zh": ("BAAI/bge-small-zh-v1.5", 512),
-            "en": ("BAAI/bge-small-en-v1.5", 384),
-            "openai": ("text-embedding-3-small", 1536),
-        }.get(self.model, (self.embedding_model or "", self.dimensions or 0))
-        values: dict[str, object] = {
-            "semantic_embedding_provider": "openai"
-            if self.model in {"openai", "custom"}
-            else "fastembed",
-            "semantic_embedding_model": model,
-            "semantic_embedding_dimensions": dimensions,
-            "reranker_enabled": self.rerank,
-            "reranker_provider": "fastembed",
-            "reranker_model": "jinaai/jina-reranker-v1-tiny-en",
-        }
-        if self.model in {"openai", "custom"}:
-            if self.api_base:
-                values["semantic_embedding_api_base"] = self.api_base
-            if self.api_key:
-                values["semantic_embedding_api_key"] = self.api_key.get_secret_value()
-        return values
+    def wizard_values(self, engine: object) -> dict[str, object]:
+        return engine.config.initial_wizard_values(  # type: ignore[attr-defined]
+            self.model,
+            embedding_model=self.embedding_model,
+            dimensions=self.dimensions,
+            api_base=self.api_base,
+            api_key=(
+                self.api_key.get_secret_value() if self.api_key is not None else None
+            ),
+            rerank=self.rerank,
+        )
 
 
 def engine_requirement(settings: InitialSettings) -> str | None:
@@ -153,23 +142,26 @@ async def _committed(engine: AsyncEngine, root: Path) -> bool:
 async def initialize(root: Path, settings: InitialSettings) -> None:
     if await recover_publication(root):
         return
+    from memora.infrastructure.engines.factory import default_engine
+
+    knowledge = default_engine(root)
     saved = Deployment(
         secret=secrets.token_urlsafe(48),
         database_url=settings.postgres.url() if settings.postgres else None,
         admin_id=str(uuid4()),
     )
-    engine = initial_engine(root, saved)
-    store = WorkspaceConfigStore()
+    platform_engine = initial_engine(root, saved)
     pending = root / "deployment.pending"
+    wizard_values = settings.wizard_values(knowledge)
     record = PendingInstallation(
         secret=saved.secret,
         database_url=saved.database_url,
         admin_id=saved.admin_id,
-        engine=settings.engine_values(),
+        engine=wizard_values,
     )
     try:
         try:
-            async with engine.begin() as connection:
+            async with platform_engine.begin() as connection:
                 dialect = connection.dialect.name
                 if dialect == "sqlite":
                     await connection.exec_driver_sql("BEGIN IMMEDIATE")
@@ -213,11 +205,17 @@ async def initialize(root: Path, settings: InitialSettings) -> None:
         except (SQLAlchemyError, OSError) as error:
             # The connection or the transaction failed before anything was
             # committed, so the record must not lock the next attempt.
-            if not await _committed(engine, root):
+            if not await _committed(platform_engine, root):
                 await asyncio.to_thread(pending.unlink, True)
             raise error
-        await publish_workspace_files(store, storage, project_root, {})
-        async with AsyncSession(engine) as session:
+        await publish_workspace_files(
+            knowledge,
+            storage,
+            project_root,
+            {},
+            workspace_id=initial_identity[0],
+        )
+        async with AsyncSession(platform_engine) as session:
             await add_initial_ownership_evidence(
                 session, *initial_identity, project_root
             )
@@ -225,12 +223,17 @@ async def initialize(root: Path, settings: InitialSettings) -> None:
         shared = SharedEngineStorage.for_root(root)
         await asyncio.to_thread(ensure_shared_layout, shared)
         database = await shared_database(root, saved.database_url)
-        await store.initialize(shared, shared.main_root, database)
-        await store.update(shared, settings.engine_values())
+        shared_scope = EngineScope(
+            scope_id="shared-engine", mode=EngineDeploymentMode.SHARED
+        )
+        await knowledge.registry.initialize_scope(
+            shared_scope, shared.main_root, database
+        )
+        await knowledge.config.update_settings(shared_scope, wizard_values)
         if dialect == "sqlite":
             await asyncio.to_thread((root / "platform.db").chmod, 0o600)
     finally:
-        await engine.dispose()
+        await platform_engine.dispose()
     await asyncio.to_thread(
         private_write, root / "deployment.json", saved.model_dump_json()
     )

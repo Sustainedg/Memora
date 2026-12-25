@@ -20,13 +20,15 @@ from memora.application.projects import (
     ProjectStorageMissing,
 )
 from memora.auth import user_workspace
+from memora.domain.engine import EngineDeploymentMode, EngineScope
 from memora.infrastructure.db.models import Project, User, Workspace
 from memora.infrastructure.db.session import DATA_ROOT, sessions
-from memora.manager import ensure_api_server, set_publisher, switch_maintenance_active
+from memora.infrastructure.engines.factory import bind_runtime, default_engine
 
 logger = logging.getLogger(__name__)
 
-projects = ProjectService(sessions, DATA_ROOT, ensure_api_server)
+
+projects = ProjectService(sessions, DATA_ROOT, engine=default_engine(DATA_ROOT))
 agents = AgentService(sessions, projects)
 
 
@@ -57,7 +59,7 @@ async def publish_before_start(storage: object) -> bool:
         # A published map that still registers a now-missing directory must not
         # start the engine: Basic Memory would recreate that directory and
         # clobber a project awaiting offline reassociation.
-        return published and await projects.engine_start_safe(storage)
+        return published and await projects.engine_start_safe(storage, shared=True)
     if not isinstance(storage, UserStorage):
         return True
     for workspace in await projects.maintenance_workspaces():
@@ -73,11 +75,28 @@ async def publish_before_start(storage: object) -> bool:
                 shared=False,
                 include_project_ids=include,
             )
-            return published and await projects.engine_start_safe(storage)
+            return published and await projects.engine_start_safe(storage, workspace)
     return True
 
 
-set_publisher(publish_before_start)
+async def publish_scope_before_start(scope: EngineScope) -> bool:
+    from memora.infrastructure.project_storage import (
+        SharedEngineStorage,
+        UserStorage,
+    )
+
+    if scope.mode == EngineDeploymentMode.SHARED:
+        storage: object = SharedEngineStorage.for_root(DATA_ROOT)
+    else:
+        storage = UserStorage.for_workspace(
+            DATA_ROOT, scope.owner_id or "", scope.workspace_data_dir or ""
+        )
+    return await publish_before_start(storage)
+
+
+_default_engine = default_engine(DATA_ROOT)
+bind_runtime(_default_engine.runtime)
+_default_engine.runtime.set_pre_start_hook(publish_scope_before_start)
 
 
 MISSING_DIRECTORY_HINT = (
@@ -107,7 +126,10 @@ async def project_access(
     user: User, project_id: str | None, action: Action
 ) -> AsyncIterator[ProjectAccess]:
     """Drain project-scoped file access across a relocation task."""
-    if action is Action.WRITE and switch_maintenance_active():
+    if (
+        action is Action.WRITE
+        and projects.engine.runtime.is_switch_maintenance_active()
+    ):
         raise HTTPException(409, "引擎切换维护中，暂不接受写入，请稍后重试")
     workspace = await user_workspace(user)
     if workspace.owner_id != user.id or not isinstance(action, Action):

@@ -7,7 +7,7 @@ import json
 import logging
 import os
 import unicodedata
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -18,6 +18,12 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from memora.application.ports.engine import ProjectRegistrationSpec
+from memora.domain.engine import (
+    EngineDeploymentMode,
+    EngineError,
+    EngineScope,
+)
 from memora.domain.projects import (
     AGENT_PREFIX,
     agent_project_name,
@@ -25,7 +31,6 @@ from memora.domain.projects import (
     validate_agent_name,
     validate_project_name,
 )
-from memora.infrastructure.config import workspace_configs
 from memora.infrastructure.db.models import (
     Agent,
     AuditEvent,
@@ -36,7 +41,6 @@ from memora.infrastructure.db.models import (
     ProjectRenameTask,
     Workspace,
 )
-from memora.infrastructure.notes.views import read_project_registry, registry_key
 from memora.infrastructure.project_storage import (
     ProjectDirectoryMissing,
     SharedEngineStorage,
@@ -60,22 +64,17 @@ from memora.infrastructure.project_storage import (
 from memora.infrastructure.runtime.layout import (
     SharedEngine,
     shared_engine,
+    shared_name,
     user_storage,
     workspace_storage,
 )
-from memora.infrastructure.runtime.registry import (
-    project_index_status,
-    sync_registry,
-    update_project_path,
-)
-from memora.manager import (
-    index_maintenance,
-    provision_workspace_database,
-    running_runtime_url,
-    runtime_active,
-)
 
 logger = logging.getLogger(__name__)
+
+
+def registry_key(raw: str) -> str:
+    """Normalize one engine path so registrations can be compared exactly."""
+    return os.path.normcase(str(Path(raw).resolve()))
 
 
 class ProjectNotFound(Exception):
@@ -154,12 +153,16 @@ class ProjectService:
         self,
         session_factory: async_sessionmaker[AsyncSession],
         data_root: Path,
-        runtime_ensure: Callable[[object, Path], Awaitable[dict[str, object]]]
-        | None = None,
+        *,
+        engine: object | None = None,
     ) -> None:
         self._sessions = session_factory
         self._data_root = data_root
-        self._runtime_ensure = runtime_ensure
+        if engine is None:
+            from memora.infrastructure.engines.factory import default_engine
+
+            engine = default_engine(data_root)
+        self._engine = engine
         self._instance = asyncio.Lock()
         self._owner: asyncio.Task[object] | None = None
         self._locks: dict[str, asyncio.Lock] = {}
@@ -167,6 +170,180 @@ class ProjectService:
         self._publication_scope: contextvars.ContextVar[frozenset[str]] = (
             contextvars.ContextVar("publication_scope", default=frozenset())
         )
+
+    @property
+    def engine(self) -> object:
+        return self._engine
+
+    def _scope(self, workspace: Workspace | None = None, *, shared: bool = False):
+        if shared:
+            return self.engine.shared_scope()
+        if workspace is None:
+            raise ValueError("Workspace is required for an engine scope")
+        return self.engine.scope_for_workspace(workspace)
+
+    def _scope_for_storage(self, storage: object, *, shared: bool = False):
+        if shared or isinstance(storage, SharedEngineStorage):
+            return self.engine.shared_scope()
+        owner = getattr(storage, "owner_id", None)
+        home = getattr(storage, "home", None)
+        return EngineScope(
+            scope_id=str(owner),
+            mode=EngineDeploymentMode.ISOLATED,
+            owner_id=str(owner) if owner is not None else None,
+            workspace_data_dir=str(home) if home is not None else None,
+        )
+
+    def _scope_for(
+        self,
+        workspace: Workspace | None,
+        storage: object,
+        *,
+        shared: bool = False,
+    ):
+        if shared or workspace is None:
+            return self._scope_for_storage(storage, shared=shared)
+        return self._scope(workspace)
+
+    async def _config_read(
+        self,
+        workspace: Workspace | None,
+        storage: object,
+        *,
+        shared: bool = False,
+    ) -> dict[str, object]:
+        return await self.engine.config.read_raw_config(
+            self._scope_for(workspace, storage, shared=shared)
+        )
+
+    async def _config_update(
+        self,
+        workspace: Workspace | None,
+        storage: object,
+        values: dict[str, object],
+        *,
+        shared: bool = False,
+    ) -> dict[str, object]:
+        return await self.engine.config.update_settings(
+            self._scope_for(workspace, storage, shared=shared), values
+        )
+
+    async def _config_initialize(
+        self,
+        workspace: Workspace | None,
+        storage: object,
+        main_root: Path,
+        settings: dict[str, str],
+        *,
+        shared: bool = False,
+    ) -> None:
+        await self.engine.registry.initialize_scope(
+            self._scope_for(workspace, storage, shared=shared), main_root, settings
+        )
+
+    async def _registry_rows(
+        self,
+        workspace: Workspace | None,
+        storage: object,
+        *,
+        shared: bool = False,
+    ) -> list[tuple[int, str, str]] | None:
+        bindings = await self.engine.registry.read_bindings(
+            self._scope_for(workspace, storage, shared=shared)
+        )
+        if bindings is None:
+            return None
+        return [
+            (
+                int(binding.internal_ref)
+                if isinstance(binding.internal_ref, int)
+                else 0,
+                binding.external_id,
+                str(binding.root_path),
+            )
+            for binding in bindings
+        ]
+
+    async def _registered_path_keys(
+        self,
+        workspace: Workspace | None,
+        storage: object,
+        *,
+        shared: bool = False,
+    ) -> set[str]:
+        return await self.engine.registry.registered_path_keys(
+            self._scope_for(workspace, storage, shared=shared)
+        )
+
+    def _active(self, workspace: Workspace, storage: object) -> bool:
+        return self.engine.runtime.is_running(self._scope(workspace))
+
+    def _running_url(self, workspace: Workspace, storage: object) -> str | None:
+        return self.engine.runtime.running_url(self._scope(workspace))
+
+    async def _ensure_runtime(
+        self, workspace: Workspace, storage: object
+    ) -> dict[str, object]:
+        scope = self._scope(workspace)
+        status = await self.engine.runtime.ensure_ready(scope)
+        url = self.engine.runtime.running_url(scope) if status.running else None
+        return {
+            "running": status.running,
+            "url": url,
+            "reason": status.reason,
+            "installing": status.installing,
+        }
+
+    def _maintenance(self, workspace: Workspace, storage: object):
+        return self.engine.runtime.maintenance_session(self._scope(workspace))
+
+    async def _sync_upstream(self, workspace: Workspace) -> None:
+        try:
+            await self.engine.registry.sync_registry(self._scope(workspace))
+        except EngineError as error:
+            raise ProjectRegistryUnavailable from error
+
+    async def _relocate_upstream(
+        self,
+        workspace: Workspace,
+        external_id: str,
+        target: Path,
+    ) -> None:
+        try:
+            await self.engine.registry.relocate_project(
+                self._scope(workspace), external_id, target
+            )
+        except EngineError as error:
+            raise ProjectRegistryUnavailable from error
+
+    async def _index_status(
+        self,
+        workspace: Workspace,
+        external_id: str,
+    ) -> dict[str, object] | None:
+        try:
+            snapshot = await self.engine.registry.index_status(
+                self._scope(workspace), external_id
+            )
+        except (EngineError, OSError, ValueError):
+            return None
+        return snapshot.to_dict()
+
+    async def _registered_entries(
+        self,
+        workspace: Workspace | None,
+        storage: object,
+        *,
+        shared: bool = False,
+    ) -> dict[str, tuple[str, str]]:
+        """Raw registered config entries keyed by normalized path."""
+        try:
+            entries = await self.engine.registry.registered_entries_by_path_key(
+                self._scope_for(workspace, storage, shared=shared)
+            )
+        except (OSError, ValueError):
+            return {}
+        return {key: (key, raw) for key, raw in entries.items()}
 
     @asynccontextmanager
     async def coordinate(self) -> AsyncIterator[None]:
@@ -228,17 +405,25 @@ class ProjectService:
         workspaces = await self.maintenance_workspaces()
         if shared:
             storage = SharedEngineStorage.for_root(self._data_root)
-            if not await workspace_configs.read(storage):
-                settings = await provision_workspace_database("shared")
+            if not await self._config_read(None, storage, shared=True):
+                settings = await self.engine.config.provision_workspace_database(
+                    "shared"
+                )
                 settings.pop("database_name", None)
-                await workspace_configs.initialize(storage, storage.main_root, settings)
+                await self._config_initialize(
+                    None, storage, storage.main_root, settings, shared=True
+                )
         else:
             for workspace in workspaces:
                 storage = self.user_storage(workspace)
-                if "database_backend" not in await workspace_configs.read(storage):
-                    settings = await provision_workspace_database(workspace.owner_id)
+                if "database_backend" not in await self._config_read(
+                    workspace, storage
+                ):
+                    settings = await self.engine.config.provision_workspace_database(
+                        workspace.owner_id
+                    )
                     settings.pop("database_name", None)
-                    await workspace_configs.update(storage, dict(settings))
+                    await self._config_update(workspace, storage, dict(settings))
         if shared:
             published = await self._publish_all(workspaces, shared=True, reset=True)
             if not published:
@@ -579,7 +764,7 @@ class ProjectService:
     async def _bound_memory_id(
         self, workspace: Workspace, project: Project, root: Path
     ) -> str | None:
-        rows = await read_project_registry(self.storage(workspace))
+        rows = await self._registry_rows(workspace, self.storage(workspace))
         if rows is None:
             return None
         key = registry_key(str(root))
@@ -722,7 +907,7 @@ class ProjectService:
                 return True
             old_manifest = evidence.manifest
             old_pending = evidence.pending_checkpoint_at
-        runtime_url = running_runtime_url(self.storage(workspace).engine_start_dir)
+        runtime_url = self._running_url(workspace, self.storage(workspace))
         # Offline is not proof that a deferred snapshot is quiescent: once a
         # checkpoint has been deferred, only a live engine reporting a fully
         # idle index over that exact snapshot may adopt it.
@@ -730,10 +915,7 @@ class ProjectService:
         if runtime_url is not None:
             external = await self._bound_memory_id(workspace, project, root)
             if external is not None:
-                try:
-                    status = await project_index_status(runtime_url, external)
-                except (OSError, ValueError):
-                    status = None
+                status = await self._index_status(workspace, external)
                 if status is not None and self._index_checkpoint_matches(
                     status, manifest
                 ):
@@ -898,7 +1080,7 @@ class ProjectService:
                 OSError,
             ):
                 return False
-            runtime_url = running_runtime_url(self.storage(workspace).engine_start_dir)
+            runtime_url = self._running_url(workspace, self.storage(workspace))
             # Finalizing a deferred checkpoint always requires a live engine to
             # prove the index is idle over this exact snapshot. Offline never
             # approves: a stopped engine says nothing about what it will rewrite.
@@ -906,10 +1088,7 @@ class ProjectService:
             if runtime_url is not None:
                 external = await self._bound_memory_id(workspace, current, root)
                 if external is not None:
-                    try:
-                        status = await project_index_status(runtime_url, external)
-                    except (OSError, ValueError):
-                        status = None
+                    status = await self._index_status(workspace, external)
                     if status is not None and self._index_checkpoint_matches(
                         status, manifest
                     ):
@@ -1120,7 +1299,7 @@ class ProjectService:
             return
         # Only a live engine can rewrite Markdown, and only a live engine can
         # later prove the rewrite settled. A stopped engine is not a writer.
-        if running_runtime_url(self.storage(workspace).engine_start_dir) is None:
+        if self._running_url(workspace, self.storage(workspace)) is None:
             return
         try:
             root = await self.project_root(workspace, project)
@@ -1457,13 +1636,13 @@ class ProjectService:
             if str(source_root) != project.root_path:
                 raise ProjectRenameBlocked
             external = await self._source_binding(workspace, project, source_root)
-            was_running = runtime_active(
-                getattr(runtime_storage, "engine_start_dir", runtime_storage)
-            )
+            was_running = self._active(workspace, runtime_storage)
             target_path = storage.project_root(candidate.directory_name)
             async with AsyncExitStack() as stack:
                 try:
-                    await stack.enter_async_context(index_maintenance(runtime_storage))
+                    await stack.enter_async_context(
+                        self._maintenance(workspace, runtime_storage)
+                    )
                 except RuntimeError as error:
                     raise ProjectRenameBlocked from error
                 async with self._sessions() as session:
@@ -1912,7 +2091,7 @@ class ProjectService:
         ):
             await self._block_move(workspace, task.id)
         storage = self.storage(workspace)
-        running = restart or runtime_active(storage.engine_start_dir)
+        running = restart or self._active(workspace, storage)
         try:
             with self.publication_scope({task.project_id}):
                 if running or task.source_memory_project_id:
@@ -1936,11 +2115,11 @@ class ProjectService:
             if (
                 not running
                 and task.source_memory_project_id
-                and runtime_active(storage.engine_start_dir)
+                and self._active(workspace, storage)
             ):
                 # Only a previously registered idle project needs a temporary
                 # process to update its existing upstream path.
-                async with index_maintenance(storage):
+                async with self._maintenance(workspace, storage):
                     pass
 
         async with self._sessions() as session:
@@ -2168,7 +2347,7 @@ class ProjectService:
         self, workspace: Workspace, project: Project, source: Path
     ) -> str | None:
         """Never use a client-supplied or stale upstream UUID for a path change."""
-        rows = await read_project_registry(self.storage(workspace))
+        rows = await self._registry_rows(workspace, self.storage(workspace))
         if rows is None:
             if project.memory_project_id:
                 raise ProjectRegistryUnavailable
@@ -2196,7 +2375,7 @@ class ProjectService:
         source = storage.project_root(task.source_directory)
         target = storage.project_root(task.target_directory)
         external = task.source_memory_project_id
-        rows = await read_project_registry(self.storage(workspace))
+        rows = await self._registry_rows(workspace, self.storage(workspace))
         if not external or rows is None:
             raise ProjectRegistryUnavailable
         paths = [Path(raw) for _, eid, raw in rows if eid == external]
@@ -2211,7 +2390,7 @@ class ProjectService:
             raise ProjectRegistryUnavailable
         # On Windows Path equality alone cannot distinguish a case-only move.
         if paths[0].name != target.name:
-            await update_project_path(url, external, target)
+            await self._relocate_upstream(workspace, external, target)
 
     async def _rename_with_directory(
         self,
@@ -2259,16 +2438,16 @@ class ProjectService:
             else None
         )
         task_id = existing.id if existing else str(uuid4())
-        was_running = runtime_active(
-            getattr(runtime_storage, "engine_start_dir", runtime_storage)
-        )
+        was_running = self._active(workspace, runtime_storage)
         target_path = storage.project_root(target_directory)
         async with AsyncExitStack() as stack:
             # The maintenance mutex is held even when the engine is idle so a
             # concurrent start or shared-engine restart cannot spawn a runtime
             # on top of the moving directory.
             try:
-                await stack.enter_async_context(index_maintenance(runtime_storage))
+                await stack.enter_async_context(
+                    self._maintenance(workspace, runtime_storage)
+                )
             except RuntimeError as error:
                 raise ProjectRenameBlocked from error
             async with self._sessions() as session:
@@ -2507,21 +2686,22 @@ class ProjectService:
             return await self.get_active(workspace, normalized_id)
 
     async def runtime_url(self, workspace: Workspace) -> str:
-        if not self._runtime_ensure:
-            raise ProjectRegistryUnavailable
-        runtime = await self._runtime_ensure(self.storage(workspace), self._data_root)
-        url = runtime.get("url")
-        if not runtime.get("running") or not isinstance(url, str):
+        scope = self._scope(workspace)
+        status = await self.engine.runtime.ensure_ready(scope)
+        url = self.engine.runtime.running_url(scope)
+        if not status.running or not isinstance(url, str):
             raise ProjectRegistryUnavailable
         return url
 
     async def resolve_memory_id(
         self, workspace: Workspace, project: Project
     ) -> str | None:
-        from memora.infrastructure.notes.views import resolve_basic_memory_project_id
-
         root = await self.project_root(workspace, project)
-        return await resolve_basic_memory_project_id(self.storage(workspace), root)
+        bindings = await self.engine.registry.resolve_bindings(
+            self._scope(workspace), {root}
+        )
+        binding = bindings.get(root)
+        return binding.external_id if binding is not None else None
 
     async def project_root(self, workspace: Workspace, project: Project) -> Path:
         root = await asyncio.to_thread(self._validate_project_root, workspace, project)
@@ -2769,29 +2949,6 @@ class ProjectService:
             )
         return found is not None
 
-    async def _registered_entries(self, storage: object) -> dict[str, tuple[str, str]]:
-        """Raw registered config entries keyed by normalized path."""
-        try:
-            config = await workspace_configs.read(storage)
-        except (OSError, ValueError):
-            return {}
-        entries = config.get("projects") if isinstance(config, dict) else None
-        if not isinstance(entries, dict):
-            return {}
-        result: dict[str, tuple[str, str]] = {}
-        for name, value in entries.items():
-            if not isinstance(name, str):
-                continue
-            raw = value.get("path") if isinstance(value, dict) else value
-            if not isinstance(raw, str) or not raw or not Path(raw).is_absolute():
-                continue
-            try:
-                key = registry_key(raw)
-            except (OSError, RuntimeError):
-                continue
-            result[key] = (name, raw)
-        return result
-
     async def _project_id_for_registered_key(self, key: str) -> str | None:
         """Resolve a registered path key to its platform project ID for logging."""
         if self._sessions is None:
@@ -2836,7 +2993,13 @@ class ProjectService:
             return None
         return None
 
-    async def engine_start_safe(self, storage: object) -> bool:
+    async def engine_start_safe(
+        self,
+        storage: object,
+        workspace: Workspace | None = None,
+        *,
+        shared: bool = False,
+    ) -> bool:
         """Whether an engine process may start without recreating a directory.
 
         Basic Memory recreates a missing registered project directory on start,
@@ -2855,7 +3018,7 @@ class ProjectService:
             main_key = registry_key(str(main_root)) if main_root is not None else None
         except (OSError, RuntimeError):
             main_key = None
-        entries = await self._registered_entries(storage)
+        entries = await self._registered_entries(workspace, storage, shared=shared)
         for key, (_, raw_path) in entries.items():
             if main_key is not None and key == main_key:
                 # Basic Memory's own empty main project; it is recreated by the
@@ -3023,7 +3186,10 @@ class ProjectService:
                 {owner.id for owner in workspaces}
             )
             include = include_project_ids or set()
-            registered_keys = await workspace_configs.registered_path_keys(storage)
+            publication_owner = None if shared or not workspaces else workspaces[0]
+            registered_keys = await self._registered_path_keys(
+                publication_owner, storage, shared=shared
+            )
             disabled_agents: set[str] = set()
             if self._sessions is not None:
                 async with self._sessions() as session:
@@ -3046,7 +3212,9 @@ class ProjectService:
                 {owner.id for owner in workspaces}
             )
             raw_entries = (
-                await self._registered_entries(storage)
+                await self._registered_entries(
+                    publication_owner, storage, shared=shared
+                )
                 if coordinated or pending_tasks
                 else {}
             )
@@ -3117,18 +3285,30 @@ class ProjectService:
                         unusable.append((owner, item))
                         continue
                 usable.append(item)
-            await workspace_configs.sync_project_registry(
-                storage,
-                [*usable, *preserved],
-                shared=shared,
-                reset=reset,
-                main_root=storage.main_root if shared else None,
-            )
+            scope = self._scope_for(publication_owner, storage, shared=shared)
+            specs = [
+                ProjectRegistrationSpec(
+                    project_id=str(item.id),
+                    engine_key=(
+                        shared_name(str(item.id))
+                        if shared
+                        else item.memory_project_name
+                    ),
+                    root_path=Path(item.root_path),
+                    is_default=bool(item.is_default),
+                    state=item.state,
+                )
+                for item in [*usable, *preserved]
+            ]
+            try:
+                await self.engine.registry.publish_projects(scope, specs, reset=reset)
+            except (OSError, ValueError, EngineError):
+                return False
             if unusable:
                 # The remaining projects stay usable, but the durable flag keeps
                 # the workspace retryable instead of looking fully synchronized.
                 await self._mark_pending({owner.id for owner, _ in unusable})
-        except (OSError, ValueError):
+        except (OSError, ValueError, EngineError):
             return False
         return True
 
@@ -3168,10 +3348,12 @@ class ProjectService:
 
     async def _verify_registry(
         self,
-        storage: object,
-        resolved: dict[str, str],
+        workspace_or_storage: object,
+        storage_or_resolved: object = None,
+        resolved: dict[str, str] | None = None,
         *,
         deferred: dict[str, str] | None = None,
+        shared: bool = False,
     ) -> None:
         """The engine registry must match the published projects exactly.
 
@@ -3181,16 +3363,25 @@ class ProjectService:
         relocation task may still be registered at its recorded source path
         under its original UUID until its own recovery pass updates it.
         """
-        rows = await read_project_registry(storage)
+        if resolved is None:
+            workspace = None
+            storage = workspace_or_storage
+            resolved = (
+                storage_or_resolved if isinstance(storage_or_resolved, dict) else {}
+            )
+        else:
+            workspace = workspace_or_storage
+            storage = storage_or_resolved
+        rows = await self._registry_rows(workspace, storage, shared=shared)  # type: ignore[arg-type]
         if rows is None:
             raise ProjectRegistryUnavailable
-        config = await workspace_configs.read(storage)
-        entries = config.get("projects") if isinstance(config, dict) else None
-        published: set[str] = set()
-        if isinstance(entries, dict):
-            for entry in entries.values():
-                if isinstance(entry, dict) and isinstance(entry.get("path"), str):
-                    published.add(registry_key(entry["path"]))
+        published: set[str] = set(
+            await self._registered_entries(
+                workspace,
+                storage,
+                shared=shared,  # type: ignore[arg-type]
+            )
+        )
         deferred = deferred or {}
         # The shared engine's own empty main is published without a platform
         # project, so it may be registered but is never required. Nothing else
@@ -3321,14 +3512,12 @@ class ProjectService:
         if not await self._publish(workspace, include_project_ids=include):
             raise ProjectRegistryUnavailable
         storage = self.storage(workspace)
-        if not self._runtime_ensure:
-            return False
-        if not await self.engine_start_safe(storage):
+        if not await self.engine_start_safe(storage, workspace, shared=shared_engine()):
             # A registered directory is missing; starting the engine would make
             # Basic Memory recreate it. Stay pending for offline recovery.
             await self._mark_pending({workspace.id})
             return False
-        runtime = await self._runtime_ensure(storage, self._data_root)
+        runtime = await self._ensure_runtime(workspace, storage)
         if not runtime.get("running"):
             return False
         try:
@@ -3339,7 +3528,7 @@ class ProjectService:
                     await self._update_binding(
                         workspace, relocation, runtime.get("url")
                     )
-            await sync_registry(runtime.get("url"))
+            await self._sync_upstream(workspace)
             records = await self._all_for_workspace(workspace)
             ids = {}
             resolved: dict[str, str] = {}
@@ -3377,7 +3566,13 @@ class ProjectService:
                     except (OSError, RuntimeError, ValueError):
                         continue
                     deferred[key] = str(pending_task.source_memory_project_id)
-            await self._verify_registry(storage, resolved, deferred=deferred)
+            await self._verify_registry(
+                workspace,
+                storage,
+                resolved,
+                deferred=deferred,
+                shared=shared_engine(),
+            )
         except ProjectQuarantined as error:
             await self._mark_pending({workspace.id})
             raise ProjectQuarantined from error
@@ -3418,8 +3613,6 @@ class ProjectService:
 
     async def sync_active(self) -> None:
         """Retry durable registry changes only for already started workspaces."""
-        from memora.manager import runtime_active
-
         async with self._sessions() as session:
             pending = list(
                 await session.scalars(
@@ -3428,7 +3621,7 @@ class ProjectService:
             )
         for workspace in pending:
             if (
-                runtime_active(self.storage(workspace).engine_start_dir)
+                self._active(workspace, self.storage(workspace))
                 and not self.lock(workspace).locked()
             ):
                 try:

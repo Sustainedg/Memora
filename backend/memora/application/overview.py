@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from memora.application.agents import AgentService
 from memora.application.projects import ProjectNotFound, ProjectService
 from memora.infrastructure.db.models import Workspace
-from memora.infrastructure.notes.views import project_activity
+from memora.infrastructure.notes.local_views import project_activity
 
 
 @dataclass(frozen=True)

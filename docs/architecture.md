@@ -23,6 +23,7 @@
 - MEMORA_DATABASE_URL 决定部署数据库类型。独立模式按 Workspace 创建 SQLite 文件或 PostgreSQL 数据库。共享模式每个部署使用一个引擎库，与平台库分开。
 - 平台更名为 Memora：发行包、命令、Python 包和环境变量前缀分别是 `memora`、`memora`、`memora` 和 `MEMORA_`。旧命令、`BMP_` 变量、旧包名和旧数据目录通过 `compat/` 与回退读取保留，见 [ADR-0012](decisions/0012-memora-rename.md)。
 - Basic Memory 作为独立安装包运行。独立模式为每个活跃 Workspace 启动一个回环 API 子进程。共享模式由后台启动一个回环 API 子进程，禁止通用代理。
+- 日常业务链路已收口为知识引擎防腐层：`domain/engine.py` 定义纯值对象、能力与统一错误；`application/ports/engine.py` 定义 `EngineRuntimePort`、`ProjectRegistryPort`、`SearchEnginePort`、`IndexingPort`、`EngineConfigPort`、可选 `EngineProxyPort` 及预留 `upgrades` 槽位。BM 协议方言、配置、项目登记、搜索、代理、索引适配、进程运行时与 worker/server 入口集中在 `infrastructure/engines/basic_memory/`；`application/`、`api/` 只经端口访问引擎，静态边界由 `tests/test_architecture.py` 守卫（未重构的 C1/C2 预检、切换、恢复、安装、平台自升级及首次向导 PostgreSQL `asyncpg` 为首轮显式最小豁免）。`manager.py`、`infrastructure/config.py`、`infrastructure/runtime/registry.py`、`notes/views.py`、`notes/adapter.py` 保留为过渡转发壳；C1/C2 升级模块继续与 `BasicMemoryRuntime` 共享同一进程/锁/维护状态，二期再以 `EngineUpgradePort` 收口。首轮不新增数据库迁移，不改变既有目录布局与外部 API 契约。
 - 引擎候选预检只在临时沙箱中进行：合成两个用户与五个项目（中文名、含空格名和 Agent 前缀目录），跨版本时由旧版本真实创建临时 SQLite 或 PostgreSQL 库及其副本，重写并核验所有绝对路径、配置、数据库连接和回环端口，候选进程不得写回原目录、原数据库或继承个人密钥。能力结果区分 passed、failed、not_applicable 和 unverified；任一项 failed 或 unverified 都不记录为已验证，安装包版本一致或 HTTP 200 不足以放行。兼容记录写入部署级 `engine-compatibility.json`，按平台版本、BM 来源与目标版本、模式、数据库、操作系统和功能配置区分，不含绝对路径；`GET /api/admin/engine/compatibility` 仅管理员可读，损坏记录报告 invalid 而不是猜测。
 - 候选预检未通过（包括返回 `verified=false` 的记录而非抛出异常）时，候选环境同样被删除；只有已验证的候选环境保留供后续切换使用。引擎进程环境变量改为显式白名单，未列出的主机变量与凭据不会传入引擎进程。
 - 受控引擎切换沿用管理员安装任务，阶段持久化为「候选安装 → 能力验证 → 备份核验（生成可验证恢复点）→ 停旧进程 → 切换 → 业务复验 → 完成 / 自动恢复 / 维护阻断」。仅管理员可提交和查询任务：提交支持幂等键并返回 202，安装、预检、索引维护或平台升级占用资源时返回 409；`GET /api/installation/job` 与 `GET /api/admin/engine/status` 禁止缓存，轮询不启动引擎、不触发安装、不访问外网。候选安装与预检期间保持已运行引擎和本地笔记读写；只有进入短切换窗口才以维护状态阻止写入。切换前必须生成并核验包含旧指针/旧环境标识、引擎配置、SQLite 数据库快照、项目目录文件和平台项目映射的部署级恢复点；缺少可验证恢复点（包括 PostgreSQL 无本地可验证快照）禁止切换。切换只激活本次预检通过的确切 `CandidateEnvironment.environment_id`，并原子替换 `engine-runtime.json`。切换后的业务复验失败会先停止新引擎，按恢复点同时恢复旧指针/旧解释器、配置、数据库、被改写文件及项目映射，再验证旧版可用；恢复不完整则保持维护阻断并输出不含绝对路径或密钥的恢复指引。平台重启把未完成的 `running` 任务标记中断阶段，不自动重放安装、切换或迁移；已切换指针的任务仅按已核验恢复点安全恢复，缺失恢复点则阻断维护。管理员状态接口只读返回活动环境/指针损坏告警和兼容上下文，兼容记录按平台版本、BM 来源与目标版本、模式、数据库、OS 和功能配置区分；PyPI 可安装列表不视为已验证，单版本或未实测组合在界面标注「跨版本未验证」或「未验证」。
@@ -140,7 +141,7 @@ Basic Memory 文档把 Project 定义为相互独立的知识库；各项目的�
 
 边界约定：
 
-- 项目作用域 Basic Memory 代理只面向已认证的人类用户，并先将平台 Project ID 映射为 Basic Memory external UUID。兼容 `/api/memory/{path}` 也必须带平台 project_id。Agent 不得复用此代理。
+- 项目作用域 Basic Memory 代理只面向已认证的人类用户，并先将平台 Project ID 映射为 Basic Memory external UUID；转发经可选 `EngineProxyPort`（受 `capabilities.supports_http_proxy` 控制，shared 模式拒绝），并过滤敏感请求头。兼容 `/api/memory/{path}` 也必须带平台 project_id。Agent 不得复用此代理。
 - Agent 使用独立的受限 API/MCP 门面。所有 Agent 工具最终调用共享的 Project 授权服务和 BasicMemoryAdapter。
 - Project 列表只返回主体可见的项目。搜索多个 Project 时，服务端将请求限定到授权 Project 集合；不能接受不受限的 all_projects 参数。
 - Project 创建、路径指定、可见范围变更、共享授权和删除属于用户控制面操作。
@@ -173,6 +174,7 @@ Agent API 不提供任意 URL 转发、项目路径、配置文件或工具名�
 ## 7. 存储、索引与运行时
 
 - 平台元数据数据库负责 User、Workspace、Project、Agent、凭证及授权关系。
+- 引擎进程、回环端口、安装锁、索引维护锁、平台升级锁与切换维护窗口由唯一的 `BasicMemoryRuntime` 实例持有，`memora/manager.py` 是共享同一实例的薄兼容转发层；Python 运行时只支持单实例部署直到跨进程协调实现。
 - isolated 模式下每个 Workspace 有独立 Basic Memory 配置目录、API 子进程和数据库。一个 Workspace 内的多个 Project 共享该 Workspace 的上游运行时与数据库；Basic Memory 按 Project ID 隔离知识图谱和搜索数据，不需要为每个 Agent 复制一套数据。
 - 新项目根目录位于用户自己的同步根下，例如 MEMORA_DATA_DIR/users/{user_id}/project/{项目名}/，目录名由平台从项目名派生并校验。不能让 Agent 或客户端传任意服务器路径；挂载已有目录只允许管理员配置的受控映射，普通用户和 Agent 不能提交根路径。GET /api/workspace/storage 面向本人只输出相对路径。
 - 现有 notes 目录迁移为默认 Project 的根路径，避免迁移时改写笔记内容。

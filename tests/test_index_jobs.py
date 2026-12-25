@@ -29,8 +29,22 @@ def _workspace(data_root: Path, identifier: str) -> tuple[SimpleNamespace, UserS
 class IndexJobTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         from memora.application.indexing import IndexService
+        from memora.infrastructure.engines.basic_memory import (
+            runtime as runtime_module,
+        )
+        from memora.infrastructure.engines.basic_memory.runtime import (
+            BasicMemoryRuntime,
+            bind_runtime,
+        )
 
-        self.data_root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.data_root = await asyncio.to_thread(
+            lambda: Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        )
+        self._old_runtime = runtime_module._DEFAULT_RUNTIME
+        bind_runtime(BasicMemoryRuntime(self.data_root))
+        self.addCleanup(
+            lambda: setattr(runtime_module, "_DEFAULT_RUNTIME", self._old_runtime)
+        )
         self.workspace, self.storage = _workspace(self.data_root, "one")
         for target in (
             "memora.application.indexing.shared_engine",

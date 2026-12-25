@@ -6,7 +6,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from sqlalchemy import func, select
 
-from memora import __version__, manager
+from memora import __version__
 from memora.api.dependencies import project_root
 from memora.api.dependencies import projects as project_service
 from memora.api.workspace import RebuildRequest
@@ -22,23 +22,17 @@ from memora.application.installations import (
 )
 from memora.application.projects import ProjectNotFound
 from memora.auth import administrator
+from memora.domain.engine import VectorStats
 from memora.infrastructure.db.models import Project, User, Workspace
 from memora.infrastructure.db.session import DATA_ROOT, sessions
-from memora.infrastructure.notes.views import (
-    known_vector_counts,
-    unknown_vector_counts,
-    workspace_summary,
-)
-from memora.infrastructure.project_storage import SharedEngineStorage
+from memora.infrastructure.notes.local_views import local_summary_async
 from memora.infrastructure.runtime.environments import environment_status
 from memora.infrastructure.runtime.layout import (
     SharedEngine,
-    scope_storage,
     shared_engine,
     shared_scope,
 )
 from memora.infrastructure.runtime.packages import installation_status
-from memora.manager import runtime_active
 
 router = APIRouter(prefix="/api", tags=["platform administration"])
 
@@ -108,12 +102,15 @@ async def platform_overview(
             if await project_service.rename_task_pending(current.id):
                 return None
             root = await project_root(workspace, current)
-            return await workspace_summary(
-                scope_storage(DATA_ROOT, workspace),
-                root,
-                current.memory_project_id,
-                include_previews=False,
+            engine = project_service.engine
+            scope = engine.scope_for_workspace(workspace)
+            summary = await local_summary_async(
+                root, include_previews=False, scan_notes=True
             )
+            summary["vectors"] = (
+                await engine.indexing.vector_stats(scope, current.memory_project_id)
+            ).to_dict()
+            return summary
 
     raw_summaries = await asyncio.gather(*(counts(*item) for item in scoped_projects))
     summaries = [summary for summary in raw_summaries if summary is not None]
@@ -143,9 +140,11 @@ async def platform_overview(
             int(summary.get("storage_bytes") or 0) for summary in summaries
         ),
         "vectors": (
-            unknown_vector_counts()
+            VectorStats.unknown().to_dict()
             if unknown
-            else known_vector_counts(vector_counts["total"], vector_counts["ready"])
+            else VectorStats.known(
+                vector_counts["total"], vector_counts["ready"]
+            ).to_dict()
         ),
         "basic_memory": installation,
     }
@@ -194,11 +193,10 @@ async def shared_status(
     request: Request, response: Response, scope: SharedEngine = Depends(_shared_scope)
 ) -> dict[str, object]:
     response.headers["Cache-Control"] = "no-store"
+    engine = project_service.engine
     return {
         "job": await request.app.state.indexing.current(scope),
-        "running": runtime_active(
-            SharedEngineStorage.for_root(DATA_ROOT).engine_start_dir
-        ),
+        "running": engine.runtime.is_running(engine.shared_scope()),
     }
 
 
@@ -266,12 +264,29 @@ async def engine_status(
             "os": "unknown",
             "feature_config": {},
         }
+    capabilities = project_service.engine.capabilities
     return {
         "installed_version": local.get("version"),
         "selection_error": local.get("selection_error"),
         "environment": environment,
-        "maintenance": manager.switch_maintenance_active(),
+        "maintenance": project_service.engine.runtime.is_switch_maintenance_active(),
         "context": context,
         "candidate_hint": "PyPI 可安装列表不等于已验证列表",
         "job_id": service.current.id if service.current else None,
+        "engine": {
+            "id": capabilities.engine_id,
+            "display_name": capabilities.display_name,
+            "capabilities": {
+                "modes": sorted(
+                    str(mode.value if hasattr(mode, "value") else mode)
+                    for mode in capabilities.modes
+                ),
+                "search_modes": sorted(str(mode) for mode in capabilities.search_modes),
+                "supports_vector_reindex": capabilities.supports_vector_reindex,
+                "supports_embedding_check": capabilities.supports_embedding_check,
+                "supports_runtime_restart": capabilities.supports_runtime_restart,
+                "supports_managed_upgrades": capabilities.supports_managed_upgrades,
+                "supports_http_proxy": capabilities.supports_http_proxy,
+            },
+        },
     }

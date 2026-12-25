@@ -10,13 +10,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from memora.application.provisioning import create_workspace
 from memora.auth import token_for
-from memora.infrastructure.config import WorkspaceConfigStore
 from memora.infrastructure.db.models import (
     AccountProfile,
     User,
 )
 from memora.infrastructure.runtime.layout import shared_engine
-from memora.manager import provision_workspace_database
 
 
 class AccountAlreadyExists(Exception):
@@ -38,13 +36,21 @@ class AccountService:
         self,
         session_factory: async_sessionmaker[AsyncSession],
         data_root: Path,
-        config_store: WorkspaceConfigStore,
+        engine: object | None = None,
     ) -> None:
         self._sessions = session_factory
         self._data_root = data_root
-        self._config_store = config_store
+        self._engine = engine
         self._passwords = PasswordHash.recommended()
         self._registration_lock = asyncio.Lock()
+
+    @property
+    def engine(self):
+        if self._engine is not None:
+            return self._engine
+        from memora.infrastructure.engines.factory import default_engine
+
+        return default_engine(self._data_root)
 
     async def register(self, email: str, password: str) -> str:
         normalized_email = email.lower()
@@ -65,12 +71,19 @@ class AccountService:
             session.add(user)
             await session.flush()
 
+            engine = self.engine
             database_settings = (
-                {} if shared_engine() else await provision_workspace_database(user.id)
+                {}
+                if shared_engine()
+                else await engine.config.provision_workspace_database(user.id)
             )
             database_settings.pop("database_name", None)
             await create_workspace(
-                session, self._data_root, user, self._config_store, database_settings
+                session,
+                self._data_root,
+                user,
+                engine,
+                database_settings,
             )
             await session.commit()
             return token_for(user)

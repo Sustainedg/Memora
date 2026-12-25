@@ -1,15 +1,6 @@
-"""Run inside the isolated interpreter. Report only the socket we actually own."""
+"""Compatibility entry point for the moved Basic Memory runtime server."""
 
-import socket
-import sys
-
-import uvicorn
+from memora.infrastructure.engines.basic_memory.runtime_server import main
 
 if __name__ == "__main__":
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        print(listener.getsockname()[1], flush=True)
-        sys.stdout = sys.stderr
-        uvicorn.Server(
-            uvicorn.Config("basic_memory.api.app:app", host="127.0.0.1")
-        ).run(sockets=[listener])
+    main()

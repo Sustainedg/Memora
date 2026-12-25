@@ -70,11 +70,30 @@ def read_text_file(value: str | Path) -> str:
     return Path(value).read_text(encoding="utf-8")
 
 
+def compat_engine(root, runtime=None):
+    from tests import legacy_engine
+
+    return legacy_engine.compat_engine(Path(root), runtime)
+
+
 class RelocationBase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(await asyncio.to_thread(os.path.realpath, self.temporary.name))
+        from memora.infrastructure.engines.basic_memory import (
+            runtime as runtime_module,
+        )
+        from memora.infrastructure.engines.basic_memory.runtime import (
+            BasicMemoryRuntime,
+            bind_runtime,
+        )
+
+        old_runtime = runtime_module._DEFAULT_RUNTIME
+        bind_runtime(BasicMemoryRuntime(self.root))
+        self.addCleanup(
+            lambda: setattr(runtime_module, "_DEFAULT_RUNTIME", old_runtime)
+        )
         self.owner = str(uuid4())
         self.workspace_id = str(uuid4())
         self.engine = create_async_engine(
@@ -95,7 +114,9 @@ class RelocationBase(unittest.IsolatedAsyncioTestCase):
             )
             await session.commit()
         self.runtime = AsyncMock(return_value={"running": False})
-        self.service = ProjectService(self.sessions, self.root, self.runtime)
+        self.service = ProjectService(
+            self.sessions, self.root, engine=compat_engine(self.root, self.runtime)
+        )
 
     async def workspace(self, workspace_id=None):
         async with self.sessions() as session:
@@ -452,10 +473,8 @@ class InterruptionRecoveryTests(RelocationBase):
         other = await self.create("Other")
         rows = [(1, external, other.root_path), (2, str(uuid4()), project.root_path)]
         with (
-            patch(
-                "memora.application.projects.read_project_registry", return_value=rows
-            ),
-            patch("memora.application.projects.update_project_path") as upstream,
+            patch("tests.legacy_engine.read_project_registry", return_value=rows),
+            patch("tests.legacy_engine.update_project_path") as upstream,
             self.assertRaises(ProjectRegistryUnavailable),
         ):
             await self.rename(project.id, "Moved", move_directory=True)
@@ -476,15 +495,13 @@ class InterruptionRecoveryTests(RelocationBase):
             raise TimeoutError
 
         with (
-            patch("memora.application.projects.runtime_active", return_value=True),
+            patch("tests.legacy_engine.runtime_active", return_value=True),
+            patch("tests.legacy_engine.read_project_registry", return_value=rows),
             patch(
-                "memora.application.projects.read_project_registry", return_value=rows
-            ),
-            patch(
-                "memora.application.projects.update_project_path",
+                "tests.legacy_engine.update_project_path",
                 side_effect=applied_but_timed_out,
             ) as move,
-            patch("memora.application.projects.sync_registry") as sync,
+            patch("tests.legacy_engine.sync_registry") as sync,
         ):
             with self.assertRaises(ProjectRegistryUnavailable):
                 await self.rename(
@@ -494,7 +511,9 @@ class InterruptionRecoveryTests(RelocationBase):
             self.assertEqual(task.source_memory_project_id, external)
             self.assertEqual(task.stage, "committed")
             sync.assert_not_awaited()
-            service = ProjectService(self.sessions, self.root, self.runtime)
+            service = ProjectService(
+                self.sessions, self.root, engine=compat_engine(self.root, self.runtime)
+            )
             with patch.object(service, "resolve_memory_id", return_value=external):
                 await service.recover()
             move.assert_awaited_once()
@@ -521,15 +540,13 @@ class InterruptionRecoveryTests(RelocationBase):
             rows[0] = (1, eid, str(path))
 
         with (
-            patch("memora.application.projects.runtime_active", return_value=True),
+            patch("tests.legacy_engine.runtime_active", return_value=True),
+            patch("tests.legacy_engine.read_project_registry", return_value=rows),
             patch(
-                "memora.application.projects.read_project_registry", return_value=rows
-            ),
-            patch(
-                "memora.application.projects.update_project_path",
+                "tests.legacy_engine.update_project_path",
                 side_effect=TimeoutError,
             ) as move,
-            patch("memora.application.projects.sync_registry") as sync,
+            patch("tests.legacy_engine.sync_registry") as sync,
             patch.object(self.service, "resolve_memory_id", return_value=external),
         ):
             with self.assertRaises(ProjectRegistryUnavailable):
@@ -556,14 +573,12 @@ class InterruptionRecoveryTests(RelocationBase):
         req = str(uuid4())
         rows = [(1, external, project.root_path)]
         with (
-            patch("memora.application.projects.runtime_active", return_value=True),
+            patch("tests.legacy_engine.runtime_active", return_value=True),
+            patch("tests.legacy_engine.read_project_registry", return_value=rows),
             patch(
-                "memora.application.projects.read_project_registry", return_value=rows
-            ),
-            patch(
-                "memora.application.projects.update_project_path", side_effect=OSError
+                "tests.legacy_engine.update_project_path", side_effect=OSError
             ) as move,
-            patch("memora.application.projects.sync_registry") as sync,
+            patch("tests.legacy_engine.sync_registry") as sync,
         ):
             with self.assertRaises(ProjectRegistryUnavailable):
                 await self.rename(
@@ -749,7 +764,9 @@ class InterruptionRecoveryTests(RelocationBase):
             return real_walk(root, followlinks=followlinks, onerror=onerror)
 
         with patch("memora.infrastructure.project_storage.os.walk", new=strict_walk):
-            await ProjectService(self.sessions, self.root, self.runtime).recover()
+            await ProjectService(
+                self.sessions, self.root, engine=compat_engine(self.root, self.runtime)
+            ).recover()
         self.assertEqual((await self.task(request_id)).stage, "blocked")
 
     async def test_engine_start_reuses_verified_publication_scope(self):
@@ -759,9 +776,9 @@ class InterruptionRecoveryTests(RelocationBase):
         self.write_note(project)
         request_id = str(uuid4())
         with (
-            patch("memora.application.projects.runtime_active", return_value=True),
+            patch("tests.legacy_engine.runtime_active", return_value=True),
             patch(
-                "memora.application.projects.sync_registry",
+                "tests.legacy_engine.sync_registry",
                 new=AsyncMock(side_effect=OSError("engine offline")),
             ),
             self.assertRaises(ProjectRegistryUnavailable),
@@ -790,15 +807,17 @@ class InterruptionRecoveryTests(RelocationBase):
         blocked_request, _, _ = await self.seed_task_and_move(
             blocked_project, target="阻塞目标", extra_target_file="外部.md"
         )
-        await ProjectService(self.sessions, self.root, self.runtime).recover()
+        await ProjectService(
+            self.sessions, self.root, engine=compat_engine(self.root, self.runtime)
+        ).recover()
         self.assertEqual((await self.task(blocked_request)).stage, "blocked")
         project = await self.create("正常项目")
         self.write_note(project)
         with (
-            patch("memora.application.projects.runtime_active", return_value=True),
-            patch("memora.application.projects.sync_registry", new=AsyncMock()),
+            patch("tests.legacy_engine.runtime_active", return_value=True),
+            patch("tests.legacy_engine.sync_registry", new=AsyncMock()),
             patch(
-                "memora.application.projects.read_project_registry",
+                "tests.legacy_engine.read_project_registry",
                 new=AsyncMock(
                     return_value=[
                         (
@@ -898,7 +917,9 @@ class InterruptionRecoveryTests(RelocationBase):
         )
         self.assertFalse(path_exists(project.root_path))
         self.assertTrue(path_exists(target_path))
-        restored_service = ProjectService(self.sessions, self.root, self.runtime)
+        restored_service = ProjectService(
+            self.sessions, self.root, engine=compat_engine(self.root, self.runtime)
+        )
         await restored_service.recover()
         self.assertTrue(path_is_dir(project.root_path))
         self.assertFalse(path_exists(target_path))
@@ -916,7 +937,9 @@ class InterruptionRecoveryTests(RelocationBase):
         request_id, target_path, _ = await self.seed_task_and_move(
             project, target="目标项目", extra_target_file="外部新写入.md"
         )
-        await ProjectService(self.sessions, self.root, self.runtime).recover()
+        await ProjectService(
+            self.sessions, self.root, engine=compat_engine(self.root, self.runtime)
+        ).recover()
         task = await self.task(request_id)
         self.assertEqual(task.stage, "blocked")
         self.assertFalse(path_exists(project.root_path))
@@ -928,7 +951,9 @@ class InterruptionRecoveryTests(RelocationBase):
         request_id, target_path, _ = await self.seed_task_and_move(
             first, target="双端目标", keep_source=True
         )
-        await ProjectService(self.sessions, self.root, self.runtime).recover()
+        await ProjectService(
+            self.sessions, self.root, engine=compat_engine(self.root, self.runtime)
+        ).recover()
         self.assertEqual((await self.task(request_id)).stage, "blocked")
         self.assertTrue(path_is_dir(first.root_path))
         self.assertTrue(path_is_dir(target_path))
@@ -937,7 +962,9 @@ class InterruptionRecoveryTests(RelocationBase):
             second, target="缺失目标", remove_source=True
         )
         # Both directory ends are absent: ownership is unknown.
-        await ProjectService(self.sessions, self.root, self.runtime).recover()
+        await ProjectService(
+            self.sessions, self.root, engine=compat_engine(self.root, self.runtime)
+        ).recover()
         self.assertEqual((await self.task(request_id2)).stage, "blocked")
         self.assertFalse(path_exists(second.root_path))
         self.assertFalse(path_exists(target_path2))
@@ -992,12 +1019,14 @@ class InterruptionRecoveryTests(RelocationBase):
             )
             await session.commit()
         runtime = AsyncMock(return_value={"running": True, "url": "http://engine"})
-        restored = ProjectService(self.sessions, self.root, runtime)
+        restored = ProjectService(
+            self.sessions, self.root, engine=compat_engine(self.root, runtime)
+        )
         with (
-            patch("memora.application.projects.runtime_active", return_value=True),
-            patch("memora.application.projects.sync_registry", new=AsyncMock()) as sync,
+            patch("tests.legacy_engine.runtime_active", return_value=True),
+            patch("tests.legacy_engine.sync_registry", new=AsyncMock()) as sync,
             patch(
-                "memora.application.projects.read_project_registry",
+                "tests.legacy_engine.read_project_registry",
                 new=AsyncMock(return_value=[(1, "external-new", str(target))]),
             ),
             patch.object(
@@ -1068,10 +1097,12 @@ class InterruptionRecoveryTests(RelocationBase):
             await session.commit()
         runtime = AsyncMock(return_value={"running": True, "url": "http://engine"})
         with (
-            patch("memora.application.projects.runtime_active", return_value=True),
-            patch("memora.application.projects.sync_registry", new=AsyncMock()) as sync,
+            patch("tests.legacy_engine.runtime_active", return_value=True),
+            patch("tests.legacy_engine.sync_registry", new=AsyncMock()) as sync,
         ):
-            await ProjectService(self.sessions, self.root, runtime).recover()
+            await ProjectService(
+                self.sessions, self.root, engine=compat_engine(self.root, runtime)
+            ).recover()
         sync.assert_not_awaited()
         self.assertEqual((await self.task(request_id)).stage, "blocked")
         self.assertIsNone((await self.project(project.id)).memory_project_id)
@@ -1091,10 +1122,12 @@ class InterruptionRecoveryTests(RelocationBase):
         (recreated / "外部.md").write_text("外部写入", encoding="utf-8")
         runtime = AsyncMock(return_value={"running": True, "url": "http://engine"})
         with (
-            patch("memora.application.projects.runtime_active", return_value=True),
-            patch("memora.application.projects.sync_registry", new=AsyncMock()) as sync,
+            patch("tests.legacy_engine.runtime_active", return_value=True),
+            patch("tests.legacy_engine.sync_registry", new=AsyncMock()) as sync,
         ):
-            await ProjectService(self.sessions, self.root, runtime).recover()
+            await ProjectService(
+                self.sessions, self.root, engine=compat_engine(self.root, runtime)
+            ).recover()
         sync.assert_not_awaited()
         self.assertEqual((await self.task(request_id)).stage, "blocked")
         self.assertEqual((await self.project(project.id)).revision, 0)
@@ -1105,9 +1138,9 @@ class InterruptionRecoveryTests(RelocationBase):
         self.write_note(project)
         request_id = str(uuid4())
         with (
-            patch("memora.application.projects.runtime_active", return_value=True),
+            patch("tests.legacy_engine.runtime_active", return_value=True),
             patch(
-                "memora.application.projects.sync_registry",
+                "tests.legacy_engine.sync_registry",
                 new=AsyncMock(side_effect=OSError("engine offline")),
             ),
             self.assertRaises(ProjectRegistryUnavailable),
@@ -1126,10 +1159,10 @@ class InterruptionRecoveryTests(RelocationBase):
         self.assertEqual(current.revision, 1)
         # A retry with the original request finishes the registration.
         with (
-            patch("memora.application.projects.runtime_active", return_value=True),
-            patch("memora.application.projects.sync_registry", new=AsyncMock()),
+            patch("tests.legacy_engine.runtime_active", return_value=True),
+            patch("tests.legacy_engine.sync_registry", new=AsyncMock()),
             patch(
-                "memora.application.projects.read_project_registry",
+                "tests.legacy_engine.read_project_registry",
                 new=AsyncMock(
                     return_value=[
                         (
@@ -1170,9 +1203,9 @@ class InterruptionRecoveryTests(RelocationBase):
         self.write_note(project)
         request_id = str(uuid4())
         with (
-            patch("memora.application.projects.runtime_active", return_value=True),
+            patch("tests.legacy_engine.runtime_active", return_value=True),
             patch(
-                "memora.application.projects.sync_registry",
+                "tests.legacy_engine.sync_registry",
                 new=AsyncMock(side_effect=OSError("engine offline")),
             ),
             self.assertRaises(ProjectRegistryUnavailable),
@@ -1230,7 +1263,9 @@ class InterruptionRecoveryTests(RelocationBase):
         request_id, _, _ = await self.seed_task_and_move(
             project, target="隔离目标", extra_target_file="外部新写入.md"
         )
-        await ProjectService(self.sessions, self.root, self.runtime).recover()
+        await ProjectService(
+            self.sessions, self.root, engine=compat_engine(self.root, self.runtime)
+        ).recover()
         task = await self.task(request_id)
         self.assertEqual(task.stage, "blocked")
         workspace = await self.workspace()
@@ -1252,7 +1287,9 @@ class InterruptionRecoveryTests(RelocationBase):
         request_id, target_path, _ = await self.seed_task_and_move(
             project, target="阻断目标", extra_target_file="外部新写入.md"
         )
-        await ProjectService(self.sessions, self.root, self.runtime).recover()
+        await ProjectService(
+            self.sessions, self.root, engine=compat_engine(self.root, self.runtime)
+        ).recover()
         self.assertEqual((await self.task(request_id)).stage, "blocked")
         with self.assertRaises(ProjectRenameBlocked):
             await self.rename(
@@ -1382,7 +1419,9 @@ class ConcurrencyAndContractTests(RelocationBase):
             "reports",
             temporary_name="memora-rename-interrupt",
         )
-        await ProjectService(self.sessions, self.root, self.runtime).recover()
+        await ProjectService(
+            self.sessions, self.root, engine=compat_engine(self.root, self.runtime)
+        ).recover()
         task = await self.task(request_id)
         self.assertEqual(task.stage, "rolled_back", task.stage)
         self.assertTrue(path_is_dir(source))
@@ -1421,8 +1460,9 @@ class ConcurrencyAndContractTests(RelocationBase):
                 project.id, "并发目标", move_directory=True, expected_version=0
             )
 
-        with patch(
-            "memora.application.indexing.workspace_configs.read",
+        with patch.object(
+            indexer.engine.config,
+            "read_raw_config",
             new=AsyncMock(side_effect=slow_read),
         ):
             settings_task = asyncio.create_task(settings())
@@ -1453,7 +1493,7 @@ class ConcurrencyAndContractTests(RelocationBase):
             async with original(home):
                 yield
 
-        with patch("memora.application.projects.index_maintenance", new=spy):
+        with patch("tests.legacy_engine.index_maintenance", new=spy):
             moved = await self.rename(
                 project.id, "离线移动", move_directory=True, expected_version=0
             )
@@ -1501,7 +1541,9 @@ class ConcurrencyAndContractTests(RelocationBase):
                 .values(stage="committed")
             )
             await session.commit()
-        await ProjectService(self.sessions, self.root, self.runtime).recover()
+        await ProjectService(
+            self.sessions, self.root, engine=compat_engine(self.root, self.runtime)
+        ).recover()
         self.assertEqual((await self.task(request_id)).stage, "blocked")
 
     async def test_unresolved_committed_project_is_excluded_from_normal_publish(self):
@@ -1509,9 +1551,9 @@ class ConcurrencyAndContractTests(RelocationBase):
         self.write_note(project)
         request_id = str(uuid4())
         with (
-            patch("memora.application.projects.runtime_active", return_value=True),
+            patch("tests.legacy_engine.runtime_active", return_value=True),
             patch(
-                "memora.application.projects.sync_registry",
+                "tests.legacy_engine.sync_registry",
                 new=AsyncMock(side_effect=OSError("engine offline")),
             ),
             self.assertRaises(ProjectRegistryUnavailable),
@@ -2133,16 +2175,16 @@ class ReassociationTests(ReassociationBase):
         request_id = str(uuid4())
         rows = [(1, external, project.root_path)]
         with (
-            patch("memora.application.projects.runtime_active", return_value=False),
+            patch("tests.legacy_engine.runtime_active", return_value=False),
             patch(
-                "memora.application.projects.read_project_registry",
+                "tests.legacy_engine.read_project_registry",
                 side_effect=lambda *_: rows,
             ),
             patch(
-                "memora.application.projects.update_project_path",
+                "tests.legacy_engine.update_project_path",
                 new=AsyncMock(),
             ) as update_path,
-            patch("memora.application.projects.sync_registry", new=AsyncMock()) as sync,
+            patch("tests.legacy_engine.sync_registry", new=AsyncMock()) as sync,
             self.assertRaises(ProjectRegistryUnavailable),
         ):
             await self.reassociate(
@@ -2167,23 +2209,25 @@ class ReassociationTests(ReassociationBase):
             self.assertEqual((url, eid, path), ("http://engine", external, target))
             rows[0] = (1, external, str(path))
 
-        service = ProjectService(self.sessions, self.root, self.runtime)
+        service = ProjectService(
+            self.sessions, self.root, engine=compat_engine(self.root, self.runtime)
+        )
         with (
-            patch("memora.application.projects.runtime_active", return_value=True),
+            patch("tests.legacy_engine.runtime_active", return_value=True),
             patch.object(
-                service,
+                service.engine.runtime,
                 "_runtime_ensure",
                 new=AsyncMock(return_value={"running": True, "url": "http://engine"}),
             ),
             patch(
-                "memora.application.projects.read_project_registry",
+                "tests.legacy_engine.read_project_registry",
                 side_effect=lambda *_: rows,
             ),
             patch(
-                "memora.application.projects.update_project_path",
+                "tests.legacy_engine.update_project_path",
                 side_effect=apply_path,
             ) as moved,
-            patch("memora.application.projects.sync_registry", new=AsyncMock()) as sync,
+            patch("tests.legacy_engine.sync_registry", new=AsyncMock()) as sync,
             patch.object(
                 service, "resolve_memory_id", new=AsyncMock(return_value=external)
             ),
@@ -2213,7 +2257,7 @@ class ReassociationTests(ReassociationBase):
             await session.commit()
         await asyncio.to_thread(Path(project.root_path).rmdir)
         with patch(
-            "memora.infrastructure.config.workspace_configs.sync_project_registry",
+            "memora.infrastructure.engines.basic_memory.config_store.BasicMemoryConfigStore.sync_project_registry",
             new=AsyncMock(),
         ) as sync:
             self.assertFalse(
@@ -2660,15 +2704,15 @@ class IndexCheckpointTests(ReassociationBase):
         stale = self.status_for(old_manifest)
         with (
             patch(
-                "memora.application.projects.running_runtime_url",
+                "tests.legacy_engine.running_runtime_url",
                 return_value="http://engine",
             ),
             patch(
-                "memora.application.projects.read_project_registry",
+                "tests.legacy_engine.read_project_registry",
                 side_effect=lambda *_: rows,
             ),
             patch(
-                "memora.application.projects.project_index_status",
+                "tests.legacy_engine.project_index_status",
                 new=AsyncMock(return_value=stale),
             ),
         ):
@@ -2683,15 +2727,15 @@ class IndexCheckpointTests(ReassociationBase):
                 self.assertIsNotNone(current.pending_checkpoint_at)
         with (
             patch(
-                "memora.application.projects.running_runtime_url",
+                "tests.legacy_engine.running_runtime_url",
                 return_value="http://engine",
             ),
             patch(
-                "memora.application.projects.read_project_registry",
+                "tests.legacy_engine.read_project_registry",
                 side_effect=lambda *_: rows,
             ),
             patch(
-                "memora.application.projects.project_index_status",
+                "tests.legacy_engine.project_index_status",
                 new=AsyncMock(
                     return_value=self.status_for(new_manifest, phase="pending")
                 ),
@@ -2705,15 +2749,15 @@ class IndexCheckpointTests(ReassociationBase):
             self.assertEqual((await self.evidence(project.id)).manifest, old_manifest)
         with (
             patch(
-                "memora.application.projects.running_runtime_url",
+                "tests.legacy_engine.running_runtime_url",
                 return_value="http://engine",
             ),
             patch(
-                "memora.application.projects.read_project_registry",
+                "tests.legacy_engine.read_project_registry",
                 side_effect=lambda *_: rows,
             ),
             patch(
-                "memora.application.projects.project_index_status",
+                "tests.legacy_engine.project_index_status",
                 new=AsyncMock(return_value=self.status_for(new_manifest)),
             ),
         ):
@@ -2759,15 +2803,15 @@ class IndexCheckpointTests(ReassociationBase):
         rows = [(1, external, project.root_path)]
         with (
             patch(
-                "memora.application.projects.running_runtime_url",
+                "tests.legacy_engine.running_runtime_url",
                 return_value="http://engine",
             ),
             patch(
-                "memora.application.projects.read_project_registry",
+                "tests.legacy_engine.read_project_registry",
                 side_effect=lambda *_: list(rows),
             ),
             patch(
-                "memora.application.projects.project_index_status",
+                "tests.legacy_engine.project_index_status",
                 new=AsyncMock(return_value=self.status_for(new_manifest)),
             ),
         ):
@@ -2809,9 +2853,7 @@ class IndexCheckpointTests(ReassociationBase):
             )
             row.pending_checkpoint_at = datetime.now(UTC)
             await session.commit()
-        with patch(
-            "memora.application.projects.running_runtime_url", return_value=None
-        ):
+        with patch("tests.legacy_engine.running_runtime_url", return_value=None):
             self.assertFalse(
                 await self.service.finalize_ownership_checkpoint(
                     project.workspace_id, project.id
@@ -2865,15 +2907,15 @@ class IndexCheckpointTests(ReassociationBase):
         rows = [(1, external, project.root_path)]
         with (
             patch(
-                "memora.application.projects.running_runtime_url",
+                "tests.legacy_engine.running_runtime_url",
                 return_value="http://engine",
             ),
             patch(
-                "memora.application.projects.read_project_registry",
+                "tests.legacy_engine.read_project_registry",
                 side_effect=lambda *_: list(rows),
             ),
             patch(
-                "memora.application.projects.project_index_status",
+                "tests.legacy_engine.project_index_status",
                 new=AsyncMock(return_value=self.status_for(changed_manifest)),
             ),
         ):
@@ -3015,12 +3057,13 @@ class EngineStartGateTests(ReassociationBase):
             )
             await session.commit()
         project = await self.project(project.id)
+        from memora.domain.engine import EngineBindingMismatchError
+
         with (
-            patch(
-                "memora.application.search.resolve_project_bindings",
-                new=AsyncMock(
-                    return_value={Path(project.root_path): (str(uuid4()), 7)}
-                ),
+            patch.object(
+                self.service.engine.search,
+                "search",
+                new=AsyncMock(side_effect=EngineBindingMismatchError("mismatch")),
             ),
             self.assertLogs("memora.application.search", level="WARNING") as logs,
             self.assertRaises(ProjectRegistryUnavailable),
@@ -3145,15 +3188,16 @@ class EngineStartGateTests(ReassociationBase):
         with (
             patch("memora.application.indexing.shared_engine", return_value=True),
             patch(
-                "memora.application.indexing.manager.runtime_active",
+                "memora.manager.runtime_active",
                 return_value=False,
             ),
             patch(
-                "memora.application.indexing.manager.index_claimed",
+                "memora.manager.index_claimed",
                 return_value=False,
             ),
-            patch(
-                "memora.application.indexing.manager.ensure_api_server",
+            patch.object(
+                index.engine.runtime,
+                "ensure_ready",
                 new=AsyncMock(),
             ) as ensure_server,
             patch.object(self.service, "reconcile_ownership_evidence", new=AsyncMock()),
@@ -3395,16 +3439,16 @@ class CoordinatedRecoveryTests(ReassociationBase):
         request_first = str(uuid4())
         request_second = str(uuid4())
         with (
-            patch("memora.application.projects.runtime_active", return_value=False),
+            patch("tests.legacy_engine.runtime_active", return_value=False),
             patch(
-                "memora.application.projects.read_project_registry",
+                "tests.legacy_engine.read_project_registry",
                 side_effect=lambda *_: list(rows),
             ),
             patch(
-                "memora.application.projects.update_project_path",
+                "tests.legacy_engine.update_project_path",
                 new=AsyncMock(),
             ) as update_path,
-            patch("memora.application.projects.sync_registry", new=AsyncMock()),
+            patch("tests.legacy_engine.sync_registry", new=AsyncMock()),
         ):
             for item, request_id in (
                 (first, request_first),
@@ -3429,7 +3473,9 @@ class CoordinatedRecoveryTests(ReassociationBase):
             configured,
         )
 
-        service = ProjectService(self.sessions, self.root, self.runtime)
+        service = ProjectService(
+            self.sessions, self.root, engine=compat_engine(self.root, self.runtime)
+        )
         external_by_project = {
             first.id: external_first,
             second.id: external_second,
@@ -3448,21 +3494,21 @@ class CoordinatedRecoveryTests(ReassociationBase):
             return external_by_project[item.id]
 
         with (
-            patch("memora.application.projects.runtime_active", return_value=True),
+            patch("tests.legacy_engine.runtime_active", return_value=True),
             patch.object(
-                service,
+                service.engine.runtime,
                 "_runtime_ensure",
                 new=AsyncMock(return_value={"running": True, "url": "http://engine"}),
             ),
             patch(
-                "memora.application.projects.read_project_registry",
+                "tests.legacy_engine.read_project_registry",
                 side_effect=lambda *_: list(rows),
             ),
             patch(
-                "memora.application.projects.update_project_path",
+                "tests.legacy_engine.update_project_path",
                 side_effect=apply_path,
             ) as update_path,
-            patch("memora.application.projects.sync_registry", new=AsyncMock()) as sync,
+            patch("tests.legacy_engine.sync_registry", new=AsyncMock()) as sync,
             patch.object(
                 service,
                 "resolve_memory_id",
@@ -3512,9 +3558,9 @@ class NullSourceRecoveryTests(ReassociationBase):
         second_candidate = (await self.candidates(second))[0]
         requests = {}
         with (
-            patch("memora.application.projects.runtime_active", return_value=False),
+            patch("tests.legacy_engine.runtime_active", return_value=False),
             patch(
-                "memora.infrastructure.config.workspace_configs.sync_project_registry",
+                "memora.infrastructure.engines.basic_memory.config_store.BasicMemoryConfigStore.sync_project_registry",
                 new=AsyncMock(side_effect=OSError),
             ),
         ):
@@ -3554,8 +3600,10 @@ class NullSourceRecoveryTests(ReassociationBase):
             )
         self.assertNotIn(str(self.root), text)
 
-        service = ProjectService(self.sessions, self.root, self.runtime)
-        with patch("memora.application.projects.runtime_active", return_value=False):
+        service = ProjectService(
+            self.sessions, self.root, engine=compat_engine(self.root, self.runtime)
+        )
+        with patch("tests.legacy_engine.runtime_active", return_value=False):
             self.assertTrue(await service.synchronize(await self.workspace()))
         for item, request_id in (
             (first, requests[first.id]),
