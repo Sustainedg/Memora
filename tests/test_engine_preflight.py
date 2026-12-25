@@ -194,6 +194,51 @@ class RuntimePointerTests(unittest.TestCase):
                 self.root, environments.new_pointer(environment_id, "1.1.0")
             )
 
+    def test_a_linked_environments_root_is_refused(self):
+        if os.name == "nt":
+            self.skipTest("Creating links needs extra privileges on Windows")
+        folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name).resolve()
+        outside = root / "outside"
+        outside.mkdir()
+        environment_id = str(uuid4())
+        fake_environment(outside / environment_id, "1.1.0")
+        (root / "basic-memory-environments").symlink_to(
+            outside, target_is_directory=True
+        )
+        with self.assertRaises(environments.RuntimeSelectionInvalid):
+            environments.write_pointer(
+                root, environments.new_pointer(environment_id, "1.1.0")
+            )
+        layout = RuntimeEnvironments.for_root(root)
+        layout.pointer_file.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "environment_id": environment_id,
+                    "version": "1.1.0",
+                    "verified_at": "2026-01-01T00:00:00Z",
+                }
+            ),
+            encoding="utf-8",
+        )
+        with self.assertRaises(environments.RuntimeSelectionInvalid):
+            environments.active_environment(root)
+
+    def test_environment_status_warns_explicitly_about_a_corrupt_pointer(self):
+        fake_environment(self.layout.legacy_root, "1.0.0")
+        status = environments.environment_status(self.root)
+        self.assertEqual(status["status"], "legacy")
+        self.assertTrue(status["pointer_valid"])
+        self.assertIsNone(status["warning"])
+        self.layout.pointer_file.write_text("{", encoding="utf-8")
+        broken = environments.environment_status(self.root)
+        self.assertEqual(broken["status"], "invalid_pointer")
+        self.assertFalse(broken["pointer_valid"])
+        self.assertIn("指针损坏", str(broken["warning"]))
+        self.assertNotIn(str(self.root), json.dumps(broken, ensure_ascii=False))
+
 
 class CandidateInstallTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):

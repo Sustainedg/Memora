@@ -24,6 +24,7 @@ from memora.infrastructure.db.session import (
     DATA_ROOT,
     assert_database_current,
     engine,
+    sessions,
 )
 
 logger = logging.getLogger(__name__)
@@ -64,7 +65,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     from memora.application.updates import UpdateService
     from memora.manager import stop_workspace_apis
 
-    installs = InstallationService(DATA_ROOT)
+    installs = InstallationService(DATA_ROOT, session_factory=sessions)
     await installs.recover()
     updates = UpdateService(DATA_ROOT)
     await updates.recover()

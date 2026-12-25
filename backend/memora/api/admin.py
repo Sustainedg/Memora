@@ -3,13 +3,17 @@
 import asyncio
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from sqlalchemy import func, select
 
+from memora import __version__, manager
 from memora.api.dependencies import project_root
 from memora.api.dependencies import projects as project_service
 from memora.api.workspace import RebuildRequest
-from memora.application.engine_preflight import CompatibilityStore
+from memora.application.engine_preflight import (
+    CompatibilityStore,
+    EnginePreflightService,
+)
 from memora.application.indexing import IndexBusy, IndexJob
 from memora.application.installations import (
     Installation,
@@ -17,7 +21,7 @@ from memora.application.installations import (
     InstallationService,
 )
 from memora.application.projects import ProjectNotFound
-from memora.auth import administrator, authenticated_user
+from memora.auth import administrator
 from memora.infrastructure.db.models import Project, User, Workspace
 from memora.infrastructure.db.session import DATA_ROOT, sessions
 from memora.infrastructure.notes.views import (
@@ -26,6 +30,7 @@ from memora.infrastructure.notes.views import (
     workspace_summary,
 )
 from memora.infrastructure.project_storage import SharedEngineStorage
+from memora.infrastructure.runtime.environments import environment_status
 from memora.infrastructure.runtime.layout import (
     SharedEngine,
     scope_storage,
@@ -39,7 +44,11 @@ router = APIRouter(prefix="/api", tags=["platform administration"])
 
 
 @router.get("/installation")
-async def installation(_: User = Depends(authenticated_user)) -> dict[str, object]:
+async def installation(
+    response: Response,
+    _: User = Depends(administrator),
+) -> dict[str, object]:
+    response.headers["Cache-Control"] = "no-store"
     return await installation_status(DATA_ROOT)
 
 
@@ -51,14 +60,18 @@ def _service(request: Request) -> InstallationService:
 async def job_status(
     response: Response,
     service: InstallationService = Depends(_service),
-    _: User = Depends(authenticated_user),
+    _: User = Depends(administrator),
 ) -> Installation | None:
     response.headers["Cache-Control"] = "no-store"
     return service.current
 
 
 @router.get("/installation/local")
-async def local_version(_: User = Depends(authenticated_user)) -> dict[str, object]:
+async def local_version(
+    response: Response,
+    _: User = Depends(administrator),
+) -> dict[str, object]:
+    response.headers["Cache-Control"] = "no-store"
     return await installation_status(DATA_ROOT, local_only=True)
 
 
@@ -146,9 +159,24 @@ async def start_installation(
     version: str | None = Query(
         None, pattern=r"^[0-9]+\.[0-9]+\.[0-9]+$", max_length=32
     ),
+    idempotency_header: str | None = Header(
+        default=None,
+        alias="Idempotency-Key",
+        pattern=r"^[A-Za-z0-9._:-]{1,128}$",
+    ),
+    idempotency_query: str | None = Query(
+        default=None,
+        alias="idempotency_key",
+        pattern=r"^[A-Za-z0-9._:-]{1,128}$",
+    ),
+    request_id: str | None = Query(
+        default=None,
+        pattern=r"^[A-Za-z0-9._:-]{1,128}$",
+    ),
 ) -> Installation:
+    idempotency_key = idempotency_header or idempotency_query or request_id
     try:
-        return await service.start(action, version)
+        return await service.start(action, version, idempotency_key)
     except InstallationBusy as error:
         raise HTTPException(409, "Installation already in progress") from error
     except OSError as error:
@@ -213,4 +241,37 @@ async def engine_compatibility(
     return {
         "records": [record.model_dump(mode="json") for record in records],
         "invalid": False,
+    }
+
+
+@router.get("/admin/engine/status")
+async def engine_status(
+    response: Response,
+    service: InstallationService = Depends(_service),
+    _: User = Depends(administrator),
+) -> dict[str, object]:
+    """Current engine environment and switch maintenance state (read-only)."""
+    response.headers["Cache-Control"] = "no-store"
+    local = await installation_status(DATA_ROOT, local_only=True)
+    environment = await asyncio.to_thread(environment_status, DATA_ROOT)
+    try:
+        context = await asyncio.to_thread(
+            EnginePreflightService(DATA_ROOT).compatibility_context
+        )
+    except Exception:  # noqa: BLE001 - the page must stay usable when storage is odd
+        context = {
+            "platform_version": __version__,
+            "mode": "shared" if shared_engine() else "isolated",
+            "database": "unknown",
+            "os": "unknown",
+            "feature_config": {},
+        }
+    return {
+        "installed_version": local.get("version"),
+        "selection_error": local.get("selection_error"),
+        "environment": environment,
+        "maintenance": manager.switch_maintenance_active(),
+        "context": context,
+        "candidate_hint": "PyPI 可安装列表不等于已验证列表",
+        "job_id": service.current.id if service.current else None,
     }

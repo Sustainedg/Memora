@@ -35,11 +35,36 @@ export async function api<T>(url: string, init: RequestInit = {}): Promise<T> {
   }
   return body as T;
 }
-export function send<T>(url: string, method: string, data?: unknown) {
-  return api<T>(url, { method, body: JSON.stringify(data) });
+export function send<T>(
+  url: string,
+  method: string,
+  data?: unknown,
+  headers?: Record<string, string>,
+) {
+  return api<T>(url, {
+    method,
+    body: data === undefined ? undefined : JSON.stringify(data),
+    headers,
+  });
 }
 export const projectsUrl = "workspace/projects";
 export const storageUrl = "workspace/storage";
+export const engineStatusUrl = "admin/engine/status";
+export const engineCompatibilityUrl = "admin/engine/compatibility";
+export const installationJobUrl = "installation/job";
+export const installationCatalogUrl = "installation";
+export const installationLocalUrl = "installation/local";
+export function installationSubmitUrl(
+  action: "install" | "upgrade",
+  version: string,
+  idempotencyKey?: string,
+) {
+  const query = "version=" + encodeURIComponent(version);
+  const key = idempotencyKey
+    ? "&idempotency_key=" + encodeURIComponent(idempotencyKey)
+    : "";
+  return "installation/" + action + "?" + query + key;
+}
 export const noteUrl = (id: string, path: string) =>
   projectsUrl +
   "/" +

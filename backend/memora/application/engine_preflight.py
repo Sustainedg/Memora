@@ -1301,38 +1301,64 @@ class EnginePreflightService:
             candidate = await manager.install_candidate_locked(
                 self.root, version=version, progress=report
             )
-            try:
-                if upgrade:
-                    try:
-                        source = await asyncio.to_thread(active_environment, self.root)
-                    except RuntimeSelectionInvalid as error:
-                        raise PreflightError("source_runtime_invalid") from error
-                    if not await asyncio.to_thread(source.python.is_file):
-                        raise PreflightError("source_runtime_missing")
-                    source_version = await asyncio.to_thread(
-                        environment_version, source.root
-                    )
-                    if not source_version:
-                        raise PreflightError("source_runtime_missing")
-                    record = await self.preflight_candidate(
-                        candidate,
-                        source_python=source.python,
-                        source_version=source_version,
-                    )
-                else:
-                    record = await self.preflight_candidate(candidate)
-            except BaseException:
-                # A candidate that failed verification is never activated, so it
-                # is removed instead of being left behind as unreachable disk use.
-                # Cleanup must never hide the failure that triggered it.
-                await self._discard_candidate(candidate)
-                raise
-            if not record.verified:
-                # Capability failures return a record instead of raising, so they
-                # need the same cleanup: an unverified candidate must never
-                # survive where a later activation could mistake it for evidence.
-                await self._discard_candidate(candidate)
-            return record
+            return await self.run_preflight(
+                candidate, upgrade=upgrade, progress=progress
+            )
+
+    async def run_preflight(
+        self,
+        candidate: CandidateEnvironment,
+        *,
+        upgrade: bool = False,
+        progress: Callable[..., None] | None = None,
+    ) -> CompatibilityRecord:
+        """Verify one already installed candidate and discard it on failure."""
+        del progress
+        try:
+            if upgrade:
+                try:
+                    source = await asyncio.to_thread(active_environment, self.root)
+                except RuntimeSelectionInvalid as error:
+                    raise PreflightError("source_runtime_invalid") from error
+                if not await asyncio.to_thread(source.python.is_file):
+                    raise PreflightError("source_runtime_missing")
+                source_version = await asyncio.to_thread(
+                    environment_version, source.root
+                )
+                if not source_version:
+                    raise PreflightError("source_runtime_missing")
+                record = await self.preflight_candidate(
+                    candidate,
+                    source_python=source.python,
+                    source_version=source_version,
+                )
+            else:
+                record = await self.preflight_candidate(candidate)
+        except BaseException:
+            # A candidate that failed verification is never activated, so it
+            # is removed instead of being left behind as unreachable disk use.
+            # Cleanup must never hide the failure that triggered it.
+            await self._discard_candidate(candidate)
+            raise
+        if not record.verified:
+            # Capability failures return a record instead of raising, so they
+            # need the same cleanup: an unverified candidate must never
+            # survive where a later activation could mistake it for evidence.
+            await self._discard_candidate(candidate)
+        return record
+
+    async def discard_candidate(self, candidate: CandidateEnvironment) -> None:
+        await self._discard_candidate(candidate)
+
+    def compatibility_context(self) -> dict[str, object]:
+        """The exact verification key the current deployment would record."""
+        return {
+            "platform_version": self._platform_version,
+            "mode": self._resolve_mode(),
+            "database": self._resolve_database(),
+            "os": self._os,
+            "feature_config": self._profile.model_dump(),
+        }
 
     async def _discard_candidate(self, candidate: CandidateEnvironment) -> None:
         """Remove a candidate this preflight left unverified; never raise."""

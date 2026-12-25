@@ -1,10 +1,11 @@
 """Install and upgrade upstream Basic Memory outside the platform environment."""
 
 import asyncio
+import contextvars
 import os
 import subprocess
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Protocol
 
@@ -45,6 +46,10 @@ _maintenance: set[Path] = set()
 _index_users: set[Path] = set()
 _install_requested = False
 _platform_update = False
+_switch_maintenance = False
+_switch_operator: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "engine_switch_operator", default=False
+)
 
 #: The only host variables an engine process may inherit. Everything else
 #: (credentials, platform overrides, cache locations) is dropped by omission.
@@ -81,7 +86,14 @@ def set_publisher(
 
 def claim_install() -> bool:
     global _install_requested
-    if _install_requested or _index_users or _maintenance or _platform_update:
+    if (
+        _install_requested
+        or _index_users
+        or _maintenance
+        or _platform_update
+        or _switch_maintenance
+        or _install_lock.locked()
+    ):
         return False
     _install_requested = True
     return True
@@ -95,7 +107,13 @@ def release_install() -> None:
 def claim_platform_update() -> bool:
     """Reserve the deployment against engine installs, indexing and restarts."""
     global _platform_update
-    if _platform_update or _install_requested or _index_users or _maintenance:
+    if (
+        _platform_update
+        or _install_requested
+        or _index_users
+        or _maintenance
+        or _switch_maintenance
+    ):
         return False
     _platform_update = True
     return True
@@ -114,6 +132,7 @@ def claim_index(home: Path) -> bool:
     if (
         _install_requested
         or _platform_update
+        or _switch_maintenance
         or home in _index_users
         or home in _maintenance
     ):
@@ -124,6 +143,40 @@ def claim_index(home: Path) -> bool:
 
 def release_index(home: Path) -> None:
     _index_users.discard(home)
+
+
+def switch_maintenance_active() -> bool:
+    """A short engine switch window blocks writes and new engine processes."""
+    return _switch_maintenance
+
+
+def enter_switch_maintenance() -> None:
+    global _switch_maintenance
+    _switch_maintenance = True
+
+
+def leave_switch_maintenance() -> None:
+    global _switch_maintenance
+    _switch_maintenance = False
+
+
+@contextmanager
+def switch_operator() -> Iterator[None]:
+    """Allow the switch task itself to start engines for verification."""
+    token = _switch_operator.set(True)
+    try:
+        yield
+    finally:
+        _switch_operator.reset(token)
+
+
+def running_engine_keys() -> tuple[Path, ...]:
+    """Engine start directories with a live process started by this platform."""
+    return tuple(
+        key
+        for key, process in _api_processes.items()
+        if process is not None and process.returncode is None
+    )
 
 
 async def terminate_process(process: asyncio.subprocess.Process) -> None:
@@ -166,7 +219,12 @@ async def index_maintenance(home: Path) -> AsyncIterator[None]:
     """
     key = getattr(home, "engine_start_dir", home)
     async with _api_locks.setdefault(key, asyncio.Lock()):
-        if _install_lock.locked() or _platform_update or key in _maintenance:
+        if (
+            _install_lock.locked()
+            or _platform_update
+            or _switch_maintenance
+            or key in _maintenance
+        ):
             raise RuntimeError("Runtime busy")
         _maintenance.add(key)
         try:
@@ -293,6 +351,25 @@ async def candidate_reservation() -> AsyncIterator[None]:
         release_install()
 
 
+@asynccontextmanager
+async def install_execution() -> AsyncIterator[None]:
+    """Hold the deployment install lock for a job that already claimed install."""
+    async with _install_lock:
+        if _maintenance or _index_users or _platform_update or _switch_maintenance:
+            raise InstallError("install_busy")
+        yield
+
+
+@asynccontextmanager
+async def _install_guard_for_operator() -> AsyncIterator[None]:
+    """Reuse the held lock when the switch task itself starts a verification engine."""
+    if _switch_operator.get() and _install_lock.locked():
+        yield
+        return
+    async with _install_lock:
+        yield
+
+
 def _installing() -> dict[str, object]:
     return {"running": False, "installing": True, "reason": "Installation in progress"}
 
@@ -303,15 +380,18 @@ async def ensure_api_server(
     """Start this workspace's private Basic Memory HTTP API on loopback."""
     # Deployment-wide guards run before any storage access: an update or install
     # must never touch a workspace runtime, not even to resolve its lock key.
+    operator = _switch_operator.get()
     if _platform_update:
         return {"running": False, "reason": "Platform update in progress"}
+    if _switch_maintenance and not operator:
+        return {"running": False, "reason": "Engine switch maintenance"}
     key = storage.engine_start_dir
     if key in _maintenance:
         return {"running": False, "reason": "Index maintenance"}
     # A candidate install or preflight holds the deployment lock, but an engine
     # that is already serving must keep answering local requests. Only starting
     # a new process needs the free lock.
-    if _install_lock.locked():
+    if _install_lock.locked() and not operator:
         running = running_runtime_url(storage)
         if running is None:
             return _installing()
@@ -324,20 +404,30 @@ async def _ensure_api_server(
     storage: RuntimeStorage, data_root: Path
 ) -> dict[str, object]:
     """Perform the start-or-check work while the workspace lock is held."""
+    operator = _switch_operator.get()
     key = storage.engine_start_dir
     if _platform_update:
         return {"running": False, "reason": "Platform update in progress"}
+    if _switch_maintenance and not operator:
+        return {"running": False, "reason": "Engine switch maintenance"}
     process = _api_processes.get(key)
     if process is None or process.returncode is not None or key not in _ports:
-        if _install_lock.locked():
+        if _install_lock.locked() and not operator:
             return _installing()
-        try:
-            python = runtime_python(data_root)
-        except RuntimeSelectionInvalid:
-            return {"running": False, "reason": "Runtime selection invalid"}
-        if not python.exists():
-            return {"running": False, "reason": "Basic Memory is not installed"}
-        async with _install_lock:
+        async with _install_guard_for_operator():
+            # The interpreter resolution and update recheck happen under the
+            # install lock: a pointer replacement must never pair the newly
+            # resolved interpreter with an installation that started meanwhile.
+            if _platform_update:
+                return {"running": False, "reason": "Platform update in progress"}
+            if _switch_maintenance and not _switch_operator.get():
+                return {"running": False, "reason": "Engine switch maintenance"}
+            try:
+                python = runtime_python(data_root)
+            except RuntimeSelectionInvalid:
+                return {"running": False, "reason": "Runtime selection invalid"}
+            if not python.exists():
+                return {"running": False, "reason": "Basic Memory is not installed"}
             # Every engine process is started here, so the authorized project
             # map is republished at the only point that can spawn one. A failed
             # publication refuses the start instead of scanning stale paths.
@@ -404,7 +494,7 @@ async def restart_workspace(storage: RuntimeStorage, data_root: Path) -> bool:
     """Reload this workspace's configuration without stopping other tenants."""
     # Deployment-wide guards run before any storage access so a platform update
     # never touches a workspace runtime, not even to resolve its lock key.
-    if _install_lock.locked() or _platform_update:
+    if _install_lock.locked() or _platform_update or _switch_maintenance:
         return False
     key = storage.engine_start_dir
     if key in _maintenance or key in _index_users:

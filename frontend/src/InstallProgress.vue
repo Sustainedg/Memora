@@ -7,26 +7,13 @@ import {
   pollingError,
   poll,
 } from "./installation";
-const stages: Record<string, string> = {
-  checking: "核对可用版本",
-  stopping: "停止旧引擎进程",
-  environment: "准备独立 Python 环境",
-  resolving: "解析依赖",
-  preparing: "准备安装包",
-  installing: "写入安装文件",
-  verifying: "校验安装版本",
-};
-const failures: Record<string, string> = {
-  process_failed: "安装命令执行失败，请检查网络、磁盘空间和 Python 环境。",
-  disk: "磁盘空间不足。",
-  permission: "无法写入引擎目录，请检查权限或文件占用。",
-  incompatible: "当前 Python 环境或软件源找不到兼容的包。",
-  network: "下载依赖时网络连接失败。",
-  timeout: "安装超时，请检查网络后重试。",
-  index_offline: "无法获取发布列表，请稍后重试。",
-  invalid_version: "目标版本不可用，请重新检查更新。",
-  verification_failed: "安装完成后的版本校验失败。",
-};
+import {
+  failureLabel,
+  jobSummary,
+  recoveryStatusLabels,
+  stageLabel,
+} from "./engineStatus";
+
 const now = ref(Date.now());
 let timer: number;
 onMounted(() => {
@@ -46,71 +33,106 @@ const elapsed = computed(() => {
   return Math.floor(seconds / 60) + " 分 " + (seconds % 60) + " 秒";
 });
 const latest = computed(() => job.value?.events.at(-1));
+const shownVersion = computed(() => {
+  const current = job.value;
+  if (!current) return "";
+  if (current.status === "rolled_back") {
+    return current.previous_version || current.version || current.target || "";
+  }
+  return current.version || current.target || "最新稳定版";
+});
+const latestStage = computed(() => {
+  const current = job.value;
+  if (!current) return "";
+  if (current.status === "running") return stageLabel(current.stage);
+  return stageLabel(current.failed_stage || current.stage);
+});
 </script>
 <template>
   <div class="alert" v-if="pollingError" role="alert">
-    暂时无法获取安装状态，正在重连。<button @click="poll">立即重试</button>
+    暂时无法获取任务状态，正在重连；网络错误不代表任务失败或成功。
+    <button @click="poll">立即重试</button>
   </div>
-  <section class="job" v-if="job" :class="job.status">
+  <section
+    class="job"
+    v-if="job"
+    :class="[job.status, { blocked: job.status === 'maintenance_blocked' }]"
+  >
     <div class="row wrap" role="status">
       <LoaderCircle v-if="installing" class="spin" /><CircleCheck
         v-else-if="job.status === 'succeeded'"
       /><TriangleAlert v-else />
-      <b
-        >{{
-          installing
-            ? "安装进行中"
-            : job.status === "succeeded"
-              ? "上次安装成功"
-              : job.status === "interrupted"
-                ? "安装已中断"
-                : "安装失败"
-        }}
-        · {{ job.version || job.target || "最新稳定版" }}</b
-      >
+      <b>{{ jobSummary(job) }} · {{ shownVersion }}</b>
       <div class="spacer"></div>
       <small
         >{{ new Date(job.started_at).toLocaleString() }} · {{ elapsed }}</small
       >
     </div>
+    <p class="stage-line">
+      当前阶段<strong>{{ stageLabel(job.stage) }}</strong>
+      <span v-if="job.failed_stage"
+        >· 失败阶段<strong>{{ stageLabel(job.failed_stage) }}</strong></span
+      >
+    </p>
     <template v-if="installing">
       <progress
         v-if="latest?.total"
-        aria-label="安装包写入进度"
+        aria-label="候选安装进度"
         :max="latest.total"
         :value="latest.completed"
       ></progress>
-      <progress v-else aria-label="引擎安装中"></progress>
+      <progress v-else aria-label="引擎切换中"></progress>
       <div class="row wrap">
-        <strong>{{
-          latest ? stages[latest.stage] : "等待执行"
-        }}</strong><code>{{ latest?.package }}</code>
+        <strong>{{ latestStage }}</strong>
+        <code v-if="latest?.package">{{ latest.package }}</code>
         <span v-if="latest?.total"
           >已写入 {{ latest.completed }} / {{ latest.total }} 个包</span
         >
       </div>
       <p>
-        安装在服务器后台进行，可刷新或离开此页。期间仍可编辑本地笔记。
-      </p></template
-    >
+        候选安装与能力验证期间不影响现有读写与已运行引擎；进入短切换窗口后会短暂暂停写入。
+      </p>
+      <p v-if="job.maintenance" role="alert">
+        引擎切换维护窗口中：暂停与恢复点快照不一致的写入。
+      </p>
+    </template>
     <p v-if="job.status === 'failed'">
-      {{ failures[job.error || ""] || "安装任务异常，请检查平台运行环境。" }}
+      {{ failureLabel(job.error) || "任务异常，请检查平台运行环境。" }}
+      <template v-if="job.failed_stage"
+        >失败阶段：{{ stageLabel(job.failed_stage) }}。</template
+      >
       排除问题后可重新提交。
     </p>
-    <p v-if="job.status === 'interrupted'">
-      平台服务已重启，请核对本地版本后重新提交。
+    <p v-if="job.status === 'rolled_back'" role="status">
+      业务复验未通过，已停止新引擎并按恢复点自动恢复旧版本、配置、数据库和项目文件。
+      {{ job.recovery.guidance }}
+    </p>
+    <p v-if="job.status === 'maintenance_blocked'" role="alert">
+      <strong>维护阻断</strong>：切换失败且无法完整恢复。
+      {{ job.recovery.guidance }}
+    </p>
+    <p v-if="job.status === 'interrupted'" role="status">
+      平台服务已重启，任务在「{{
+        stageLabel(job.interrupted_stage || job.failed_stage)
+      }}」 阶段中断，未自动重放安装、切换或迁移。{{ job.recovery.guidance }}
+    </p>
+    <p class="recovery-line">
+      恢复点状态：{{
+        recoveryStatusLabels[job.recovery.status] || job.recovery.status
+      }}
+      <span v-if="job.maintenance">· 维护阻断中</span>
     </p>
     <details v-if="job.events.length">
-      <summary>最近的安装事件 · 共 {{ job.event_count }} 条</summary>
+      <summary>最近的任务事件 · 共 {{ job.event_count }} 条</summary>
       <div
         class="event"
         v-for="(item, i) in job.events.slice().reverse()"
         :key="i"
       >
         <small>{{ new Date(item.at).toLocaleTimeString() }}</small>{{
-          stages[item.stage]
+          stageLabel(item.stage)
         }}
-        <code>{{ item.package }}</code>
+        <code v-if="item.package">{{ item.package }}</code>
         <small v-if="item.total">{{ item.completed }} / {{ item.total }}</small>
       </div>
     </details>
@@ -127,10 +149,17 @@ const latest = computed(() => job.value?.events.at(-1));
   overflow-wrap: anywhere;
 }
 .job.failed,
-.job.interrupted {
+.job.interrupted,
+.job.rolled_back,
+.job.maintenance_blocked {
   background: #fff8ed;
   border-color: #efdec2;
   color: #915411;
+}
+.job.maintenance_blocked {
+  background: #fff1f0;
+  border-color: #f0c6c2;
+  color: #8c2c22;
 }
 .job progress {
   display: block;
@@ -143,6 +172,9 @@ const latest = computed(() => job.value?.events.at(-1));
 .job details {
   margin-top: 8px;
   font-size: 13px;
+}
+.stage-line strong {
+  margin-left: 4px;
 }
 .job summary {
   cursor: pointer;

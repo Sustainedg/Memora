@@ -45,6 +45,7 @@ from memora.manager import (
     ensure_api_server,
     restart_workspace,
     runtime_active,
+    switch_maintenance_active,
 )
 
 router = APIRouter(prefix="/api", tags=["workspace"])
@@ -295,6 +296,12 @@ async def _proxy_project_memory(
     workspace: Workspace, project: Project, path: str, request: Request
 ) -> Response:
     _require_private_engine()
+    if switch_maintenance_active() and request.method.upper() not in {
+        "GET",
+        "HEAD",
+        "QUERY",
+    }:
+        raise HTTPException(409, "引擎切换维护中，暂不接受写入，请稍后重试")
     if (
         path.startswith(("/", "\\"))
         or "\\" in path

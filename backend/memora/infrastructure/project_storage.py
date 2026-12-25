@@ -21,6 +21,7 @@ LEGACY_RUNTIME_DIRECTORY = "basic-memory-runtime"
 RUNTIME_ENVIRONMENTS_DIRECTORY = "basic-memory-environments"
 RUNTIME_POINTER_FILE = "engine-runtime.json"
 RUNTIME_COMPATIBILITY_FILE = "engine-compatibility.json"
+RUNTIME_RECOVERY_DIRECTORY = "engine-recovery"
 
 
 class StoragePathViolation(ValueError):
@@ -295,6 +296,43 @@ class RuntimeEnvironments:
     @property
     def compatibility_file(self) -> Path:
         return self.data_root / RUNTIME_COMPATIBILITY_FILE
+
+    @property
+    def users_directory(self) -> Path:
+        return self.data_root / "users"
+
+    @property
+    def recovery_root(self) -> Path:
+        return self.data_root / RUNTIME_RECOVERY_DIRECTORY
+
+    def recovery_directory(self, job_id: str) -> Path:
+        canonical = _canonical_uuid(job_id, label="任务标识")
+        return self.recovery_root / canonical
+
+    def recovery_storage_directory(self, job_id: str, key: str) -> Path:
+        if key == "shared":
+            safe = "shared"
+        elif key.startswith("user:"):
+            safe = "user_" + _canonical_uuid(key[5:], label="用户标识")
+        else:
+            raise StoragePathViolation("恢复点存储标识无效")
+        return self.recovery_directory(job_id) / "storages" / safe
+
+    def recovery_storage_tree(self, job_id: str, key: str) -> Path:
+        return self.recovery_storage_directory(job_id, key) / "files"
+
+    def recovery_storage_database(self, job_id: str, key: str, name: str) -> Path:
+        if name not in {"memory.db"}:
+            raise StoragePathViolation("恢复点数据库名称无效")
+        return self.recovery_storage_directory(job_id, key) / name
+
+    def recovery_project_directory(self, job_id: str, digest: str) -> Path:
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise StoragePathViolation("恢复点项目标识无效")
+        return self.recovery_directory(job_id) / "projects" / digest
+
+    def recovery_project_tree(self, job_id: str, digest: str) -> Path:
+        return self.recovery_project_directory(job_id, digest) / "files"
 
     def environment_root(self, environment_id: str) -> Path:
         canonical = _canonical_uuid(environment_id, label="环境标识")

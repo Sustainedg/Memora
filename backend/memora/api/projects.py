@@ -30,6 +30,7 @@ from memora.application.search import (
 from memora.auth import authenticated_user, user_workspace
 from memora.domain.agents import AgentConflict
 from memora.infrastructure.db.models import Project, User
+from memora.manager import switch_maintenance_active
 from memora.schemas import (
     ProjectCreate,
     ProjectReassociate,
@@ -40,6 +41,11 @@ from memora.schemas import (
 )
 
 router = APIRouter(prefix="/api/workspace/projects", tags=["projects"])
+
+
+def _reject_switch_maintenance() -> None:
+    if switch_maintenance_active():
+        raise HTTPException(409, "引擎切换维护中，暂不接受写入，请稍后重试")
 
 
 def _response(project: Project) -> ProjectResponse:
@@ -161,6 +167,7 @@ async def list_archived_projects(
 async def create_project(
     data: ProjectCreate, user: User = Depends(authenticated_user)
 ) -> ProjectResponse:
+    _reject_switch_maintenance()
     workspace = await user_workspace(user)
     try:
         return _response(
@@ -184,6 +191,7 @@ async def rename_project(
     data: ProjectRename,
     user: User = Depends(authenticated_user),
 ) -> ProjectResponse:
+    _reject_switch_maintenance()
     workspace = await user_workspace(user)
     try:
         return _response(
@@ -244,6 +252,7 @@ async def reassociate_project(
     data: ProjectReassociate,
     user: User = Depends(authenticated_user),
 ) -> ProjectResponse:
+    _reject_switch_maintenance()
     workspace = await user_workspace(user)
     try:
         return _response(
@@ -272,6 +281,7 @@ async def reassociate_project(
 async def set_default_project(
     project_id: str, user: User = Depends(authenticated_user)
 ) -> ProjectResponse:
+    _reject_switch_maintenance()
     workspace = await user_workspace(user)
     try:
         return _response(await project_service.set_default(workspace, project_id))
@@ -283,6 +293,7 @@ async def set_default_project(
 async def delete_project(
     project_id: str, user: User = Depends(authenticated_user)
 ) -> dict[str, str]:
+    _reject_switch_maintenance()
     workspace = await user_workspace(user)
     try:
         await project_service.delete(workspace, project_id)
@@ -302,6 +313,7 @@ async def delete_project(
 async def restore_project(
     project_id: str, user: User = Depends(authenticated_user)
 ) -> ProjectResponse:
+    _reject_switch_maintenance()
     workspace = await user_workspace(user)
     try:
         return _response(await project_service.restore(workspace, project_id))
@@ -317,6 +329,7 @@ async def restore_project(
 
 @router.post("/sync")
 async def sync_registry(user: User = Depends(authenticated_user)) -> dict[str, bool]:
+    _reject_switch_maintenance()
     workspace = await user_workspace(user)
     try:
         return {"synced": await project_service.synchronize(workspace)}

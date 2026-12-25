@@ -1,6 +1,7 @@
 """HTTP-level checks for platform registration and administrator boundaries."""
 
 import asyncio
+import json
 import os
 import shutil
 import sqlite3
@@ -316,13 +317,16 @@ class PlatformAuthTests(unittest.TestCase):
         member = {"Authorization": f"Bearer {self.member_token}"}
         finish = asyncio.Event()
 
-        async def installer(root, *, version, progress):
+        async def installer(root, job, *, progress, on_stage, persist, session_factory):
             progress("installing", "", 3, 12)
             await asyncio.wait_for(finish.wait(), timeout=5)
-            return version
+            job.status = "succeeded"
+            job.version = job.target
+            job.stage = "completed"
+            await persist()
 
         with patch(
-            "memora.application.installations.install_or_upgrade",
+            "memora.application.engine_switch.execute_switch",
             side_effect=installer,
         ):
             try:
@@ -330,11 +334,16 @@ class PlatformAuthTests(unittest.TestCase):
                     "/api/installation/install?version=1.1.0", headers=headers
                 )
                 self.assertEqual(response.status_code, 202)
-                for auth in [headers, member]:
-                    job = self.client.get("/api/installation/job", headers=auth)
-                    self.assertEqual(job.headers["cache-control"], "no-store")
-                    self.assertEqual(job.json()["id"], response.json()["id"])
-                    self.assertEqual(job.json()["events"][-1]["completed"], 3)
+                job = self.client.get("/api/installation/job", headers=headers)
+                self.assertEqual(job.headers["cache-control"], "no-store")
+                self.assertEqual(job.json()["id"], response.json()["id"])
+                self.assertEqual(job.json()["events"][-1]["completed"], 3)
+                self.assertEqual(
+                    self.client.get(
+                        "/api/installation/job", headers=member
+                    ).status_code,
+                    403,
+                )
                 self.assertEqual(
                     self.client.post(
                         "/api/installation/upgrade", headers=headers
@@ -357,6 +366,259 @@ class PlatformAuthTests(unittest.TestCase):
                 ],
                 "succeeded",
             )
+
+    def test_engine_switch_api_idempotency_permissions_and_no_side_effects(
+        self,
+    ) -> None:
+        from memora import manager
+        from memora.infrastructure.runtime import packages
+
+        admin = {"Authorization": f"Bearer {self.admin_token}"}
+        member = {"Authorization": f"Bearer {self.member_token}"}
+        finish = asyncio.Event()
+
+        async def installer(root, job, *, progress, on_stage, persist, session_factory):
+            on_stage("candidate_install")
+            await asyncio.wait_for(finish.wait(), timeout=5)
+            job.status = "succeeded"
+            job.version = job.target
+            job.stage = "completed"
+            await persist()
+
+        with patch(
+            "memora.application.engine_switch.execute_switch",
+            side_effect=installer,
+        ):
+            try:
+                first = self.client.post(
+                    "/api/installation/upgrade?version=1.1.0",
+                    headers={**admin, "Idempotency-Key": "retry-key-1"},
+                )
+                self.assertEqual(first.status_code, 202, first.text)
+                repeated = self.client.post(
+                    "/api/installation/upgrade?version=1.1.0",
+                    headers={**admin, "Idempotency-Key": "retry-key-1"},
+                )
+                self.assertEqual(repeated.status_code, 202)
+                self.assertEqual(repeated.json()["id"], first.json()["id"])
+                conflict = self.client.post(
+                    "/api/installation/upgrade?version=1.1.0",
+                    headers={**admin, "Idempotency-Key": "other-key"},
+                )
+                self.assertEqual(conflict.status_code, 409)
+                self.assertEqual(
+                    self.client.post("/api/installation/upgrade").status_code, 401
+                )
+                self.assertEqual(
+                    self.client.post(
+                        "/api/installation/upgrade", headers=member
+                    ).status_code,
+                    403,
+                )
+                self.assertEqual(
+                    self.client.get("/api/installation/job").status_code, 401
+                )
+                self.assertEqual(
+                    self.client.get(
+                        "/api/installation/job", headers=member
+                    ).status_code,
+                    403,
+                )
+                with (
+                    patch.object(
+                        manager,
+                        "ensure_api_server",
+                        new=AsyncMock(side_effect=AssertionError("engine started")),
+                    ),
+                    patch.object(
+                        packages,
+                        "releases",
+                        new=AsyncMock(side_effect=AssertionError("network used")),
+                    ),
+                ):
+                    status = self.client.get("/api/admin/engine/status", headers=admin)
+                    job = self.client.get("/api/installation/job", headers=admin)
+                    compatibility = self.client.get(
+                        "/api/admin/engine/compatibility", headers=admin
+                    )
+                for response in (status, job, compatibility):
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertEqual(response.headers["cache-control"], "no-store")
+                    self.assertNotIn(str(_root), response.text)
+                    self.assertNotIn("test-only-platform-signing-secret", response.text)
+                body = status.json()
+                self.assertIn("environment", body)
+                self.assertIn("maintenance", body)
+                self.assertIn("context", body)
+                self.assertNotIn("path", json.dumps(body["environment"]))
+                with patch.object(packages, "releases", new=AsyncMock(return_value=[])):
+                    catalog = self.client.get("/api/installation", headers=admin)
+                local = self.client.get("/api/installation/local", headers=admin)
+                for response in (catalog, local):
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertEqual(response.headers["cache-control"], "no-store")
+                self.assertEqual(
+                    self.client.get("/api/installation", headers=member).status_code,
+                    403,
+                )
+                self.assertEqual(
+                    self.client.get(
+                        "/api/installation/local", headers=member
+                    ).status_code,
+                    403,
+                )
+                self.assertEqual(
+                    self.client.get(
+                        "/api/admin/engine/status", headers=member
+                    ).status_code,
+                    403,
+                )
+            finally:
+                self.client.portal.call(finish.set)
+            self.client.portal.call(asyncio.wait_for, app.state.installations._task, 2)
+
+    def test_switch_maintenance_blocks_real_writes_and_reports_status(self) -> None:
+        from memora import manager
+
+        member = {"Authorization": f"Bearer {self.member_token}"}
+        admin = {"Authorization": f"Bearer {self.admin_token}"}
+        project = self.client.get("/api/workspace/projects", headers=member).json()[0][
+            "id"
+        ]
+        path = {"path": "维护窗口测试.md"}
+        created = self.client.post(
+            f"/api/workspace/projects/{project}/notes",
+            params=path,
+            json={"content": "# 切换前\n"},
+            headers=member,
+        )
+        self.assertEqual(created.status_code, 200, created.text)
+        manager.enter_switch_maintenance()
+        try:
+            blocked = self.client.post(
+                f"/api/workspace/projects/{project}/notes",
+                params={"path": "维护窗口新写入.md"},
+                json={"content": "# 应被拒绝\n"},
+                headers=member,
+            )
+            self.assertEqual(blocked.status_code, 409)
+            updated = self.client.put(
+                f"/api/workspace/projects/{project}/notes/{path['path']}",
+                json={
+                    "content": "# 维护中修改\n",
+                    "expected_sha256": created.json()["sha256"],
+                },
+                headers=member,
+            )
+            self.assertEqual(updated.status_code, 409)
+            status = self.client.get("/api/admin/engine/status", headers=admin)
+            self.assertEqual(status.status_code, 200)
+            self.assertTrue(status.json()["maintenance"])
+            refused = self.client.post(
+                "/api/installation/upgrade?version=1.1.0", headers=admin
+            )
+            self.assertEqual(refused.status_code, 409)
+        finally:
+            manager.leave_switch_maintenance()
+        allowed = self.client.put(
+            f"/api/workspace/projects/{project}/notes/{path['path']}",
+            json={
+                "content": "# 维护结束\n",
+                "expected_sha256": created.json()["sha256"],
+            },
+            headers=member,
+        )
+        self.assertEqual(allowed.status_code, 200, allowed.text)
+
+    def test_switch_maintenance_blocks_settings_agent_and_registration_writes(
+        self,
+    ) -> None:
+        from memora import manager
+
+        member = {"Authorization": f"Bearer {self.member_token}"}
+        workspace = workspace_directory("member@example.com")
+        config_file = workspace / "config" / "basic-memory" / "config.json"
+        config_before = config_file.read_bytes() if config_file.exists() else None
+        project_container = workspace / "project"
+        project_entries_before = (
+            sorted(item.name for item in project_container.iterdir())
+            if project_container.is_dir()
+            else []
+        )
+
+        def counts() -> dict[str, int]:
+            with closing(sqlite3.connect(_root / "platform.db")) as db:
+                return {
+                    table: int(
+                        db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+                    )
+                    for table in (
+                        "user_account",
+                        "workspace",
+                        "project",
+                        "agent",
+                    )
+                }
+
+        before_counts = counts()
+        manager.enter_switch_maintenance()
+        try:
+            email = f"blocked-{uuid4()}@example.com"
+            responses = [
+                self.client.put(
+                    "/api/setup/embedding",
+                    headers=member,
+                    json={"provider": "openai", "model": "text-embedding-3-small"},
+                ),
+                self.client.put(
+                    "/api/setup/config",
+                    headers=member,
+                    json={"default_search_type": "hybrid"},
+                ),
+                self.client.put(
+                    "/api/setup/settings",
+                    headers=member,
+                    json={"values": {"index_delay": 800}},
+                ),
+                self.client.post(
+                    "/api/workspace/agents",
+                    headers=member,
+                    json={"name": "BlockedAgent", "request_id": str(uuid4())},
+                ),
+                self.client.post(
+                    "/api/register",
+                    json={
+                        "email": email,
+                        "password": "temporary-example",
+                    },
+                ),
+            ]
+        finally:
+            manager.leave_switch_maintenance()
+        for response in responses:
+            self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(
+            config_file.read_bytes() if config_file.exists() else None,
+            config_before,
+        )
+        self.assertEqual(
+            sorted(item.name for item in project_container.iterdir())
+            if project_container.is_dir()
+            else [],
+            project_entries_before,
+        )
+        self.assertEqual(counts(), before_counts)
+        self.assertIsNone(
+            self.client.post(
+                "/api/login",
+                json={
+                    "email": email,
+                    "password": "temporary-example",
+                },
+            )
+            .json()
+            .get("access_token")
+        )
 
     def test_embedding_credentials_remain_workspace_scoped_and_hidden(self) -> None:
         headers = {"Authorization": f"Bearer {self.member_token}"}
@@ -2041,7 +2303,7 @@ class StartupResilienceTests(unittest.IsolatedAsyncioTestCase):
                 self.close = AsyncMock()
 
         class FakeInstall:
-            def __init__(self, *_args):
+            def __init__(self, *_args, **_kwargs):
                 self.recover = AsyncMock()
                 self.close = AsyncMock()
 

@@ -11,6 +11,7 @@ from memora.api.dependencies import agents
 from memora.api.notes import _http_note_error
 from memora.application.agent_memory import (
     AgentMemory,
+    EngineSwitchMaintenance,
 )
 from memora.application.projects import (
     ProjectNotFound,
@@ -89,6 +90,10 @@ async def memory_errors() -> AsyncIterator[None]:
         raise HTTPException(409, "Project mapping needs synchronization") from error
     except ProjectRenameBlocked as error:
         raise HTTPException(409, "Project migration needs resolution") from error
+    except EngineSwitchMaintenance as error:
+        raise HTTPException(
+            409, "Engine switch maintenance in progress; writes are paused"
+        ) from error
     except SemanticUnavailable as error:
         raise HTTPException(
             503,

@@ -1,24 +1,15 @@
 import { computed, ref, watch, onBeforeUnmount } from "vue";
-import { api, send, ApiError } from "./api/client";
+import {
+  api,
+  send,
+  ApiError,
+  installationJobUrl,
+  installationSubmitUrl,
+} from "./api/client";
+import type { EngineJob } from "./api/contracts";
 import { user, page, toast } from "./state";
 
-export type Job = {
-  id: string;
-  status: "running" | "succeeded" | "failed" | "interrupted";
-  started_at: string;
-  finished_at: string | null;
-  version: string | null;
-  target: string | null;
-  error: string | null;
-  event_count: number;
-  events: {
-    at: string;
-    stage: string;
-    package: string;
-    completed: number;
-    total: number;
-  }[];
-};
+export type Job = EngineJob;
 export const installation = ref<Job | null>(null);
 export const installing = computed(
   () => installation.value?.status === "running",
@@ -28,23 +19,43 @@ export const submitting = ref(false);
 let timer: number | undefined,
   sequence = 0;
 let controller: AbortController | undefined;
+let pendingKey: { signature: string; key: string } | null = null;
+
 function stop() {
   sequence++;
   window.clearTimeout(timer);
   controller?.abort();
 }
+
+function newKey() {
+  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
+    return crypto.randomUUID();
+  }
+  return (
+    Date.now().toString(36) +
+    "-" +
+    Math.random().toString(36).slice(2) +
+    Math.random().toString(36).slice(2)
+  );
+}
+
 function accept(job: Job | null) {
   const prior = installation.value;
   installation.value = job;
   pollingError.value = false;
   if (prior?.status === "running" && job && job.status !== "running") {
-    toast(
-      job.status === "succeeded"
-        ? "引擎已安装 · " + job.version
-        : "安装未完成，请查看后台引擎管理",
-    );
+    if (job.status === "succeeded") {
+      toast("引擎已切换 · " + (job.version || job.target || ""));
+    } else if (job.status === "rolled_back") {
+      toast("业务复验失败，已自动恢复旧版本");
+    } else if (job.status === "maintenance_blocked") {
+      toast("切换失败且恢复未完成，平台处于维护阻断状态");
+    } else {
+      toast("任务未完成，请查看后台引擎管理");
+    }
   }
 }
+
 export async function poll() {
   stop();
   if (!user.value?.is_admin) return;
@@ -54,19 +65,26 @@ export async function poll() {
     if (ticket === sequence) controller?.abort();
   }, 6000);
   try {
-    const job = await api<Job | null>("installation/job", {
+    const job = await api<Job | null>(installationJobUrl, {
       signal: controller.signal,
       cache: "no-store",
     });
     if (ticket === sequence) accept(job);
   } catch {
-    if (ticket === sequence) pollingError.value = true;
+    if (ticket === sequence) {
+      // A transport error never means the job failed or succeeded: keep the
+      // last known server state and retry.
+      pollingError.value = true;
+    }
   } finally {
     window.clearTimeout(deadline);
     if (
       ticket === sequence &&
       user.value &&
-      (installing.value || page.value === "versions" || pollingError.value)
+      (installing.value ||
+        installation.value?.maintenance ||
+        page.value === "versions" ||
+        pollingError.value)
     )
       timer = window.setTimeout(
         poll,
@@ -74,6 +92,7 @@ export async function poll() {
       );
   }
 }
+
 export function monitorInstallation() {
   watch(
     user,
@@ -82,6 +101,7 @@ export function monitorInstallation() {
       installation.value = null;
       pollingError.value = false;
       submitting.value = false;
+      pendingKey = null;
       if (account?.is_admin) void poll();
     },
     { immediate: true, flush: "sync" },
@@ -91,23 +111,38 @@ export function monitorInstallation() {
   });
   onBeforeUnmount(stop);
 }
+
 export async function submitInstall(target: string, upgrade: boolean) {
   if (!user.value?.is_admin || installing.value || submitting.value || !target)
     return;
   const account = user.value;
+  const signature =
+    account.id + ":" + (upgrade ? "upgrade" : "install") + ":" + target;
+  if (!pendingKey || pendingKey.signature !== signature) {
+    pendingKey = { signature, key: newKey() };
+  }
+  const key = pendingKey.key;
   submitting.value = true;
   try {
+    const action = upgrade ? "upgrade" : "install";
     const job = await send<Job>(
-      "installation/" +
-        (upgrade ? "upgrade" : "install") +
-        "?version=" +
-        encodeURIComponent(target),
+      installationSubmitUrl(action, target, key),
       "POST",
+      undefined,
+      { "Idempotency-Key": key },
     );
-    if (user.value === account) accept(job);
+    if (user.value === account) {
+      pendingKey = null;
+      accept(job);
+    }
   } catch (e) {
-    if (e instanceof ApiError && e.status === 409)
+    if (user.value === account && e instanceof ApiError && e.status === 409) {
+      pendingKey = null;
+      void poll();
       throw Error("已有安装任务，已切换到当前进度");
+    }
+    // Network or temporary server errors keep the same idempotency key so a
+    // retry can never start a second switch.
     throw e;
   } finally {
     if (user.value === account) {

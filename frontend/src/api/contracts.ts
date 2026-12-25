@@ -113,3 +113,119 @@ export type ReassociationCandidate = {
 export type ReassociationCandidates = {
   candidates: ReassociationCandidate[];
 };
+
+export type EngineCapabilityStatus =
+  "passed" | "failed" | "not_applicable" | "unverified";
+
+export type EngineCapability = {
+  name: string;
+  status: EngineCapabilityStatus;
+  reason: string | null;
+  evidence: Record<string, unknown>;
+};
+
+export type EngineCompatibilityRecord = {
+  schema_version: number;
+  id: string;
+  platform_version: string;
+  source_version: string | null;
+  target_version: string;
+  kind: "first_install" | "upgrade";
+  mode: "isolated" | "shared";
+  database: "sqlite" | "postgres";
+  os: string;
+  feature_config: Record<string, unknown>;
+  cross_version: boolean;
+  verified: boolean;
+  created_at: string;
+  capabilities: EngineCapability[];
+  evidence: Record<string, unknown>;
+};
+
+export type EngineCompatibility = {
+  records: EngineCompatibilityRecord[];
+  invalid: boolean;
+};
+
+export type EngineEnvironmentStatus = {
+  status:
+    "active" | "legacy" | "missing" | "invalid_pointer" | "invalid_environment";
+  pointer_present: boolean;
+  pointer_valid: boolean;
+  legacy: boolean;
+  environment_id: string | null;
+  version: string | null;
+  installed: boolean;
+  warning: string | null;
+};
+
+export type EngineContext = {
+  platform_version: string;
+  mode: "isolated" | "shared" | string;
+  database: "sqlite" | "postgres" | "unknown" | string;
+  os: string;
+  feature_config: Record<string, unknown>;
+};
+
+export type EngineStatus = {
+  installed_version: string | null;
+  selection_error: string | null;
+  environment: EngineEnvironmentStatus;
+  maintenance: boolean;
+  context: EngineContext;
+  candidate_hint: string;
+  job_id: string | null;
+};
+
+export type InstallationCatalog = {
+  installed: boolean;
+  version: string | null;
+  latest_version: string | null;
+  versions: string[];
+  update_available: boolean;
+  selection_error?: string | null;
+};
+
+export type EngineRecoveryState = {
+  status: "not_required" | "verified" | "restored" | "failed" | "blocked";
+  guidance: string | null;
+  evidence: Record<string, unknown>;
+};
+
+export type EngineJobEvent = {
+  at: string;
+  stage: string;
+  package: string;
+  completed: number;
+  total: number;
+};
+
+export type EngineJob = {
+  id: string;
+  action: "install" | "upgrade";
+  target: string | null;
+  idempotency_key: string | null;
+  status:
+    | "running"
+    | "succeeded"
+    | "failed"
+    | "interrupted"
+    | "rolled_back"
+    | "maintenance_blocked";
+  stage: string;
+  failed_stage: string | null;
+  interrupted_stage: string | null;
+  started_at: string;
+  finished_at: string | null;
+  version: string | null;
+  previous_version: string | null;
+  candidate_version: string | null;
+  candidate_environment_id: string | null;
+  compatibility_record_id: string | null;
+  pointer_switched: boolean;
+  maintenance: boolean;
+  recovery: EngineRecoveryState;
+  error: string | null;
+  event_count: number;
+  events: EngineJobEvent[];
+};

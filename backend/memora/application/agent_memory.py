@@ -21,6 +21,11 @@ from memora.infrastructure.notes.adapter import (
     BasicMemoryAdapter,
 )
 from memora.infrastructure.notes.filesystem import markdown_files
+from memora.manager import switch_maintenance_active
+
+
+class EngineSwitchMaintenance(RuntimeError):
+    """Writes are paused while a switch uses a verified recovery point."""
 
 
 @dataclass(frozen=True)
@@ -36,6 +41,8 @@ class AgentMemory:
         self, project_id: str, action: AgentAction
     ) -> AsyncIterator[BasicMemoryAdapter]:
         writing = action in {AgentAction.CREATE, AgentAction.UPDATE, AgentAction.DELETE}
+        if writing and switch_maintenance_active():
+            raise EngineSwitchMaintenance
         async with (
             self.agents.projects.workspace_lock(self.actor.workspace_id)
             if writing

@@ -52,15 +52,19 @@ class InstallationTests(unittest.IsolatedAsyncioTestCase):
         entered = asyncio.Event()
         finish = asyncio.Event()
 
-        async def work(root, *, version, progress):
+        async def work(root, job, *, progress, on_stage, persist, session_factory):
+            on_stage("candidate_install")
             for i in range(20):
                 progress("resolving", f"package-{i}")
             entered.set()
             await finish.wait()
-            return version
+            job.status = "succeeded"
+            job.version = job.target
+            job.stage = "completed"
+            await persist()
 
         with patch(
-            "memora.application.installations.install_or_upgrade",
+            "memora.application.engine_switch.execute_switch",
             side_effect=work,
         ):
             submitted = await self.service.start("install", "1.1.0")
@@ -88,15 +92,27 @@ class InstallationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(self.service.current.finished_at)
 
     async def test_failure_is_terminal_and_retryable(self):
+        attempts = 0
+
+        async def succeed(root, job, *, progress, on_stage, persist, session_factory):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise packages.InstallError("index_offline")
+            job.status = "succeeded"
+            job.version = job.target
+            job.stage = "completed"
+            await persist()
+
         with patch(
-            "memora.application.installations.install_or_upgrade",
-            side_effect=[packages.InstallError("index_offline"), "1.1.0"],
+            "memora.application.engine_switch.execute_switch",
+            side_effect=succeed,
         ):
-            await self.service.start("install", None)
+            await self.service.start("install", "1.1.0")
             await self.service._task
             self.assertEqual(self.service.current.status, "failed")
             self.assertEqual(self.service.current.error, "index_offline")
-            await self.service.start("install", None)
+            await self.service.start("install", "1.1.0")
             await self.service._task
             self.assertEqual(self.service.current.status, "succeeded")
 

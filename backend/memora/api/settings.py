@@ -27,6 +27,7 @@ from memora.infrastructure.runtime.layout import (
     shared_engine,
     shared_scope,
 )
+from memora.manager import switch_maintenance_active
 from memora.schemas import EmbeddingSettings, SettingsUpdate
 from memora.settings import DATA_ROOT
 
@@ -48,6 +49,11 @@ async def settings_scope(
 
 def _storage(scope: IndexScope):
     return scope_storage(DATA_ROOT, scope)
+
+
+def _reject_switch_maintenance() -> None:
+    if switch_maintenance_active():
+        raise HTTPException(409, "引擎切换维护中，暂不接受写入，请稍后重试")
 
 
 @router.post("/embedding/test")
@@ -84,6 +90,7 @@ async def save_embedding(
     settings: EmbeddingSettings,
     workspace: IndexScope = Depends(settings_scope),
 ) -> dict[str, str]:
+    _reject_switch_maintenance()
     changes, remove_keys = _embedding_changes(settings)
     return await _save(
         request.app.state.indexing,
@@ -181,6 +188,7 @@ async def save_workspace_settings(
     values: dict[str, object],
     workspace: IndexScope = Depends(settings_scope),
 ) -> dict[str, str]:
+    _reject_switch_maintenance()
     try:
         clean = validate_workspace_settings(values)
     except ValueError as error:
@@ -211,6 +219,7 @@ async def save_settings(
     workspace: IndexScope = Depends(settings_scope),
 ) -> dict[str, str]:
     """Validate the complete change set before one atomic file replacement."""
+    _reject_switch_maintenance()
     try:
         changes = validate_workspace_settings(data.values)
     except ValueError as error:

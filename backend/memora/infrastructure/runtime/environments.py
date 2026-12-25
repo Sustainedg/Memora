@@ -89,6 +89,8 @@ def _is_link(path: Path) -> bool:
 
 
 def _checked_environment_root(layout: RuntimeEnvironments, environment_id: str) -> Path:
+    if _is_link(layout.environments_root) or not layout.environments_root.is_dir():
+        raise RuntimeSelectionInvalid("Engine environments directory is invalid")
     try:
         root = layout.environment_root(environment_id)
     except (StoragePathViolation, ValueError) as error:
@@ -188,6 +190,58 @@ def active_environment(data_root: Path) -> RuntimeSelection:
 def runtime_python(data_root: Path) -> Path:
     """Single interpreter source for API, workers, probes and maintenance."""
     return active_environment(data_root).python
+
+
+def environment_status(data_root: Path) -> dict[str, object]:
+    """Administrator-safe view of the durable engine selection (no paths)."""
+    layout = RuntimeEnvironments.for_root(data_root)
+    pointer_present = layout.pointer_file.exists() or _is_link(layout.pointer_file)
+    try:
+        pointer = read_pointer(data_root)
+        selection = active_environment(data_root)
+    except RuntimeSelectionInvalid:
+        return {
+            "status": "invalid_pointer",
+            "pointer_present": pointer_present,
+            "pointer_valid": False,
+            "legacy": False,
+            "environment_id": None,
+            "version": None,
+            "installed": False,
+            "warning": "活动引擎指针损坏或指向无效环境，已拒绝启动引擎，请检查后切换版本。",
+        }
+    if selection.legacy:
+        installed = selection.python.is_file()
+        version = environment_version(selection.root) if installed else None
+        if installed and version:
+            status = "legacy"
+            warning = None
+        elif installed:
+            status = "invalid_environment"
+            warning = "兼容引擎环境无法读取版本，已拒绝启动引擎。"
+        else:
+            status = "missing"
+            warning = None
+        return {
+            "status": status,
+            "pointer_present": pointer_present,
+            "pointer_valid": True,
+            "legacy": True,
+            "environment_id": None,
+            "version": version,
+            "installed": installed,
+            "warning": warning,
+        }
+    return {
+        "status": "active",
+        "pointer_present": pointer is not None,
+        "pointer_valid": True,
+        "legacy": False,
+        "environment_id": selection.environment_id,
+        "version": selection.version,
+        "installed": selection.python.is_file(),
+        "warning": None,
+    }
 
 
 def new_pointer(environment_id: str, version: str) -> RuntimePointer:

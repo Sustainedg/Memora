@@ -1,4 +1,4 @@
-"""One platform-wide installation job, owned by the single-server lifespan."""
+"""One platform-wide installation/switch job, owned by the single-server lifespan."""
 
 import asyncio
 import logging
@@ -8,13 +8,11 @@ from typing import Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from memora import manager
+from memora.application import engine_recovery, engine_switch
 from memora.infrastructure.runtime.packages import InstallError
-from memora.manager import (
-    claim_install,
-    install_or_upgrade,
-    release_install,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -27,14 +25,40 @@ class Event(BaseModel):
     total: int = 0
 
 
+class RecoveryState(BaseModel):
+    status: Literal["not_required", "verified", "restored", "failed", "blocked"] = (
+        "not_required"
+    )
+    guidance: str | None = None
+    evidence: dict[str, object] = Field(default_factory=dict)
+
+
 class Installation(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid4()))
     action: Literal["install", "upgrade"]
     target: str | None
-    status: Literal["running", "succeeded", "failed", "interrupted"] = "running"
+    idempotency_key: str | None = None
+    status: Literal[
+        "running",
+        "succeeded",
+        "failed",
+        "interrupted",
+        "rolled_back",
+        "maintenance_blocked",
+    ] = "running"
+    stage: str = "queued"
+    failed_stage: str | None = None
+    interrupted_stage: str | None = None
     started_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     finished_at: datetime | None = None
     version: str | None = None
+    previous_version: str | None = None
+    candidate_version: str | None = None
+    candidate_environment_id: str | None = None
+    compatibility_record_id: str | None = None
+    pointer_switched: bool = False
+    maintenance: bool = False
+    recovery: RecoveryState = Field(default_factory=RecoveryState)
     error: str | None = None
     events: list[Event] = Field(default_factory=list)
     event_count: int = 0
@@ -45,8 +69,14 @@ class InstallationBusy(Exception):
 
 
 class InstallationService:
-    def __init__(self, root: Path) -> None:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        session_factory: async_sessionmaker[AsyncSession] | None = None,
+    ) -> None:
         self.root = root
+        self._session_factory = session_factory
         self._path = root / "installation.json"
         self._task: asyncio.Task[None] | None = None
         self.current: Installation | None = None
@@ -61,6 +91,7 @@ class InstallationService:
             tmp.unlink(missing_ok=True)
 
     async def recover(self) -> None:
+        """Load the durable job; never replay an interrupted install or switch."""
         try:
             self.current = Installation.model_validate_json(
                 await asyncio.to_thread(self._path.read_bytes)
@@ -71,29 +102,151 @@ class InstallationService:
             logger.warning("Installation snapshot could not be read")
             return
         if self.current.status == "running":
-            self.current.status = "interrupted"
-            self.current.finished_at = datetime.now(UTC)
-            await self._finish(self.current)
+            job = self.current
+            job.interrupted_stage = job.stage
+            job.failed_stage = job.failed_stage or job.stage
+            job.status = "interrupted"
+            job.finished_at = datetime.now(UTC)
+            job.stage = "interrupted"
+            point = await asyncio.to_thread(
+                engine_recovery.load_recovery_point, self.root, job.id
+            )
+            if point is not None:
+                try:
+                    if job.pointer_switched or await asyncio.to_thread(
+                        engine_recovery.pointer_differs_from_recovery, point
+                    ):
+                        storages = await engine_recovery.deployment_storages(
+                            self.root, self._session_factory
+                        )
+                        storages_by_key = engine_switch._storage_map(storages)
+                        with manager.switch_operator():
+                            await engine_recovery.restore_recovery_point(
+                                point,
+                                storages_by_key=storages_by_key,
+                                session_factory=self._session_factory,
+                            )
+                            await engine_switch.verify_restored_runtime(
+                                self.root, point, storages
+                            )
+                        job.pointer_switched = False
+                        job.version = point.metadata.source.version
+                        job.recovery.status = "restored"
+                        job.recovery.guidance = (
+                            "平台重启后已按恢复点恢复切换前的引擎版本和项目数据。"
+                        )
+                        job.recovery.evidence = {
+                            "storages": len(point.metadata.storages),
+                            "projects": sum(
+                                1 for item in point.metadata.projects if item.present
+                            ),
+                            "mappings": len(point.metadata.mappings),
+                        }
+                        job.maintenance = False
+                        manager.leave_switch_maintenance()
+                    else:
+                        job.recovery.status = "not_required"
+                        job.recovery.guidance = (
+                            "任务在切换引擎指针前中断，原引擎保持有效；未自动重试。"
+                        )
+                        job.maintenance = False
+                        manager.leave_switch_maintenance()
+                    await engine_recovery.discard_recovery_point_async(point)
+                except Exception as error:  # noqa: BLE001 - safety boundary
+                    logger.error(
+                        "引擎切换中断后无法自动恢复 %s（%s）",
+                        job.id,
+                        type(error).__name__,
+                    )
+                    job.status = "maintenance_blocked"
+                    job.stage = "maintenance_blocked"
+                    job.recovery.status = "failed"
+                    job.recovery.guidance = engine_switch.RECOVERY_GUIDANCE
+                    job.maintenance = True
+                    manager.enter_switch_maintenance()
+            elif (
+                job.pointer_switched
+                or job.interrupted_stage in {"switch", "business_verification"}
+                or job.maintenance
+            ):
+                job.status = "maintenance_blocked"
+                job.stage = "maintenance_blocked"
+                job.recovery.status = "failed"
+                job.recovery.guidance = engine_switch.RECOVERY_GUIDANCE
+                job.maintenance = True
+                manager.enter_switch_maintenance()
+            else:
+                job.maintenance = False
+                job.recovery.status = "not_required"
+                job.recovery.guidance = (
+                    "任务未进入切换窗口即中断；未自动重试，请重新提交。"
+                )
+                manager.leave_switch_maintenance()
+
+            if not job.maintenance and job.candidate_environment_id:
+                await self._discard_recorded_candidate(job.candidate_environment_id)
+                job.candidate_environment_id = None
+            await self._finish(job)
+        elif self.current.status == "maintenance_blocked" or self.current.maintenance:
+            manager.enter_switch_maintenance()
+        else:
+            manager.leave_switch_maintenance()
+
+    async def _discard_recorded_candidate(self, environment_id: str) -> None:
+        try:
+            current = await asyncio.to_thread(
+                engine_switch.active_environment, self.root
+            )
+            if current.environment_id == environment_id:
+                return
+            await asyncio.to_thread(
+                engine_switch.environments.remove_environment,
+                self.root,
+                environment_id,
+            )
+        except (OSError, ValueError):
+            logger.warning("无法清理中断任务记录的候选环境")
 
     async def start(
-        self, action: Literal["install", "upgrade"], target: str | None
+        self,
+        action: Literal["install", "upgrade"],
+        target: str | None,
+        idempotency_key: str | None = None,
     ) -> Installation:
         async with self._lock:
+            if (
+                self.current is not None
+                and idempotency_key
+                and self.current.idempotency_key == idempotency_key
+            ):
+                if self.current.action == action and self.current.target == target:
+                    return self.current.model_copy(deep=True)
+                raise InstallationBusy
+            if self.current is not None and (
+                self.current.maintenance or self.current.status == "maintenance_blocked"
+            ):
+                raise InstallationBusy
+            if manager.switch_maintenance_active():
+                raise InstallationBusy
             if self._task and not self._task.done():
                 raise InstallationBusy
-            job = Installation(action=action, target=target)
-            if not claim_install():
+            job = Installation(
+                action=action,
+                target=target,
+                idempotency_key=idempotency_key,
+            )
+            if not manager.claim_install():
                 raise InstallationBusy
             try:
                 await asyncio.to_thread(self._write, job)
                 self.current = job
                 self._task = asyncio.create_task(
-                    self._run(job), name="basic-memory-installation"
+                    self._run(job), name="basic-memory-engine-switch"
                 )
-                self._task.add_done_callback(lambda _: release_install())
+                self._task.add_done_callback(lambda _: manager.release_install())
             finally:
                 if self._task is None or self._task.done():
-                    release_install()
+                    manager.release_install()
             return job.model_copy(deep=True)
 
     async def _finish(self, job: Installation) -> None:
@@ -118,26 +271,71 @@ class InstallationService:
             job.events = [*job.events[-11:], event]
             job.event_count += 1
 
+        def on_stage(stage: str) -> None:
+            event = Event(at=datetime.now(UTC), stage=stage)
+            job.events = [*job.events[-11:], event]
+            job.event_count += 1
+
+        async def persist() -> None:
+            await self._finish(job)
+
         try:
-            job.version = await install_or_upgrade(
-                self.root, version=job.target, progress=progress
-            )
-            job.status = "succeeded"
+            async with manager.install_execution():
+                with manager.switch_operator():
+                    await engine_switch.execute_switch(
+                        self.root,
+                        job,
+                        progress=progress,
+                        on_stage=on_stage,
+                        persist=persist,
+                        session_factory=self._session_factory,
+                    )
         except asyncio.CancelledError:
             job.status = "interrupted"
+            job.interrupted_stage = job.stage
+            job.failed_stage = job.failed_stage or job.stage
+            job.stage = "interrupted"
+            if job.pointer_switched:
+                job.maintenance = True
+                manager.enter_switch_maintenance()
+            else:
+                job.maintenance = False
+                manager.leave_switch_maintenance()
+            if job.candidate_environment_id and not job.pointer_switched:
+                await self._discard_recorded_candidate(job.candidate_environment_id)
+                job.candidate_environment_id = None
+            job.finished_at = datetime.now(UTC)
+            await self._finish(job)
             raise
         except InstallError as error:
             job.status = "failed"
             job.error = str(error)
+            job.failed_stage = job.stage
+            job.finished_at = datetime.now(UTC)
+            job.maintenance = False
+            manager.leave_switch_maintenance()
+            await self._finish(job)
         except TimeoutError:
             job.status = "failed"
             job.error = "timeout"
+            job.failed_stage = job.stage
+            job.finished_at = datetime.now(UTC)
+            job.maintenance = False
+            manager.leave_switch_maintenance()
+            await self._finish(job)
         except Exception as error:  # noqa: BLE001 - last boundary for detached task failures
             logger.error("Installation %s failed (%s)", job.id, type(error).__name__)
             job.status = "failed"
             job.error = "internal"
-        finally:
+            job.failed_stage = job.stage
             job.finished_at = datetime.now(UTC)
+            job.maintenance = False
+            manager.leave_switch_maintenance()
+            await self._finish(job)
+        finally:
+            job.finished_at = job.finished_at or datetime.now(UTC)
+            if job.status != "maintenance_blocked" and not job.maintenance:
+                manager.leave_switch_maintenance()
             await self._finish(job)
 
     async def close(self) -> None:

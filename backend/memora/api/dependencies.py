@@ -22,7 +22,7 @@ from memora.application.projects import (
 from memora.auth import user_workspace
 from memora.infrastructure.db.models import Project, User, Workspace
 from memora.infrastructure.db.session import DATA_ROOT, sessions
-from memora.manager import ensure_api_server, set_publisher
+from memora.manager import ensure_api_server, set_publisher, switch_maintenance_active
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +107,8 @@ async def project_access(
     user: User, project_id: str | None, action: Action
 ) -> AsyncIterator[ProjectAccess]:
     """Drain project-scoped file access across a relocation task."""
+    if action is Action.WRITE and switch_maintenance_active():
+        raise HTTPException(409, "引擎切换维护中，暂不接受写入，请稍后重试")
     workspace = await user_workspace(user)
     if workspace.owner_id != user.id or not isinstance(action, Action):
         raise HTTPException(404, "Project not found")
