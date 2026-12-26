@@ -568,6 +568,11 @@ python scripts/check.py             # 日常运行
 
 ## 📚 文档索引
 
+- [业务功能规格](docs/功能文档/features/README.md)（F-01 至 F-10）
+- [数据模型](docs/功能文档/data-model.md) · [安全](docs/功能文档/security.md) · [测试](docs/功能文档/testing.md) · [运维](docs/功能文档/operations.md)
+- [实施方案索引](docs/任务计划/README.md) · [知识引擎接口化 ADR-0015](docs/decisions/0015-knowledge-engine-interface.md)
+
+
 ### 入门
 
 | 文档 | 讲什么 |
