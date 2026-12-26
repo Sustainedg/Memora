@@ -1,6 +1,6 @@
 # 仓库开发约定
 
-修改前阅读 [编码规范](docs/coding-standards.md) 和 [架构说明](docs/architecture.md)，按变更涉及的能力查阅 docs/decisions。区分现状、目标和已验证行为。若规范和代码冲突，先用调用链和测试核实，再同步修正规范或实现。
+修改前阅读 [编码规范](docs/功能文档/coding-standards.md) 和 [架构说明](docs/功能文档/architecture.md)，按变更涉及的能力查阅 docs/decisions。区分现状、目标和已验证行为。若规范和代码冲突，先用调用链和测试核实，再同步修正规范或实现。
 
 - Workspace 由服务端从身份解析。显式 Project ID 不可回落到默认项目。项目读写必须校验归属、状态和操作权限。
 - 第二阶段每个启用的 Agent 独占一个私有 Project。第三阶段才引入显式共享。不要通过客户端过滤代替服务端授权。

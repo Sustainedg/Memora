@@ -272,6 +272,9 @@ input:checked:before {
 }
 .logo {
   display: none;
+  width: 46px;
+  height: 46px;
+  border-radius: 13px;
 }
 aside {
   position: fixed;
@@ -303,6 +306,13 @@ aside {
   color: white;
   padding: 6px;
   border-radius: 10px;
+}
+.brand img.brand-mark {
+  width: 33px;
+  height: 33px;
+  border-radius: 10px;
+  display: block;
+  flex: none;
 }
 .picker {
   position: relative;

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref } from "vue";
-import { ArrowRight, Layers } from "@lucide/vue";
+import { ArrowRight } from "@lucide/vue";
 import { send } from "./api/client";
 import { router } from "./navigation";
 import { sessionError as err, identify } from "./state";
@@ -46,7 +46,9 @@ async function login() {
   <main class="login">
     <section>
       <Landscape />
-      <div class="brand"><Layers />Memora</div>
+      <div class="brand">
+        <img class="brand-mark" src="/logo.svg" alt="" />Memora
+      </div>
       <div class="intro">
         <small>PERSONAL KNOWLEDGE BASE</small>
         <h1>让记忆生长。</h1>
@@ -54,7 +56,7 @@ async function login() {
       </div>
     </section>
     <form @submit.prevent="login">
-      <span class="logo"><Layers /></span>
+      <img class="logo" src="/logo.svg" alt="Memora" />
       <h1>{{ register ? "创建账户" : "欢迎回来" }}</h1>
       <p>
         {{

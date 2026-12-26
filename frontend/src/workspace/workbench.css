@@ -44,9 +44,10 @@
   flex: none;
 }
 .vault .rail .mark {
-  color: #724ec6;
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  display: block;
   margin-bottom: 14px;
 }
 .vault .rail button:last-child {

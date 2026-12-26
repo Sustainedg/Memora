@@ -1,6 +1,8 @@
 <div align="center">
 
-# 🧠 Memora
+<img src="docs/assets/branding/logo-mark.svg" alt="Memora" width="96" height="96" />
+
+# Memora
 
 **开箱即用的自托管记忆平台 —— 给你的 AI 一份真正属于它自己的长期记忆。**
 
@@ -483,7 +485,7 @@ docker compose up -d
 
 让 Claude Code、Codex 或其他 AI 助手直接读写你的笔记。
 
-**完整教程**：**[MCP 接入指南](docs/agent-mcp.md)** —— 含 Codex / VS Code 配置示例和双 Agent 验证。
+**完整教程**：**[MCP 接入指南](docs/功能文档/agent-mcp.md)** —— 含 Codex / VS Code 配置示例和双 Agent 验证。
 
 **三步搞定：**
 
@@ -522,7 +524,7 @@ docker compose up -d
 ├─ frontend/             # 前端界面（Vue 3 / TypeScript / Vite）
 ├─ compat/               # 改名兼容层（旧包名仍可 import）
 ├─ tests/                # 自动化测试
-├─ docs/                 # 架构文档与 ADR
+├─ docs/                 # 功能文档 / 任务计划 / decisions (ADR)
 ├─ Dockerfile
 ├─ compose.yaml
 └─ pyproject.toml
@@ -560,7 +562,7 @@ python scripts/check.py             # 日常运行
 
 它会依次跑前端 lint / 格式 / 测试 / 构建，再跑后端 lint 和测试。**改完代码记得跑一遍。**
 
-> 📖 开发前请先读 [编码规范](docs/coding-standards.md) 和 [架构说明](docs/architecture.md)。
+> 📖 开发前请先读 [编码规范](docs/功能文档/coding-standards.md) 和 [架构说明](docs/功能文档/architecture.md)。
 
 ---
 
@@ -570,20 +572,20 @@ python scripts/check.py             # 日常运行
 
 | 文档 | 讲什么 |
 | --- | --- |
-| [MCP 接入指南](docs/agent-mcp.md) | 把 AI 智能体接进 Memora 的完整步骤 |
-| [向量索引运行手册](docs/vector-index.md) | 索引怎么建、怎么补、怎么排查 |
+| [MCP 接入指南](docs/功能文档/agent-mcp.md) | 把 AI 智能体接进 Memora 的完整步骤 |
+| [向量索引运行手册](docs/功能文档/vector-index.md) | 索引怎么建、怎么补、怎么排查 |
 | [更新日志（CHANGELOG）](CHANGELOG.md) | 每个版本的新增、变更与修复记录 |
 
 ### 架构
 
 | 文档 | 讲什么 |
 | --- | --- |
-| [前后端架构总览](docs/architecture-overview.html) | 模块清单、交互链路、功能矩阵与约束机制 |
-| [后端架构图](docs/backend-architecture.html) | 可离线打开，按场景看请求路径 |
-| [前端架构图](docs/frontend-architecture.html) | 可离线打开，模块职责与权限演示 |
-| [架构说明](docs/architecture.md) | 工作区、项目与授权模型 |
-| [编码规范](docs/coding-standards.md) | 后端、前端、授权、存储、测试约定 |
-| [第一阶段核查](docs/phase-one-review.md) | 已验证的行为与验收条件 |
+| [前后端架构总览](docs/功能文档/architecture-overview.html) | 模块清单、交互链路、功能矩阵与约束机制 |
+| [后端架构图](docs/功能文档/backend-architecture.html) | 可离线打开，按场景看请求路径 |
+| [前端架构图](docs/功能文档/frontend-architecture.html) | 可离线打开，模块职责与权限演示 |
+| [架构说明](docs/功能文档/architecture.md) | 工作区、项目与授权模型 |
+| [编码规范](docs/功能文档/coding-standards.md) | 后端、前端、授权、存储、测试约定 |
+| [第一阶段核查](docs/功能文档/phase-one-review.md) | 已验证的行为与验收条件 |
 
 ### 架构决策记录（ADR）
 
@@ -654,4 +656,4 @@ python scripts/check.py             # 日常运行
 Memora 是一个独立自托管的 Web 控制台，用于安装、配置与管理上游 [Basic Memory](https://github.com/basicmachines-co/basic-memory) 包。
 
 - 问题反馈和功能建议：<https://github.com/Sustainedg/Memora/issues>
-- 参与开发：见下方[开发者指南](#-开发者指南)和 [编码规范](docs/coding-standards.md)
+- 参与开发：见下方[开发者指南](#-开发者指南)和 [编码规范](docs/功能文档/coding-standards.md)

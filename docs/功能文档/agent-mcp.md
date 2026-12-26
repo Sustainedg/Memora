@@ -4,7 +4,7 @@
 
 ## 1. 准备平台
 
-已有安装先备份并升级前后端，见 [README 三分钟上手](../README.md#-三分钟上手)。升级 Python 包以安装 MCP SDK，执行 `memora db upgrade` 后重启。已经迁移到 `0005_agents` 的数据库无需额外迁移。移动设备或远程智能体不能用自己的 localhost 访问另一台机器。
+已有安装先备份并升级前后端，见 [README 三分钟上手](../../README.md#-三分钟上手)。升级 Python 包以安装 MCP SDK，执行 `memora db upgrade` 后重启。已经迁移到 `0005_agents` 的数据库无需额外迁移。移动设备或远程智能体不能用自己的 localhost 访问另一台机器。
 
 | 场景 | Streamable HTTP 地址 | 平台配置 |
 | --- | --- | --- |

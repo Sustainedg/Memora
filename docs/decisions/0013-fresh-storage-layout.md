@@ -2,7 +2,7 @@
 
 - 状态：目标方案（C1 已实现；C2 已实现并完成临时隔离环境的真实 BM 1.0.0 → 1.1.0 受控切换与失败回滚演练，整体尚待复审验收）
 - 日期：2026-12-21
-- 关联：`docs/storage-bm-execution-plan.md`、ADR-0008、ADR-0009、ADR-0011、ADR-0012
+- 关联：`docs/任务计划/storage-bm-execution-plan.md`、ADR-0008、ADR-0009、ADR-0011、ADR-0012
 
 ## 背景
 

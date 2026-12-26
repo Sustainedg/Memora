@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, reactive, computed } from "vue";
-import { ArrowRight, Check, Layers, LoaderCircle } from "@lucide/vue";
+import { ArrowRight, Check, LoaderCircle } from "@lucide/vue";
 import Landscape from "./Landscape.vue";
 import { useInitialization, type WizardData } from "./initialization";
 
@@ -70,7 +70,9 @@ function next() {
     <div class="shell">
       <div class="cover">
         <Landscape />
-        <div class="brand"><Layers />Memora</div>
+        <div class="brand">
+          <img class="brand-mark" src="/logo.svg" alt="" />Memora
+        </div>
         <strong>初始化知识平台</strong>
       </div>
       <div class="inner">

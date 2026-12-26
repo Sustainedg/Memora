@@ -2,7 +2,7 @@
 
 - 状态：首轮 E0–E4 已实施（基线 `f8bd91a`）；离线契约/回归与静态边界已验证，真实 Basic Memory 集成回归未执行（需显式 opt-in 运行时）；C1/C2 升级切换与恢复点体系留待二期 `EngineUpgradePort` 收口
 - 日期：2026-12-25
-- 关联：`docs/architecture.md`、`docs/coding-standards.md`、`docs/engine-interface-execution-plan.md`、ADR-0001、ADR-0002、ADR-0005、ADR-0007、ADR-0008、ADR-0010、ADR-0014
+- 关联：`docs/功能文档/architecture.md`、`docs/功能文档/coding-standards.md`、`docs/任务计划/engine-interface-execution-plan.md`、ADR-0001、ADR-0002、ADR-0005、ADR-0007、ADR-0008、ADR-0010、ADR-0014
 
 ## 背景
 

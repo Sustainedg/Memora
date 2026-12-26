@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96" role="img" aria-label="Memora">
+  <title>Memora</title>
+  <defs>
+    <linearGradient id="mBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1d8c6e"/>
+      <stop offset="1" stop-color="#0a4638"/>
+    </linearGradient>
+    <radialGradient id="mGlow" cx="0.5" cy="0.28" r="0.85">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.20"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="mEdge" x1="0" y1="1" x2="0" y2="0">
+      <stop offset="0" stop-color="#79d6b8"/>
+      <stop offset="1" stop-color="#dcf8ee"/>
+    </linearGradient>
+    <linearGradient id="mGold" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffe7ac"/>
+      <stop offset="1" stop-color="#eeb051"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="96" height="96" rx="22" fill="url(#mBg)"/>
+  <rect width="96" height="96" rx="22" fill="url(#mGlow)"/>
+
+  <g fill="none" stroke="url(#mEdge)" stroke-linecap="round">
+    <path d="M48 79V58" stroke-width="3.2"/>
+    <path d="M48 58L31 50M48 58L65 50" stroke-width="2.6"/>
+    <path d="M31 50L23 33M31 50L41 34" stroke-width="2.6"/>
+    <path d="M65 50L73 33M65 50L55 34" stroke-width="2.6"/>
+    <path d="M41 34L48 22M55 34L48 22" stroke-width="2.6"/>
+    <path d="M23 33Q32 26 41 34" stroke-width="2.2"/>
+    <path d="M73 33Q64 26 55 34" stroke-width="2.2"/>
+  </g>
+
+  <g fill="#ecfff7">
+    <circle cx="48" cy="79" r="3.4"/>
+    <circle cx="48" cy="58" r="4.6"/>
+    <circle cx="31" cy="50" r="3.2"/>
+    <circle cx="65" cy="50" r="3.2"/>
+    <circle cx="23" cy="33" r="3.0"/>
+    <circle cx="41" cy="34" r="3.0"/>
+    <circle cx="73" cy="33" r="3.0"/>
+    <circle cx="55" cy="34" r="3.0"/>
+  </g>
+
+  <circle cx="48" cy="22" r="4.8" fill="url(#mGold)"/>
+  <circle cx="46.6" cy="20.6" r="1.5" fill="#fff7e4" opacity="0.85"/>
+</svg>

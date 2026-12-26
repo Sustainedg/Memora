@@ -5,7 +5,6 @@ import {
   Search,
   Network,
   Settings,
-  Layers,
   PanelLeft,
   PanelRight,
   Plus,
@@ -127,7 +126,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", shortcut));
   <div v-if="user" class="vault">
     <template v-if="!settings">
       <div class="rail">
-        <Layers class="mark" />
+        <img class="mark" src="/logo.svg" alt="Memora" />
         <button
           title="文件列表"
           :class="{ selected: explorer }"

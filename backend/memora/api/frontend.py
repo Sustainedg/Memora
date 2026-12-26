@@ -21,6 +21,22 @@ FRONTEND_DIST = (
 INDEX_CACHE_CONTROL = "no-cache"
 #: Bundles carry a content hash in their name, so they never change.
 ASSET_CACHE_CONTROL = "public, max-age=31536000, immutable"
+#: Unhashed icons copied verbatim from ``frontend/public``. A day of caching
+#: keeps them fresh without a request on every page load.
+PUBLIC_CACHE_CONTROL = "public, max-age=86400"
+
+#: Root-level files that ``vite build`` copies from ``frontend/public`` into the
+#: build output. They must be served explicitly: the SPA routes below only match
+#: application paths, so a bare ``/favicon.svg`` would otherwise 404.
+PUBLIC_FILES = {
+    "favicon.svg": "image/svg+xml",
+    "favicon.ico": "image/x-icon",
+    "favicon-32.png": "image/png",
+    "apple-touch-icon.png": "image/png",
+    "icon-192.png": "image/png",
+    "icon-512.png": "image/png",
+    "logo.svg": "image/svg+xml",
+}
 
 
 def _validate_asset(asset_path: str) -> Path | None:
@@ -55,3 +71,30 @@ async def frontend_asset(asset_path: str) -> Response:
     if asset is None:
         raise HTTPException(404, "Asset not found")
     return FileResponse(asset, headers={"Cache-Control": ASSET_CACHE_CONTROL})
+
+
+async def _serve_public(filename: str) -> Response:
+    media_type = PUBLIC_FILES[filename]
+    path = FRONTEND_DIST / filename
+    if not await asyncio.to_thread(path.is_file):
+        raise HTTPException(404, "Asset not found")
+    return FileResponse(
+        path, media_type=media_type, headers={"Cache-Control": PUBLIC_CACHE_CONTROL}
+    )
+
+
+def _public_endpoint(filename: str):
+    async def endpoint() -> Response:
+        return await _serve_public(filename)
+
+    return endpoint
+
+
+# Exact-path routes (no catch-all) so they cannot shadow application routes.
+for _public_name in PUBLIC_FILES:
+    router.add_api_route(
+        f"/{_public_name}",
+        _public_endpoint(_public_name),
+        methods=["GET"],
+        include_in_schema=False,
+    )

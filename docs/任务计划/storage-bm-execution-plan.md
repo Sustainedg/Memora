@@ -1,6 +1,6 @@
 # Memora 知识库全新重建与 Basic Memory 升级兼容执行方案
 
-**交付给实现者 · 基于仓库 1c6c5d8 · 状态为设计，尚未实施或验收**
+**基于仓库 1c6c5d8 · A0–A5、B1/B2、C1/C2 已实施并提交；文末含逐批次交接记录，部分环境组合与最终复审待补验**
 
 用户要在 NAS 上只配置一次 `users/<用户UUID>/project/` 同步。用户打开目录可按名称识别知识库，切换默认、重启、换容器和升级引擎都应保留该路径。下文 BM 指 Basic Memory。所有新命令、字段、接口和界面均为待实现项。本次只修改方案，实施阶段仅用隔离环境演练。
 
@@ -12,7 +12,7 @@
 
 把下列内容连同本文交给执行模型。
 
-> 在当前仓库实施本文。先读 AGENTS.md、docs/coding-standards.md、docs/architecture.md 及本文引用的决策，执行 git status --short，记录 HEAD。逐项核实调用链，保留无关改动。按 A0 至 C2 顺序做，每次只处理一个编号，先补失败测试再实现，每步验证后再向下。上下文不足时输出第 10 节交接记录，下轮从首个未通过项继续。只用新建临时目录、临时数据库、隔离引擎和合成笔记。不要扫描 NAS、读取真实部署配置或密钥、清空正式环境、发布或推送。不要删测试、关规则、改 BM 源码或改已发布迁移。发现上游行为与方案冲突时，用真实版本复现，报告受影响的版本和证据。未验证项不能标通过。不得根据本文虚构已存在的命令或 API。
+> 在当前仓库实施本文。先读 AGENTS.md、docs/功能文档/coding-standards.md、docs/功能文档/architecture.md 及本文引用的决策，执行 git status --short，记录 HEAD。逐项核实调用链，保留无关改动。按 A0 至 C2 顺序做，每次只处理一个编号，先补失败测试再实现，每步验证后再向下。上下文不足时输出第 10 节交接记录，下轮从首个未通过项继续。只用新建临时目录、临时数据库、隔离引擎和合成笔记。不要扫描 NAS、读取真实部署配置或密钥、清空正式环境、发布或推送。不要删测试、关规则、改 BM 源码或改已发布迁移。发现上游行为与方案冲突时，用真实版本复现，报告受影响的版本和证据。未验证项不能标通过。不得根据本文虚构已存在的命令或 API。
 
 | 交付批次 | 包含步骤 | 可交付成果 | 禁止混做 |
 | --- | --- | --- | --- |
@@ -37,7 +37,7 @@ A 批先在固定版本完成真实验收。A 批本身不提供跨版本承诺�
 | `infrastructure/runtime/registry.py`、`worker.py`、`runtime_server.py` | 依赖 BM 登记接口、CLI 和包接口。不能仅测子进程启动 |
 | `application/installations.py`、`infrastructure/runtime/packages.py` | 原环境 pip 升级后校验已安装版本。尚无跨版本业务验收与自动回滚。平台自身升级是另一条链路 |
 
-读 [ADR-0001](decisions/0001-project-authorization-boundary.md)、[0003](decisions/0003-agent-private-projects.md)、[0004](decisions/0004-shared-projects.md)、[0005](decisions/0005-agent-search.md) 核对身份与搜索，读 [0002](decisions/0002-installation-jobs.md)、[0007](decisions/0007-vector-lifecycle.md)、[0008](decisions/0008-shared-engine.md)、[0009](decisions/0009-first-run.md)、[0010](decisions/0010-maintenance.md)、[0011](decisions/0011-platform-self-upgrade.md)、[0012](decisions/0012-memora-rename.md) 核对安装、引擎、初始化和版本切换。
+读 [ADR-0001](../decisions/0001-project-authorization-boundary.md)、[0003](../decisions/0003-agent-private-projects.md)、[0004](../decisions/0004-shared-projects.md)、[0005](../decisions/0005-agent-search.md) 核对身份与搜索，读 [0002](../decisions/0002-installation-jobs.md)、[0007](../decisions/0007-vector-lifecycle.md)、[0008](../decisions/0008-shared-engine.md)、[0009](../decisions/0009-first-run.md)、[0010](../decisions/0010-maintenance.md)、[0011](../decisions/0011-platform-self-upgrade.md)、[0012](../decisions/0012-memora-rename.md) 核对安装、引擎、初始化和版本切换。
 
 ## 2. 目标目录与不变量
 
@@ -75,7 +75,7 @@ D/
 
 ### A0 固定基线，补回归夹具
 
-1. 记录平台版本、提交、操作系统、Python、Node、pnpm、合成部署模式和 BM 版本。查阅 `docs/vector-index.md`，先在独立虚拟环境执行第 9 节基线。记录既有失败，不把未启用的真实测试算通过。
+1. 记录平台版本、提交、操作系统、Python、Node、pnpm、合成部署模式和 BM 版本。查阅 `docs/功能文档/vector-index.md`，先在独立虚拟环境执行第 9 节基线。记录既有失败，不把未启用的真实测试算通过。
 2. 在 `tests/` 从空临时目录和空库建立夹具。两用户各有初始项目、自建同名项目、相同相对路径 `日记/今天.md`，正文带不同随机标记。另建同工作区双 Agent、显式共享授权、已撤权项目、已归档项目、历史版本、中文附件及空目录。先切换默认到自建项目。让测试能在重启后复用同一个临时根。
 3. 记录文件清单与内容摘要、项目 ID、授权关系、BM 映射和各读写结果。特意构造跨用户 ID、坏路径、缺失目录和运行时离线。为全新初始化、启动重试和持久化添加失败测试。
 4. 新增 ADR，编号取执行时下一个空号，写清全新安装范围、目录、模式、归档与升级边界。此时只标目标。不要修改既有迁移文件或把设计写成已通过。
@@ -243,7 +243,7 @@ try {
 
 给执行模型的续接提示词，按需要替换编号。
 
-> 按全新安装执行，不开发旧数据迁移功能。读取 docs/storage-bm-execution-plan.md 和上一轮交接记录，核对当前 diff 和测试证据。从尚未完成的编号开始，在临时数据中实现并验证该步骤。不要修改其他批次来绕过失败，不能把未运行的测试写成通过。按第 10 节回报，并明确下一步。
+> 按全新安装执行，不开发旧数据迁移功能。读取 docs/任务计划/storage-bm-execution-plan.md 和上一轮交接记录，核对当前 diff 和测试证据。从尚未完成的编号开始，在临时数据中实现并验证该步骤。不要修改其他批次来绕过失败，不能把未运行的测试写成通过。按第 10 节回报，并明确下一步。
 
 每步输出下表，避免长对话丢失关键约束。
 
@@ -312,7 +312,7 @@ try {
 | 字段 | 记录 |
 | --- | --- |
 | 当前进度 | 针对 A3–A5 复审的 3 个 P1、4 个 P2 修复；等待复审复核，暂不宣称 A0–A5 验收完成。 |
-| 实际变更 | ① `tests/test_a5_acceptance.py`：seed/restart/interrupt 阶段先校验演练目录归属标记（父进程写入随机 token）、实际 `data_root()`、SQLite 数据库文件、isolated 引擎模式、无向导文件，校验通过前不 import app/session 也不执行迁移或注册；`_search_until` 每轮轮询都校验全部命中项的 `project_id`、不含另一用户标记、预期标记唯一，超时直接失败；`_index_job` 每轮严格核对任务 ID，只接受本次提交任务的成功状态；seed 保存全部项目 `root_path` 快照，restart 逐项比较；新增 4 个目录/库/模式/归属不一致时零写入反例测试，以及 4 个轮询断言反例测试（提前返回其他项目/禁止标记、错认其他任务成功等）。② `backend/memora/api/workspace.py`：缺失目录提示改为暂停同步、检查挂载、恢复原目录及原始文件，不再引导新建空文件夹或删除登记重建；归档项目登记状态改为 `archived`（不参与待同步展示）；存储视图用一次 `resolve_project_bindings()` 批量解析登记表，不再逐项目读取。③ `frontend/src/Projects.vue`、`contracts.ts`：归档项目不再显示待同步；补充 `@vue/test-utils` 与 `happy-dom` 开发依赖（仅测试用，分别提供 Vue 官方组件挂载/交互工具与轻量 DOM 环境，均为活跃维护的开源项目，随 `pnpm-lock.yaml` 锁定），重写 `frontend/tests/storage.test.ts` 为真实组件挂载测试（归档/缺失渲染、创建请求不含路径、复制相对路径与失败提示、存储接口错误与重试、账号切换中止旧请求并丢弃迟到响应）。④ `README.md` 修正遗留目录回退条件（`setup.code` 不算安装痕迹）、初始化中断需重新提交触发恢复、缺失目录恢复指引、归档状态说明，并补充前端测试依赖用途；删除部署手册中"任何误挂载都会启动失败"的绝对化承诺，改为区分报错条件与遗留部署可能被自动加载；`docs/architecture.md` 同步存储视图登记状态。 |
+| 实际变更 | ① `tests/test_a5_acceptance.py`：seed/restart/interrupt 阶段先校验演练目录归属标记（父进程写入随机 token）、实际 `data_root()`、SQLite 数据库文件、isolated 引擎模式、无向导文件，校验通过前不 import app/session 也不执行迁移或注册；`_search_until` 每轮轮询都校验全部命中项的 `project_id`、不含另一用户标记、预期标记唯一，超时直接失败；`_index_job` 每轮严格核对任务 ID，只接受本次提交任务的成功状态；seed 保存全部项目 `root_path` 快照，restart 逐项比较；新增 4 个目录/库/模式/归属不一致时零写入反例测试，以及 4 个轮询断言反例测试（提前返回其他项目/禁止标记、错认其他任务成功等）。② `backend/memora/api/workspace.py`：缺失目录提示改为暂停同步、检查挂载、恢复原目录及原始文件，不再引导新建空文件夹或删除登记重建；归档项目登记状态改为 `archived`（不参与待同步展示）；存储视图用一次 `resolve_project_bindings()` 批量解析登记表，不再逐项目读取。③ `frontend/src/Projects.vue`、`contracts.ts`：归档项目不再显示待同步；补充 `@vue/test-utils` 与 `happy-dom` 开发依赖（仅测试用，分别提供 Vue 官方组件挂载/交互工具与轻量 DOM 环境，均为活跃维护的开源项目，随 `pnpm-lock.yaml` 锁定），重写 `frontend/tests/storage.test.ts` 为真实组件挂载测试（归档/缺失渲染、创建请求不含路径、复制相对路径与失败提示、存储接口错误与重试、账号切换中止旧请求并丢弃迟到响应）。④ `README.md` 修正遗留目录回退条件（`setup.code` 不算安装痕迹）、初始化中断需重新提交触发恢复、缺失目录恢复指引、归档状态说明，并补充前端测试依赖用途；删除部署手册中"任何误挂载都会启动失败"的绝对化承诺，改为区分报错条件与遗留部署可能被自动加载；`docs/功能文档/architecture.md` 同步存储视图登记状态。 |
 | 执行证据 | `python scripts/check.py`：ESLint / Prettier / vue-tsc / Vite 构建通过；Vitest 10 文件 43 测试通过（storage.test.ts 6 测试）；Ruff check/format 通过；unittest 全量 206 测试通过、13 跳过、0 失败（新增 10 个测试）。`npx pnpm@11.25.0 install --frozen-lockfile --ignore-scripts` 通过，确认锁文件与 CI 的 pnpm 11.25.0 兼容。`tests.test_a5_acceptance.A5DrillIsolationTests` 4 测试通过（确认参数目录与环境目录/数据库/引擎模式/归属不一致时零写入）；`A5DrillAssertionTests` 4 测试通过（轮询提前返回其他项目、禁止标记或错误任务状态时直接失败）。 |
 | 真实集成 | 本轮未重跑真实 BM 1.1.0 全链路验收（未设置 `MEMORA_TEST_RUNTIME_ROOT`）；Docker 同卷重建、PostgreSQL 两组合、NAS 同步、真实浏览器交互仍未验证，原交接记录中的真实 BM 证据保留但需重新执行验收链路复核。 |
 | 数据和隔离 | 所有新增测试仅使用临时目录、临时 SQLite 与合成数据；A5 演练零写入反例确认环境指定的其他目录保持空。 |
@@ -327,7 +327,7 @@ try {
 | 执行证据 | 失败先行：先新增 `test_overview_waits_for_project_gate` 与 `test_search_waits_for_project_gate`，确认逻辑未加门时 `pending.done()` 为 True（2 失败），实现后通过。`PYTHONPATH=backend PYTHONUTF8=1 .venv/Scripts/python.exe -m unittest discover -s tests -p "test_project_relocation.py" -v`：23 通过、0 失败、0 跳过。`python scripts/check.py`：退出码 0；Ruff check/format、前端 lint/format/vue-tsc/Vitest（10 文件 48 测试）/构建通过，unittest 全量 240 项（227 通过、13 跳过、0 失败）。未删除测试、未关闭规则、未修改 BM 源码或已发布迁移。 |
 | 真实集成 | 隔离边界：全部新增测试使用新建临时目录、临时 SQLite、隔离 `ProjectService` 与合成笔记；未接真实 BM 引擎进程、真实 NAS/同步客户端、Docker、PostgreSQL 或真实浏览器。前端组件交互经 happy-dom/Vitest 验证；真实浏览器刷新后状态未验证。复核搜索/概览门控时以内存运行时桩与临时库验证排空顺序。 |
 | 数据和隔离 | T08 覆盖：只改显示名保持 ID、文件内容、权限版本、历史、默认关系与目录；显式目录改名更新 root/登记/内容；仅大小写经临时中间名；原目录消失阻止且不重建；未知/已占用目标与跨用户抢占被拒；任务中断未提交复原、已提交重试登记、两端/未知/新写入进入 blocked；并发创建/归档/改名/写入/撤权/重启与 shared `coordinate()` 顺序。T10 覆盖：新用户同步根相对路径与复制、存储错误与重试、缺失/归档状态、提交禁用与重复提交不重复发请求、冲突后重试复用 `request_id`、切账号卸载后丢弃迟到响应。 |
-| 风险和下一步 | 未验证项：① 真实浏览器打开项目页执行重命名、强制刷新后状态（复现条件：可用浏览器/Playwright 环境打开 `/app/settings/projects`）；② 真实 BM 1.1.0 引擎下停止监听→改名→重登记的完整链路（本轮仅隔离引擎状态桩）；③ NAS 同步工具实测、Docker 同卷重建、PostgreSQL isolated/shared 组合（与前批相同环境限制）；④ `project_rename_task` 记录的是平台数据库内的项目修订号与任务阶段，未引入独立 schema 版本列，若后续要求跨 schema 恢复需另建迁移。恢复入口：`ProjectService.recover()` 按任务阶段与目录清单决定复原/重试，blocked 任务保留现场并需人工核实两端目录；界面失败保留表单与错误信息。补充：同步更新 `docs/architecture.md`、`README.md` 与 `docs/decisions/0014-project-rename-relocation.md`；移除未使用的 `owner_access` 与测试内 lint 例外，新增账号切换时关闭旧改名表单的回归测试。可开放组合：临时 SQLite × isolated/shared 的 B1 功能路径；不得将上述未验证项标为通过。 |
+| 风险和下一步 | 未验证项：① 真实浏览器打开项目页执行重命名、强制刷新后状态（复现条件：可用浏览器/Playwright 环境打开 `/app/settings/projects`）；② 真实 BM 1.1.0 引擎下停止监听→改名→重登记的完整链路（本轮仅隔离引擎状态桩）；③ NAS 同步工具实测、Docker 同卷重建、PostgreSQL isolated/shared 组合（与前批相同环境限制）；④ `project_rename_task` 记录的是平台数据库内的项目修订号与任务阶段，未引入独立 schema 版本列，若后续要求跨 schema 恢复需另建迁移。恢复入口：`ProjectService.recover()` 按任务阶段与目录清单决定复原/重试，blocked 任务保留现场并需人工核实两端目录；界面失败保留表单与错误信息。补充：同步更新 `docs/功能文档/architecture.md`、`README.md` 与 `docs/decisions/0014-project-rename-relocation.md`；移除未使用的 `owner_access` 与测试内 lint 例外，新增账号切换时关闭旧改名表单的回归测试。可开放组合：临时 SQLite × isolated/shared 的 B1 功能路径；不得将上述未验证项标为通过。 |
 
 ### B1 复审修复记录（2026-12-22，基线 8bb77d0）
 
@@ -415,7 +415,7 @@ try {
 | 当前进度 | 基线 82f72c3（v0.0.2）。本次完成 C1：候选环境、隔离预检、兼容记录与管理员只读接口；C2（切换、回滚、管理界面）未开始，未授权。 |
 | 实际变更 | 新增 `backend/memora/infrastructure/runtime/environments.py`（`engine-runtime.json` 指针的原子读写与校验、活动环境解析、候选环境删除）、`infrastructure/runtime/preflight.py`（隔离引擎子进程、回环 embedding 夹具、沙箱环境清洗、目录复制、文本与 SQLite 引用重写、字节级复核）、`application/engine_preflight.py`（能力结果、`FeatureProfile`、双用户五项目合成沙箱、配置、登记与双编号、项目隔离、写读、外部增改删、重建、全文、向量、混合、重排、旧文件、附件和元数据检查、跨版本判定、PostgreSQL 可丢弃库路径、兼容记录存储）、`tests/test_engine_preflight.py`、`tests/test_live_engine_upgrade.py`。`project_storage.py` 增加 `RuntimeEnvironments` 与 `PreflightSandbox`；`packages.py` 统一经 `environments` 解析解释器和版本，新增 `install_candidate`；`manager.py` 增加 `candidate_reservation`、`install_candidate_locked` 和部署级更新互斥，并把部署级守卫移到任何存储访问之前；`application/updates.py` 与 `application/embedding.py` 统一解释器来源与互斥；`api/admin.py` 增加 `GET /api/admin/engine/compatibility`。无数据库迁移，无前端改动，未切换任何部署的引擎版本。 |
 | 执行证据 | 复审修正后：`MEMORA_SRC=backend .venv/bin/python -m unittest tests.test_engine_preflight`：49 通过、0 失败、0 跳过（含真实 `python -m venv` 指针读写、未通过预检清理、损坏指针下嵌入服务、预检预留期间已运行引擎复用、能力归因等回归）。`tests.test_engine_preflight tests.test_live_engine_upgrade tests.test_manager tests.test_installations tests.test_updates tests.test_architecture tests.test_storage_layout tests.test_index_jobs`：121 通过、0 失败、2 跳过（未设置 live 环境时的跨版本用例）。`MEMORA_TEST_RUNTIME_ROOT=$PWD/platform-data MEMORA_TEST_ENGINE_SOURCE_ROOT=/tmp/bm100-venv MEMORA_SRC=backend .venv/bin/python -m unittest tests.test_live_engine_upgrade -v`：2 通过、0 失败、0 跳过（58.409s，isolated/shared 均 `verified=true`）。`PATH=$PWD/.tools/bin:$PATH .venv/bin/python scripts/check.py`：退出码 1；前端 ESLint/Prettier/Vitest/Vite 构建通过（10 个文件、57 项），Ruff check 与 format 通过；unittest discover 347 项中 5 failures、35 errors、19 skipped，全部为此前已记录的 macOS 环境限制（33 项 B1 目录改名 `renameat2` 返回 `ENOSYS`、2 项 `test_concurrency` 路径、3 项 `test_fresh_install_drill` 的 `/var` 符号链接、1 项改名并发、1 项 `test_scoped_search` 全量顺序污染），与本次改动无关；C1 相关测试全部通过。 |
-| 复审修正 | 复审提出 1 个 P0 + 3 个 P1 缺陷，已在进入 C2 前修复并复测：P0 `environments._checked_environment_root` 原本拒绝 `venv` 在 macOS/Linux 下的 `bin/python` 符号链接，改为校验环境根目录与 `bin`/`Scripts` 目录不是符号链接、解释器落在其内且为文件；P1 `preflight_version()` 原本只在异常时清理候选环境，现对正常返回但 `verified=false` 的记录同样删除候选环境；P1 `EmbeddingService` 与 `IndexingService` 捕获损坏指针的 `RuntimeSelectionInvalid` 并转换为 `EmbeddingRuntimeUnavailable`（受控 409/`runtime_missing`）；P1 `ensure_api_server()` 在候选安装/预检预留期间复用已运行引擎，仅拒绝需要新启动进程的请求（`restart_workspace` 仍拒绝）。同时处理 P2：`reindex`、`vector_search`、`hybrid_search`、`rerank` 拆为独立能力并分别归因失败；`preflight_version()` 的 `active_environment`/`environment_version` 改为在线程执行；`manager.workspace_environment` 改为显式白名单；启动绑定失败后同步清理 `_api_processes` 与 `_ports`。`docs/architecture.md` 的互斥窗口描述已与实现一致。 |
+| 复审修正 | 复审提出 1 个 P0 + 3 个 P1 缺陷，已在进入 C2 前修复并复测：P0 `environments._checked_environment_root` 原本拒绝 `venv` 在 macOS/Linux 下的 `bin/python` 符号链接，改为校验环境根目录与 `bin`/`Scripts` 目录不是符号链接、解释器落在其内且为文件；P1 `preflight_version()` 原本只在异常时清理候选环境，现对正常返回但 `verified=false` 的记录同样删除候选环境；P1 `EmbeddingService` 与 `IndexingService` 捕获损坏指针的 `RuntimeSelectionInvalid` 并转换为 `EmbeddingRuntimeUnavailable`（受控 409/`runtime_missing`）；P1 `ensure_api_server()` 在候选安装/预检预留期间复用已运行引擎，仅拒绝需要新启动进程的请求（`restart_workspace` 仍拒绝）。同时处理 P2：`reindex`、`vector_search`、`hybrid_search`、`rerank` 拆为独立能力并分别归因失败；`preflight_version()` 的 `active_environment`/`environment_version` 改为在线程执行；`manager.workspace_environment` 改为显式白名单；启动绑定失败后同步清理 `_api_processes` 与 `_ports`。`docs/功能文档/architecture.md` 的互斥窗口描述已与实现一致。 |
 | 真实集成 | 平台（基线 82f72c3）× basic-memory==1.0.0（临时源环境 `/tmp/bm100-venv`，真实创建临时库）→ basic-memory==1.1.0（`platform-data/basic-memory-runtime`）× SQLite × macOS（Darwin）。isolated 与 shared 两种模式各跑一次完整跨版本预检，均 `verified=true`、`cross_version=true`，15 项能力全部 passed 或 not_applicable（rerank 因该环境未安装 litellm 记为 not_applicable 并附原因）。同版本对照（1.1.0 → 1.1.0）正确记录 `verified=false`、`cross_version=unverified`，没有被当成跨版本证据。所有沙箱均为新建临时目录，未读写真实部署数据。 |
 | 数据校验 | 每个沙箱 2 个用户、5 个项目（含中文名、含空格名和 Agent 前缀目录），断言项目路径全部位于沙箱内、配置条目按路径唯一匹配且默认项目正确、双编号（内部 ID 与外部 UUID）唯一、跨项目检索只返回授权项目、外部增改删可被索引观察到、重建后 `notes=10`、向量 15/15 就绪、附件字节不变、旧笔记正文与前置元数据未被改写、源沙箱目录清单在预检后逐字节不变。兼容记录断言不含任何绝对路径，损坏记录被拒绝而不是猜测，记录上限 50 条并原子替换。 |
 | 风险和下一步 | 未验证：PostgreSQL 路径已实现但本机无可用可丢弃实例（5432 端口关闭），未实测；重排（rerank）因 BM 1.1.0 运行环境未安装 litellm 记为不适用；Windows 未测；跨版本证据目前只有 1.0.0 → 1.1.0 一组。C1 只安装并验证候选，不切换活动指针；预检成功的候选环境保留在 `basic-memory-environments/` 供 C2 使用，预检失败则删除。尚无持久化预检任务、管理界面和前端兼容状态展示，这些属于 C2。不得据此对任意用户安装版本宣称“已验证”。 |

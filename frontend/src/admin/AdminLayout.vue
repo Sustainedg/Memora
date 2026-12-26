@@ -52,7 +52,9 @@ const mobile = ref(false);
       <header>
         <button class="hamburger" aria-label="菜单" @click="mobile = true">
           <Menu /></button
-        ><b>Memora　/　系统管理</b>
+        ><img class="brandmark" src="/logo.svg" alt="" /><b
+          >Memora　/　系统管理</b
+        >
       </header>
       <div class="canvas"><RouterView /></div>
     </main>
@@ -87,5 +89,11 @@ footer {
 }
 header button {
   color: #152f3d;
+}
+.brandmark {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  flex: none;
 }
 </style>

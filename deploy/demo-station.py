@@ -15,7 +15,7 @@
 认证代码保留未删：把 ``DEMO_PASSWORD`` 填回任意值即可一键恢复，无需改代码。
 
 用法：
-    python3 deploy/demo-station.py --root docs/demos --port 5290
+    python3 deploy/demo-station.py --root <静态目录> --port 5290
 
 环境变量：
     DEMO_USER      Basic Auth 用户名（默认 demo，仅认证开启时生效）
@@ -130,7 +130,7 @@ class DualStackServer(socketserver.ThreadingTCPServer):
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Memora 前端设计演示站")
-    parser.add_argument("--root", required=True, help="静态根目录（docs/demos）")
+    parser.add_argument("--root", required=True, help="静态根目录")
     parser.add_argument("--port", type=int, default=5290)
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--bind", default=None, help="兼容旧的 --bind 参数")

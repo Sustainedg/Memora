@@ -1,8 +1,8 @@
 # Memora 知识引擎（Basic Memory）接口化重构执行方案
 
-**交付给实现者（DeepSeek） · 基于仓库 `f8bd91a` · 状态为设计，尚未实施或验收**
+**基于仓库 `f8bd91a` · E0–E4 已实施并提交（`b19c5b7`）；真实 BM 集成待 opt-in 补验，二期 `EngineUpgradePort` 待实施；文末含逐阶段交接记录**
 
-本文是 [ADR-0015](decisions/0015-knowledge-engine-interface.md) 的配套可执行工程手册。目标是在**零数据库迁移、零存量目录变更、零外部 API 破坏**的前提下，将 Memora 日常业务链路中散落的 Basic Memory（下文简称 BM）耦合统一收口为一个清晰、可维护、可测试的知识引擎防腐层接口（`KnowledgeEngine`）。
+本文是 [ADR-0015](../decisions/0015-knowledge-engine-interface.md) 的配套可执行工程手册。目标是在**零数据库迁移、零存量目录变更、零外部 API 破坏**的前提下，将 Memora 日常业务链路中散落的 Basic Memory（下文简称 BM）耦合统一收口为一个清晰、可维护、可测试的知识引擎防腐层接口（`KnowledgeEngine`）。
 
 所有新模块、接口、契约测试与 AST 守卫规则均为**待实现项**。本方案已由架构决策拍板锁定范围：
 
@@ -19,7 +19,7 @@
 
 直接将下列指令连同本文及 `docs/decisions/0015-knowledge-engine-interface.md` 交给执行模型：
 
-> 在当前仓库按 `docs/engine-interface-execution-plan.md` 与 `docs/decisions/0015-knowledge-engine-interface.md` 实施重构。开始前先阅读 `AGENTS.md`、`docs/coding-standards.md`、`docs/architecture.md`，运行 `git status --short` 并记录 `HEAD`。逐项核对当前源码调用链，保留无关改动。严格按 `E0 → E1 → E2 → E3 → E4` 顺序推进，每次只做一个编号，先补失败或契约测试再改实现，每步通过验证后再进入下一步。严禁修改数据库已发布迁移、严禁新增数据库迁移、严禁修改 BM 源码、严禁删减测试或为消除报错放宽 Ruff/ESLint/架构守卫规则、严禁重构 C1/C2 升级切换模块（`engine_preflight.py`、`engine_switch.py`、`engine_recovery.py`、`installations.py`、`packages.py`、`environments.py`、`preflight.py`）。`BasicMemoryRuntime` 与 `memora/manager.py` 必须共享同一套进程表与锁状态，绝不允许状态分裂。全部测试只使用临时目录与临时数据库，不触碰本机用户数据；不得以 `FakeEngine` 或 mock 代替真实 BM 集成验收，未执行的真实集成项必须如实标为未验证。每完成一步或上下文不足时，按本文第 7 节输出交接记录。
+> 在当前仓库按 `docs/任务计划/engine-interface-execution-plan.md` 与 `docs/decisions/0015-knowledge-engine-interface.md` 实施重构。开始前先阅读 `AGENTS.md`、`docs/功能文档/coding-standards.md`、`docs/功能文档/architecture.md`，运行 `git status --short` 并记录 `HEAD`。逐项核对当前源码调用链，保留无关改动。严格按 `E0 → E1 → E2 → E3 → E4` 顺序推进，每次只做一个编号，先补失败或契约测试再改实现，每步通过验证后再进入下一步。严禁修改数据库已发布迁移、严禁新增数据库迁移、严禁修改 BM 源码、严禁删减测试或为消除报错放宽 Ruff/ESLint/架构守卫规则、严禁重构 C1/C2 升级切换模块（`engine_preflight.py`、`engine_switch.py`、`engine_recovery.py`、`installations.py`、`packages.py`、`environments.py`、`preflight.py`）。`BasicMemoryRuntime` 与 `memora/manager.py` 必须共享同一套进程表与锁状态，绝不允许状态分裂。全部测试只使用临时目录与临时数据库，不触碰本机用户数据；不得以 `FakeEngine` 或 mock 代替真实 BM 集成验收，未执行的真实集成项必须如实标为未验证。每完成一步或上下文不足时，按本文第 7 节输出交接记录。
 
 ### 1.1 明确禁止混做事项
 
@@ -343,7 +343,7 @@ PYTHONPATH=backend PYTHONUTF8=1 python -m unittest tests.test_engine_contract te
 3. **只读能力透出（向后兼容增量）**：
    - 在 `GET /api/admin/engine/status` 响应中增量补充 `engine: {"id": ..., "display_name": ..., "capabilities": ...}`（不改动或删除任何既有字段，保持 `Cache-Control: no-store` 且不触发外网/启动）。
 4. **文档同步**：
-   - 更新 `docs/architecture.md` 第 1 节“当前实现”与第 6/7 节，区分已完成的一期日常业务接口化现状与留待二期的 `EngineUpgradePort` 目标。
+   - 更新 `docs/功能文档/architecture.md` 第 1 节“当前实现”与第 6/7 节，区分已完成的一期日常业务接口化现状与留待二期的 `EngineUpgradePort` 目标。
    - 更新 `docs/decisions/0015-knowledge-engine-interface.md` 状态字段，如实记录已验证项与未验证项。
 
 **最终验收命令**：
@@ -364,7 +364,7 @@ PYTHONPATH=backend PYTHONUTF8=1 python -m unittest tests.test_engine_contract te
 
 ## 5. 失败路径与隔离验收矩阵
 
-依据 `docs/coding-standards.md` 合并检查要求，本次重构完成后必须提供以下场景的自动化证据：
+依据 `docs/功能文档/coding-standards.md` 合并检查要求，本次重构完成后必须提供以下场景的自动化证据：
 
 | 场景类别 | 必测失败路径 / 隔离断言 |
 | --- | --- |
@@ -381,7 +381,7 @@ PYTHONPATH=backend PYTHONUTF8=1 python -m unittest tests.test_engine_contract te
 
 - **分阶段可回滚**：E0–E4 每一步完成后均保持全量既有测试与 `scripts/check.py` 通过，且零数据库迁移，任何单步出现问题可直接按步回退而不影响数据。
 - **过渡期兼容壳控制**：`manager.py`、`infrastructure/config.py`、`infrastructure/runtime/registry.py`、`infrastructure/notes/views.py` 在首轮保留薄转发壳，专为未重构的 C1/C2 模块与历史单元测试服务；**禁止在业务新代码中再次引入对这些兼容壳的导入**（由 E4 AST 守卫强制拦截）。
-- **macOS 环境既有测试限制**：参考 `docs/storage-bm-execution-plan.md` 既有记录，若在 macOS 下运行全量 `unittest`，`test_project_relocation` 中依赖 Linux `renameat2` 的既有条目及个别 `/var` 符号链接测试可能出现既有环境失败；执行者必须在交接记录中把“本次改动相关的定向全绿证据”与“既有环境限制”严格分开报告，绝不删减或跳过测试。
+- **macOS 环境既有测试限制**：参考 `docs/任务计划/storage-bm-execution-plan.md` 既有记录，若在 macOS 下运行全量 `unittest`，`test_project_relocation` 中依赖 Linux `renameat2` 的既有条目及个别 `/var` 符号链接测试可能出现既有环境失败；执行者必须在交接记录中把“本次改动相关的定向全绿证据”与“既有环境限制”严格分开报告，绝不删减或跳过测试。
 
 ---
 
@@ -451,7 +451,7 @@ PYTHONPATH=backend PYTHONUTF8=1 python -m unittest tests.test_engine_contract te
 | 字段 | 记录 |
 | --- | --- |
 | 当前进度 | 已完成 E0–E4 全部编号；工作树未提交，包含本轮新增/修改文件与原有未跟踪文档（另有与本轮无关的未跟踪 `docs/demos/` 保持原样未动） |
-| 实际变更 | `tests/test_architecture.py` 新增 `test_engine_interface_boundaries`：禁止 `domain/application/api` 导入具体引擎实现子包（`basic_memory`/`fake`），`api/` 零豁免与 `application/` 禁止导入 `manager`/`infrastructure.config`/`runtime.registry`/`notes.adapter`/`httpx`/`sqlite3`/`asyncpg`/`basic_memory`，显式最小豁免 C1/C2 五模块与 `initialization.py` 仅 `asyncpg`，并新增别名/函数内局部导入/`from ... import` 反例测试；新增 `tests/test_engine_isolation.py` 在独立子进程临时数据目录中用 `FakeEngine` 装配 FastAPI 应用，覆盖双用户多项目 CRUD 与跨用户拒绝、Agent 私有/共享读写授权矩阵、单/多项目搜索与越界命中 409 拒绝、向量统计未知态、代理转发与关闭开关、只读管理员能力摘要不启动引擎、维护窗口全部业务写入 409；`/api/admin/engine/status` 增量补充 `engine: {id, display_name, capabilities}` 并保持 `Cache-Control: no-store` 与既有字段不变；更新 `docs/architecture.md` 第 1/6/7 节与 `docs/decisions/0015-knowledge-engine-interface.md` 状态及实施验证状态章节（如实区分已验证离线项与未验证真实集成/既有 macOS 限制）。无数据库迁移，未改动 C1/C2 升级模块、前端行为与既有 API 契约 |
+| 实际变更 | `tests/test_architecture.py` 新增 `test_engine_interface_boundaries`：禁止 `domain/application/api` 导入具体引擎实现子包（`basic_memory`/`fake`），`api/` 零豁免与 `application/` 禁止导入 `manager`/`infrastructure.config`/`runtime.registry`/`notes.adapter`/`httpx`/`sqlite3`/`asyncpg`/`basic_memory`，显式最小豁免 C1/C2 五模块与 `initialization.py` 仅 `asyncpg`，并新增别名/函数内局部导入/`from ... import` 反例测试；新增 `tests/test_engine_isolation.py` 在独立子进程临时数据目录中用 `FakeEngine` 装配 FastAPI 应用，覆盖双用户多项目 CRUD 与跨用户拒绝、Agent 私有/共享读写授权矩阵、单/多项目搜索与越界命中 409 拒绝、向量统计未知态、代理转发与关闭开关、只读管理员能力摘要不启动引擎、维护窗口全部业务写入 409；`/api/admin/engine/status` 增量补充 `engine: {id, display_name, capabilities}` 并保持 `Cache-Control: no-store` 与既有字段不变；更新 `docs/功能文档/architecture.md` 第 1/6/7 节与 `docs/decisions/0015-knowledge-engine-interface.md` 状态及实施验证状态章节（如实区分已验证离线项与未验证真实集成/既有 macOS 限制）。无数据库迁移，未改动 C1/C2 升级模块、前端行为与既有 API 契约 |
 | 执行证据 | 最终完整仓库门禁：`PATH="$PWD/.tools/bin:$PATH" .venv/bin/python scripts/check.py`（等价激活虚拟环境后 `python scripts/check.py`）：前端 `lint`/`format:check`/`test`（11 文件 66 测试全通过）/`build` 通过；`ruff check backend compat tests scripts` 与 `ruff format --check` 通过（129 files formatted）；`unittest discover -s tests` 共 410 项：5 failures + 35 errors + 23 skipped。全部失败均已在基线 `f8bd91a` 临时 worktree 复现同计数：`test_project_relocation` 34（Linux `renameat2` 不可用）、`test_concurrency` 2（macOS `/var` 符号链接）、`test_scoped_search` 1（macOS `/var`）、`test_fresh_install_drill.DataRootFallbackTests` 3（macOS `/var`）；无非基线失败。定向验证：`tests.test_architecture tests.test_engine_contract tests.test_engine_isolation tests.test_manager tests.test_index_jobs tests.test_app` 97 项通过（1 live opt-in 跳过）；`git diff --check` 通过 |
 | 真实集成 | 未运行真实 BM 集成测试：本机未提供显式 `MEMORA_TEST_RUNTIME_ROOT` 等 opt-in 环境，相关 live/向量/PostgreSQL 用例按跳过处理，不把 `FakeEngine` 结果标为真实 BM 通过；E4 计划中的真实回归命令需在具备测试运行时的环境显式执行 |
 | 架构守卫 | `tests/test_architecture.py` 7 项全部通过：既有 domain/路径/配置守卫保持，新增引擎边界规则与反例测试通过；API 零豁免、application 最小豁免表与 `domain/engine.py` 零 `pathlib`/框架导入已验证；未删减测试、未放宽检查规则 |

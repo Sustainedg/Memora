@@ -21,7 +21,7 @@
 
 ## 1. 通用规则
 
-- 先定义领域对象、授权矩阵和 API/数据契约，再实现功能。架构决策记入 docs/architecture.md；改变边界或兼容行为的决定增加 ADR。
+- 先定义领域对象、授权矩阵和 API/数据契约，再实现功能。架构决策记入 docs/功能文档/architecture.md；改变边界或兼容行为的决定增加 ADR。
 - 改动进入对应业务模块，避免继续把路由、授权、SQL、文件操作集中塞入 app.py 或 main.ts。
 - 所有用户输入均不可信；路径、配置、查询和 Agent capability 必须服务端校验。
 - 权限必须后端执行。前端隐藏按钮不是安全控制。
@@ -41,7 +41,7 @@
 - backend/memora/app.py：应用组装、路由注册和生命周期。
 - frontend/src/api/：类型化 HTTP 客户端与 API schema。
 - frontend/src/ 下按页面和功能拆分 Vue 组件。state.ts 管理工作区，installation.ts 管理安装任务，markdown.ts 管理安全渲染。仅在功能确有多个子模块时再分目录。
-- compat/basic_memory_platform/：改名兼容层，只转出 `memora` 的版本和命令行入口，不写业务代码；下一轮大版本移除（[ADR-0012](decisions/0012-memora-rename.md)）。
+- compat/basic_memory_platform/：改名兼容层，只转出 `memora` 的版本和命令行入口，不写业务代码；下一轮大版本移除（[ADR-0012](../decisions/0012-memora-rename.md)）。
 
 依赖方向为 api → application → domain。infrastructure 实现应用层/领域层定义的端口；领域层不得反向依赖框架、数据库或运行时 SDK。
 

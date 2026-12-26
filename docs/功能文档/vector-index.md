@@ -1,6 +1,6 @@
 # 向量索引运行手册
 
-适用范围为单实例 Memora 和本次核查的 Basic Memory 1.1.0。设计依据见 [ADR-0007](decisions/0007-vector-lifecycle.md)，搜索授权见 [ADR-0005](decisions/0005-agent-search.md)。排查时先确认版本、工作区、项目、模型和维度，再决定是否重建。
+适用范围为单实例 Memora 和本次核查的 Basic Memory 1.1.0。设计依据见 [ADR-0007](../decisions/0007-vector-lifecycle.md)，搜索授权见 [ADR-0005](../decisions/0005-agent-search.md)。排查时先确认版本、工作区、项目、模型和维度，再决定是否重建。
 
 ## 为什么 56/56 会变成 0/56
 

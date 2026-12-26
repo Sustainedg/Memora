@@ -18,6 +18,9 @@ class FrontendCacheTests(unittest.TestCase):
         (root / "assets" / "index-abc123.js").write_text(
             "console.log(1)", encoding="utf8"
         )
+        (root / "favicon.svg").write_text("<svg/>", encoding="utf8")
+        (root / "logo.svg").write_text("<svg/>", encoding="utf8")
+        (root / "favicon-32.png").write_bytes(b"png")
         patcher = patch("memora.api.frontend.FRONTEND_DIST", root)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -43,4 +46,16 @@ class FrontendCacheTests(unittest.TestCase):
 
     def test_unknown_bundle_is_not_found(self) -> None:
         response = self.client.get("/assets/missing.js")
+        self.assertEqual(response.status_code, 404)
+
+    def test_public_icons_are_served(self) -> None:
+        response = self.client.get("/favicon.svg")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["content-type"], "image/svg+xml")
+        self.assertEqual(response.headers["cache-control"], "public, max-age=86400")
+        for path in ("/logo.svg", "/favicon-32.png"):
+            self.assertEqual(self.client.get(path).status_code, 200, path)
+
+    def test_missing_public_icon_is_not_found(self) -> None:
+        response = self.client.get("/favicon.ico")
         self.assertEqual(response.status_code, 404)

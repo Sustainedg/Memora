@@ -2,7 +2,7 @@
 
 - 状态：B1 已实现并验证 Windows、SQLite、BM 1.1.0 的 isolated 与 shared 在线改名迁移；B2 已实现并通过 macOS、SQLite、BM 1.1.0 的 isolated 与 shared 在线重新关联复验；真实浏览器、NAS、Linux/Docker 与 PostgreSQL 组合待验证
 - 日期：2026-12-22
-- 关联：`docs/architecture.md`、`docs/storage-bm-execution-plan.md`、ADR-0010、ADR-0013
+- 关联：`docs/功能文档/architecture.md`、`docs/任务计划/storage-bm-execution-plan.md`、ADR-0010、ADR-0013
 
 ## 背景
 

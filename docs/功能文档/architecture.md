@@ -1,19 +1,19 @@
 # 架构规划
 
-> 第一阶段已实现用户侧主要流程，运行时同步与故障恢复仍需验收。见[第一阶段核查](phase-one-review.md)。第 1 节描述现状，后续为设计和验收目标。阶段二每个可用 Agent 独占一个私有 Project。阶段三采用[独立共享项目与显式成员](decisions/0004-shared-projects.md)。
+> 第一阶段已实现用户侧主要流程，运行时同步与故障恢复仍需验收。见[第一阶段核查](phase-one-review.md)。第 1 节描述现状，后续为设计和验收目标。阶段二每个可用 Agent 独占一个私有 Project。阶段三采用[独立共享项目与显式成员](../decisions/0004-shared-projects.md)。
 
-架构边界决策记录见 [ADR-0001](decisions/0001-project-authorization-boundary.md)。
-引擎安装和版本接口的生命周期见 [ADR-0002](decisions/0002-installation-jobs.md)。
+架构边界决策记录见 [ADR-0001](../decisions/0001-project-authorization-boundary.md)。
+引擎安装和版本接口的生命周期见 [ADR-0002](../decisions/0002-installation-jobs.md)。
 
 模块清单、模块间交互链路、功能与模块的对应关系、以及各项约束的落地方式，见 [前后端架构总览](architecture-overview.html)。
 
 ## 1. 当前实现
 
-[ADR-0010](decisions/0010-maintenance.md) 规定共享引擎维护任务、注册互斥和建库恢复。平台配置按启动参数与持久化部署文件解析为只读对象，不向进程环境写入密钥。
+[ADR-0010](../decisions/0010-maintenance.md) 规定共享引擎维护任务、注册互斥和建库恢复。平台配置按启动参数与持久化部署文件解析为只读对象，不向进程环境写入密钥。
 
-空目录首次部署由 CLI 启动独立的[初始化向导](decisions/0009-first-run.md)。完成后同端口启动正式平台。已有部署继续使用原启动与迁移流程。
+空目录首次部署由 CLI 启动独立的[初始化向导](../decisions/0009-first-run.md)。完成后同端口启动正式平台。已有部署继续使用原启动与迁移流程。
 
-运行时有 isolated 与 shared 两种部署方式，详见 [ADR-0008](decisions/0008-shared-engine.md)。下文个人引擎配置、维护和数据库描述适用于 isolated。shared 将这些职责集中到管理员，共用一个回环 API 进程和引擎数据库。
+运行时有 isolated 与 shared 两种部署方式，详见 [ADR-0008](../decisions/0008-shared-engine.md)。下文个人引擎配置、维护和数据库描述适用于 isolated。shared 将这些职责集中到管理员，共用一个回环 API 进程和引擎数据库。
 
 引擎解释器只由部署级指针 `engine-runtime.json` 决定：未设置指针时使用 `basic-memory-runtime` 兼容环境；指针存在但非法、指向缺失环境或版本不一致时拒绝启动引擎，不回退旧环境。候选版本安装在 `basic-memory-environments/<UUID>/` 的独立 venv 中，使用最终路径创建，不移动已创建的 venv，也不改动当前活动环境。候选安装与预检共用一次部署级互斥，互斥窗口覆盖整个预检：期间拒绝新的引擎启动、重启、索引维护和平台升级，已运行引擎的读写与本地笔记读写不受影响。预检的隔离引擎进程由 `infrastructure/runtime/preflight.py` 单独调度，只服务临时沙箱，不复用 `manager.py` 的产品进程调度。
 
@@ -21,7 +21,7 @@
 - 平台元数据包含 User、Workspace、Project、ProjectRenameTask、Agent、AgentCredential、ProjectAgentGrant 和 AuditEvent。一个 User 通过唯一的 owner_id 拥有一个 Workspace。WorkspaceMember 尚未实现。
 - 用户数据位于 MEMORA_DATA_DIR/users/{user_id}/，只包含 config/ 与 project/ 两类内容；每个项目是 project/ 下的一个以项目名命名的目录（初始项目为 project/个人知识库/）。相对同步根为 users/{user_id}/project/。独立模式传入个人配置目录，共享模式传入 MEMORA_DATA_DIR/shared-engine/config。GET /api/workspace/storage 只向本人返回这些相对路径与目录状态（missing、conflict、ready）和登记状态（registered、unregistered；归档项目为 archived），绝不返回绝对路径，也不允许客户端提交根路径。
 - MEMORA_DATABASE_URL 决定部署数据库类型。独立模式按 Workspace 创建 SQLite 文件或 PostgreSQL 数据库。共享模式每个部署使用一个引擎库，与平台库分开。
-- 平台更名为 Memora：发行包、命令、Python 包和环境变量前缀分别是 `memora`、`memora`、`memora` 和 `MEMORA_`。旧命令、`BMP_` 变量、旧包名和旧数据目录通过 `compat/` 与回退读取保留，见 [ADR-0012](decisions/0012-memora-rename.md)。
+- 平台更名为 Memora：发行包、命令、Python 包和环境变量前缀分别是 `memora`、`memora`、`memora` 和 `MEMORA_`。旧命令、`BMP_` 变量、旧包名和旧数据目录通过 `compat/` 与回退读取保留，见 [ADR-0012](../decisions/0012-memora-rename.md)。
 - Basic Memory 作为独立安装包运行。独立模式为每个活跃 Workspace 启动一个回环 API 子进程。共享模式由后台启动一个回环 API 子进程，禁止通用代理。
 - 日常业务链路已收口为知识引擎防腐层：`domain/engine.py` 定义纯值对象、能力与统一错误；`application/ports/engine.py` 定义 `EngineRuntimePort`、`ProjectRegistryPort`、`SearchEnginePort`、`IndexingPort`、`EngineConfigPort`、可选 `EngineProxyPort` 及预留 `upgrades` 槽位。BM 协议方言、配置、项目登记、搜索、代理、索引适配、进程运行时与 worker/server 入口集中在 `infrastructure/engines/basic_memory/`；`application/`、`api/` 只经端口访问引擎，静态边界由 `tests/test_architecture.py` 守卫（未重构的 C1/C2 预检、切换、恢复、安装、平台自升级及首次向导 PostgreSQL `asyncpg` 为首轮显式最小豁免）。`manager.py`、`infrastructure/config.py`、`infrastructure/runtime/registry.py`、`notes/views.py`、`notes/adapter.py` 保留为过渡转发壳；C1/C2 升级模块继续与 `BasicMemoryRuntime` 共享同一进程/锁/维护状态，二期再以 `EngineUpgradePort` 收口。首轮不新增数据库迁移，不改变既有目录布局与外部 API 契约。
 - 引擎候选预检只在临时沙箱中进行：合成两个用户与五个项目（中文名、含空格名和 Agent 前缀目录），跨版本时由旧版本真实创建临时 SQLite 或 PostgreSQL 库及其副本，重写并核验所有绝对路径、配置、数据库连接和回环端口，候选进程不得写回原目录、原数据库或继承个人密钥。能力结果区分 passed、failed、not_applicable 和 unverified；任一项 failed 或 unverified 都不记录为已验证，安装包版本一致或 HTTP 200 不足以放行。兼容记录写入部署级 `engine-compatibility.json`，按平台版本、BM 来源与目标版本、模式、数据库、操作系统和功能配置区分，不含绝对路径；`GET /api/admin/engine/compatibility` 仅管理员可读，损坏记录报告 invalid 而不是猜测。
@@ -31,19 +31,19 @@
 - 平台认证依赖统一处理缺失和失效的用户凭证，返回 401 和 `WWW-Authenticate: Bearer`。管理员权限不足返回 403。前端只在 401 对应当前令牌时通知登录失效。
 - 用户可创建、切换、设置默认、改名、归档和恢复 Project。Project 维护独立于 `permission_version` 的 `revision`。改名默认只改显示名。显式移动目录时，`ProjectRenameTask` 保存源和目标、修订号、目录身份、文件清单和已核实的 BM 项目 UUID。排空读写后同卷排他移动，在数据库提交前、重新登记时及开放访问前复验目录。发现两端共存、替换、新写入或归属不明时保留现场并转为 `blocked`。未决项目禁止人类与 Agent 访问，普通发布排除这些项目。
 - 项目归属证据 `project_ownership_evidence` 只在可信检查点写入：项目创建/初始化、人类笔记创建/更新、Agent 创建/更新/删除。证据保存目录名和目录清单（根目录设备号/文件标识、相对路径、文件大小与 SHA-256）；读取、搜索与导出不刷新证据。外部改名后，`GET /api/workspace/projects/{project_id}/reassociation-candidates` 只列出本人工作区内未被占用、非链接、非归档且与当前证据完全一致的直接子目录，返回短期候选 ID、目录名和过期时间，不返回路径；`POST /api/workspace/projects/{project_id}/reassociate` 只接受候选 ID、期望修订号和请求号，服务端在项目锁与索引维护互斥内复验证据、占用与目录清单，再沿用 B1 任务、发布与登记恢复流程完成重新关联，不移动文件。缺失原目录绝不会被自动创建、扫描认领或按相似名称匹配；无法证明归属时保留离线恢复路径，未知内容不沿用已有 Agent 授权。已绑定或已登记目录缺失时拒绝普通发布并保持待同步，未决项目继续排除。
-- 项目变更按 Workspace 加锁。`Workspace.sync_pending` 记录待同步状态。只有当前迁移可临时发布复验通过的目标。已登记项目先用原 UUID 向 BM 更新路径，再同步配置并核验映射。启动恢复、后台重试和手动 `POST /api/workspace/projects/sync` 均保护未完成登记的原 UUID，shared 下仅所属工作区能恢复该任务。普通项目读取不执行对账。详见 [ADR-0014](decisions/0014-project-rename-relocation.md)。
-- 「知识库与索引」支持模型验证、向量补齐、全量重建和任务状态恢复。先登记任务，再验证和写入候选配置。独立模式维护当前工作区的全部活动项目，共享模式由管理员在后台对所有工作区执行维护。状态轮询不扫描笔记目录。详见[向量索引运行手册](vector-index.md)和 [ADR-0007](decisions/0007-vector-lifecycle.md)。
+- 项目变更按 Workspace 加锁。`Workspace.sync_pending` 记录待同步状态。只有当前迁移可临时发布复验通过的目标。已登记项目先用原 UUID 向 BM 更新路径，再同步配置并核验映射。启动恢复、后台重试和手动 `POST /api/workspace/projects/sync` 均保护未完成登记的原 UUID，shared 下仅所属工作区能恢复该任务。普通项目读取不执行对账。详见 [ADR-0014](../decisions/0014-project-rename-relocation.md)。
+- 「知识库与索引」支持模型验证、向量补齐、全量重建和任务状态恢复。先登记任务，再验证和写入候选配置。独立模式维护当前工作区的全部活动项目，共享模式由管理员在后台对所有工作区执行维护。状态轮询不扫描笔记目录。详见[向量索引运行手册](vector-index.md)和 [ADR-0007](../decisions/0007-vector-lifecycle.md)。
 - 创建请求可携带 request_id，在同一 Workspace 内重试返回已创建的活动项目。数据库约束限制活动默认项目至多一个。归档保留文件和名称，原目录丢失时恢复返回 409。
 - 内容请求通过 project_access 解析人类所有者、操作、项目和根目录，并在项目门内等待迁移排空后重新读取项目根。读取返回 SHA-256，平台编辑器更新时提交预期版本。history/{project_id} 下按相对路径摘要保存最多 30 份旧正文，适用于平台编辑器及 Agent 更新接口。
 - Vue 3 前端使用独立页面组件、统一请求客户端和工作区状态。工作区设置从 API 获取枚举和范围，PUT /api/setup/settings 统一验证并原子替换配置。平台版本切换由管理员执行，单工作区重启由所属用户执行。
-- [前端架构图](frontend-architecture.html) 与 [ADR-0006](decisions/0006-frontend-spaces.md) 说明双入口和权限边界。Vue Router 以 /app 和 /admin 区分个人空间和管理后台。/app 打开笔记工作台，/admin 仅通过独立地址进入。设置中心的空间统计 GET /api/workspace/overview 只统计所属工作区的活动项目、笔记、已解析链接以及工作区未撤销凭据。GET /api/admin/overview 增加活动项目数，仍仅向管理员提供平台汇总。
+- [前端架构图](frontend-architecture.html) 与 [ADR-0006](../decisions/0006-frontend-spaces.md) 说明双入口和权限边界。Vue Router 以 /app 和 /admin 区分个人空间和管理后台。/app 打开笔记工作台，/admin 仅通过独立地址进入。设置中心的空间统计 GET /api/workspace/overview 只统计所属工作区的活动项目、笔记、已解析链接以及工作区未撤销凭据。GET /api/admin/overview 增加活动项目数，仍仅向管理员提供平台汇总。
 - GET /api/me/profile 与 PUT /api/me/profile 按已认证用户 ID 读取和保存个人资料。迁移 0007_profile 增加 account_profile 表，头像只保存固定尺寸像素数据。资料版本冲突返回 409。
 - 设置中心「项目管理」支持共享项目创建、成员授权。「我的 Agent」和「访问凭据」分别管理生命周期和凭据。顶部搜索框支持当前项目离线查找，以及选择多个项目进行全文、语义和混合检索。设置接口只允许白名单内的标量参数。
 - 注册锁、运行时安装锁和 API 子进程登记是进程内状态；部署文档要求单实例运行。平台元数据使用 Alembic 版本化迁移，注册时把旧 notes 目录回填为默认 Project（历史部署仍保留其原始目录）。
 
 [Agent MCP 接入指南](agent-mcp.md) 介绍客户端配置。平台在 /mcp/agent 提供无状态 Streamable HTTP。MCP 和 REST 共用 AgentMemory 应用服务，MCP 仅开放项目发现、笔记列表、读取、创建、更新、删除、搜索和图谱。
 
-独立的 Agent Bearer 依赖构造 ActorContext。AgentService 每次校验活动私有项目绑定或共享成员授权。用户联合搜索从 JWT 对应的 Workspace 查找活动项目。授权完成后，两条路径共用 application/search.py 核对根目录和项目映射，再由 Basic Memory 在选定范围内检索。详见 [ADR-0003](decisions/0003-agent-private-projects.md)。用户 JWT 可访问其 Workspace；如果把这个 JWT 或通用上游代理交给 Agent，Agent 就会获得用户级能力。
+独立的 Agent Bearer 依赖构造 ActorContext。AgentService 每次校验活动私有项目绑定或共享成员授权。用户联合搜索从 JWT 对应的 Workspace 查找活动项目。授权完成后，两条路径共用 application/search.py 核对根目录和项目映射，再由 Basic Memory 在选定范围内检索。详见 [ADR-0003](../decisions/0003-agent-private-projects.md)。用户 JWT 可访问其 Workspace；如果把这个 JWT 或通用上游代理交给 Agent，Agent 就会获得用户级能力。
 
 ## 2. 目标与术语
 
@@ -188,7 +188,7 @@ Agent API 不提供任意 URL 转发、项目路径、配置文件或工具名�
 - 发布目录在数据目录内（`releases/<版本>/`），活跃版本由 `releases/current.json` 指针记录。指针切换发生在校验、导入验证和数据库迁移之后，任何一步失败都保留原版本。
 - 下载必须通过 SHA256 摘要校验；解压拒绝越界路径与符号链接；新代码须在独立解释器中导入且导入路径落在发布目录内。
 - 升级接口属于系统管理后台，只对管理员开放。普通账号返回 403，未登录返回 401；同一时刻只允许一个升级任务，冲突返回 409。
-- 重启替换运行中的进程映像，进程号不变；数据目录随容器保留，因此重建容器仍运行管理员安装过的版本。参见 [ADR-0011](decisions/0011-platform-self-upgrade.md)。
+- 重启替换运行中的进程映像，进程号不变；数据目录随容器保留，因此重建容器仍运行管理员安装过的版本。参见 [ADR-0011](../decisions/0011-platform-self-upgrade.md)。
 
 ## 8. 分阶段实施计划
 
@@ -256,14 +256,14 @@ Agent API 不提供任意 URL 转发、项目路径、配置文件或工具名�
 
 ### 阶段三：Workspace 共享 Project 与读写权限
 
-用户创建独立的 workspace_shared Project。初始成员为空，用户可以给同一 Workspace 的多个 Agent 逐一授权。既有私有项目保持原绑定。设计与接口见 [ADR-0004](decisions/0004-shared-projects.md)。
+用户创建独立的 workspace_shared Project。初始成员为空，用户可以给同一 Workspace 的多个 Agent 逐一授权。既有私有项目保持原绑定。设计与接口见 [ADR-0004](../decisions/0004-shared-projects.md)。
 
 #### 共享权限判定
 
 - 当前实现以 access 表示累积权限。read 允许读取，write 包含读取和写入（can_write），delete 还允许删除笔记（can_delete）。none 表示无有效授权。
 - 项目发现、笔记、预览、单项目本地与索引搜索、图谱、导出和附件都按服务端身份授权。授权与内容结果均不在平台缓存，REST 和 MCP 的 Agent 响应禁止缓存。
 - 写入与授权管理共用单实例工作区锁。已获得锁并通过授权的写操作先完成，再提交撤权。撤权后新请求立即拒绝，已授权读取可完成。
-- 网页、Agent REST 和 MCP 支持单项目及显式多项目的全文、向量和混合检索，见 [ADR-0005](decisions/0005-agent-search.md)。当前未开放 Agent 移动笔记。
+- 网页、Agent REST 和 MCP 支持单项目及显式多项目的全文、向量和混合检索，见 [ADR-0005](../decisions/0005-agent-search.md)。当前未开放 Agent 移动笔记。
 
 #### 写入冲突与共享搜索
 
