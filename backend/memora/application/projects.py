@@ -432,9 +432,14 @@ class ProjectService:
             # Independent mode publishes one workspace at a time: each user's
             # configuration must only ever contain that user's own projects,
             # including during a mode switch back from the shared engine.
+            failed = False
             for workspace in workspaces:
                 if not await self._publish(workspace):
-                    raise ProjectRegistryUnavailable
+                    failed = True
+            if failed:
+                # Finish independent publications but never commit a partial
+                # mode switch or reset the previous bindings.
+                raise ProjectRegistryUnavailable
         if shared != was_shared:
             async with self._sessions() as session:
                 for workspace in workspaces:
@@ -492,6 +497,22 @@ class ProjectService:
                     self._visible(workspace).order_by(Project.created_at, Project.id)
                 )
             )
+
+    @asynccontextmanager
+    async def inspect_active(
+        self, workspace: Workspace, project_id: str
+    ) -> AsyncIterator[tuple[Project, Path | None]]:
+        """Keep unavailable projects manageable without scanning their contents."""
+        async with self.project_gate(project_id):
+            project = await self.get_active(workspace, project_id)
+            root = None
+            if not await self.rename_task_pending(project.id):
+                try:
+                    root = await self.project_root(workspace, project)
+                except (ProjectStorageMissing, ProjectPathViolation, OSError):
+                    # Discovery only. Explicit content access must still fail.
+                    root = None
+            yield project, root
 
     async def list_archived(self, workspace: Workspace) -> list[Project]:
         async with self._sessions() as session:
@@ -2580,6 +2601,9 @@ class ProjectService:
     async def set_default(self, workspace: Workspace, project_id: str) -> Project:
         async with self.coordinate(), self.lock(workspace):
             project = await self.get_active(workspace, project_id)
+            if await self.rename_task_pending(project.id):
+                raise ProjectRenameBlocked
+            await self.project_root(workspace, project)
             async with self._sessions() as session:
                 await session.execute(
                     Project.__table__.update()

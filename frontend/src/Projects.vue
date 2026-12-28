@@ -496,12 +496,16 @@ async function act(
       <span class="avatar"><FolderOpen /></span>
       <div class="truncate">
         <b>{{ p.name }}</b>
+        <small v-if="p.available === false">暂不可用</small>
         <small v-if="p.visibility === 'agent_private'">Agent 私有</small>
         <small v-if="p.visibility === 'workspace_shared'">共享项目</small
         ><small v-if="p.is_default">默认</small>
         <p>
           {{ new Date(p.created_at).toLocaleDateString() }} 创建
           {{ current?.id === p.id ? " · 当前项目" : "" }}
+        </p>
+        <p v-if="p.available === false">
+          请检查下方的同步根目录。外部改名可尝试重新关联，确认已删除的项目可归档。
         </p>
       </div>
       <div class="spacer"></div>
@@ -512,7 +516,7 @@ async function act(
         ><button :disabled="pending" @click="openRename(p)">
           <Pencil />改名称</button
         ><button
-          v-if="!p.is_default"
+          v-if="!p.is_default && p.available !== false"
           :disabled="pending"
           @click="act('default', p)"
         >
@@ -523,7 +527,11 @@ async function act(
           @click="act('archive', p)"
         >
           <Archive />归档</button
-        ><button class="outline" @click="choose(p.id)">
+        ><button
+          class="outline"
+          :disabled="p.available === false"
+          @click="choose(p.id)"
+        >
           打开<ArrowUpRight /></button
       ></template>
       <Members
@@ -541,7 +549,10 @@ async function act(
       <button
         class="outline"
         :disabled="storage.loading.value"
-        @click="storage.load"
+        @click="
+          storage.load();
+          refresh();
+        "
       >
         {{ storage.loading.value ? "加载中…" : "刷新" }}
       </button>

@@ -263,6 +263,18 @@ class ProjectStorageTests(unittest.TestCase):
             )
         self.assertFalse(self.storage.project_root("缺失目录").exists())
 
+    def test_external_case_change_cannot_open_the_previous_spelling(self):
+        root = create_project_directory(self.storage, "Reports")
+        root.rename(root.with_name("temporary")).rename(root.with_name("REPORTS"))
+        with self.assertRaises(ProjectDirectoryMissing):
+            resolve_project_root(
+                self.storage,
+                project_id=str(uuid4()),
+                directory_name="Reports",
+                directory_key=directory_key("Reports"),
+                root_path=str(root),
+            )
+
     def test_rejects_symlink_or_junction_escape(self):
         project_id = str(uuid4())
         name = "链接项目"

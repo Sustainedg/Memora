@@ -34,15 +34,14 @@ async def knowledge_overview(
     included = 0
     recent: list[RecentNote] = []
     for project in active:
-        async with projects.project_gate(project.id):
-            try:
-                project = await projects.get_active(workspace, project.id)
-            except ProjectNotFound:
-                continue
-            if await projects.rename_task_pending(project.id):
-                continue
-            root = await projects.project_root(workspace, project)
-            count, edges, updates = await asyncio.to_thread(project_activity, root)
+        try:
+            async with projects.inspect_active(workspace, project.id) as (_, root):
+                if root is None:
+                    continue
+                count, edges, updates = await asyncio.to_thread(project_activity, root)
+        except (ProjectNotFound, OSError):
+            # External sync can move a folder between validation and scanning.
+            continue
         included += 1
         notes += count
         links += edges

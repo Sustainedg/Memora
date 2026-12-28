@@ -39,6 +39,7 @@ from memora.infrastructure.runtime.packages import (
 
 
 class RuntimeStorage(Protocol):
+    users_dir: Path
     config_dir: Path
     basic_memory_dir: Path
     engine_start_dir: Path
@@ -442,6 +443,7 @@ class BasicMemoryRuntime(EngineRuntimePort):
                     process = await asyncio.create_subprocess_exec(
                         str(python),
                         str(Path(__file__).with_name("runtime_server.py")),
+                        str(storage.users_dir),
                         stdout=asyncio.subprocess.PIPE,
                         stderr=log,
                         env=self.workspace_environment(storage),

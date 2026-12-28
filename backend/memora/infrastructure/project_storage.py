@@ -199,6 +199,10 @@ class UserStorage:
 class SharedEngineStorage:
     data_root: Path
 
+    @property
+    def users_dir(self) -> Path:
+        return self.data_root / "users"
+
     @classmethod
     def for_root(cls, data_root: str | Path) -> SharedEngineStorage:
         root = _absolute_path(data_root, label="数据根目录").resolve()
@@ -1016,6 +1020,10 @@ def resolve_project_root(
     ):
         raise StoragePathViolation("项目根目录与目录字段不一致")
     resolved = raw.resolve()
+    if os.name == "nt" and resolved.name != name:
+        # A case-only external rename still resolves on Windows. Treat the
+        # previous spelling as missing just like the storage diagnostics do.
+        raise ProjectDirectoryMissing("项目目录已改名")
     if os.path.normcase(str(resolved)) != os.path.normcase(str(expected.resolve())):
         raise StoragePathViolation("项目目录解析到未授权位置")
     return resolved

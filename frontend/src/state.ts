@@ -11,6 +11,9 @@ export const page = computed(() => router.currentRoute.value.name),
     shared_engine?: boolean;
   }>(),
   projects = ref<Project[]>([]),
+  availableProjects = computed(() =>
+    projects.value.filter((p) => p.available !== false),
+  ),
   current = ref<Project>(),
   graph = shallowRef<Graph>(),
   summary = ref<DashboardSummary>(),
@@ -89,16 +92,27 @@ export async function refresh(preferred?: string, forSearch = false) {
     if (signal.aborted) return;
     const id =
       preferred ?? current.value?.id ?? sessionStorage.getItem("projectId");
-    const target =
-      list.find((p) => p.id === id) ||
-      (preferred === undefined
-        ? list.find((p) => p.is_default) || list[0]
-        : undefined);
     projects.value = list;
+    const available = availableProjects.value;
+    const target =
+      available.find((p) => p.id === id) ||
+      (preferred === undefined
+        ? available.find((p) => p.is_default) || available[0]
+        : undefined);
     if (!target) {
+      if (dirty.value && current.value?.id === id)
+        throw Error("项目不可用，当前草稿仍在编辑器中，请先复制保存。");
       current.value = undefined;
       graph.value = undefined;
       summary.value = undefined;
+      if (
+        list.some(
+          (p) => p.available === false && (!preferred || p.id === preferred),
+        )
+      )
+        throw Error(
+          "项目不可用，请切换到其他项目，或在项目管理中检查同步目录。",
+        );
       throw Error("项目不可用，请重新选择项目");
     }
     if (current.value?.id !== target.id) {

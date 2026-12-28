@@ -13,6 +13,7 @@ export type Graph = {
 };
 
 export type Project = {
+  available?: boolean;
   id: string;
   name: string;
   is_default: boolean;

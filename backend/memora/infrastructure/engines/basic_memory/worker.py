@@ -4,6 +4,7 @@ import asyncio
 import json
 import math
 import sys
+from pathlib import Path
 
 
 def main() -> None:
@@ -55,4 +56,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    # Both scripts run in the isolated interpreter, outside the Memora package.
+    from runtime_server import protect_project_roots
+
+    protect_project_roots(Path(sys.argv[1]))
     main()

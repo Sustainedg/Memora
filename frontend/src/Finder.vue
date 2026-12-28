@@ -1,7 +1,13 @@
 <script setup lang="ts">
 import { ref, watch, computed, onBeforeUnmount, nextTick } from "vue";
 import { Search, X, ArrowUpRight } from "@lucide/vue";
-import { current, graph, projects, go, choose } from "./state";
+import {
+  current,
+  graph,
+  availableProjects as projects,
+  go,
+  choose,
+} from "./state";
 import { createSearch, searchPreview, type Mode } from "./search";
 const dialog = ref<HTMLDialogElement>(),
   input = ref<HTMLInputElement>(),

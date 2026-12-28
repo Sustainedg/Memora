@@ -73,6 +73,10 @@ class ProjectResponse(BaseModel):
     revision: int
 
 
+class ProjectListItem(ProjectResponse):
+    available: bool
+
+
 class SettingsUpdate(BaseModel):
     values: dict[str, object]
     embedding: EmbeddingSettings | None = None

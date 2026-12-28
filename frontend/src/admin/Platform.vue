@@ -15,6 +15,7 @@ type Platform = {
   users: number;
   workspaces: number;
   projects: number;
+  unavailable_projects: number;
   notes: number;
   storage_bytes: number;
   vectors: { ready: number | null; total: number | null; available: boolean };
@@ -31,6 +32,10 @@ const { data, error, loading, load } = useResource<Platform>("admin/overview");
     </button>
   </div>
   <p>汇总全部工作区的使用情况。个人笔记和项目详情仅在所属知识空间中可见。</p>
+  <p v-if="data?.unavailable_projects" role="status">
+    {{ data.unavailable_projects }}
+    个项目暂不可用，笔记数和存储占用仅统计可用项目。
+  </p>
   <div v-if="error" class="alert" role="alert">
     {{ error }}<button @click="load">重试</button>
   </div>

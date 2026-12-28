@@ -5,6 +5,9 @@ import { destination } from "../src/navigation";
 import {
   clear,
   current,
+  availableProjects,
+  projects,
+  graph,
   user,
   problem,
   refresh,
@@ -53,6 +56,40 @@ it("never reads the default project for an explicit missing ID", async () => {
   expect(problem.value).toContain("项目不可用");
   expect(call).toHaveBeenCalledTimes(1);
   expect(() => destination("notes", undefined, "same.md")).toThrow();
+});
+it("skips a missing folder on entry but never substitutes another explicit project", async () => {
+  const call = vi.spyOn(client, "api").mockResolvedValue([
+    { id: "gap", is_default: true, available: false },
+    { id: "healthy", available: true },
+  ]);
+  vi.stubGlobal("sessionStorage", {
+    getItem: () => "gap",
+    setItem: vi.fn(),
+    removeItem: vi.fn(),
+  });
+  await refresh();
+  expect(current.value?.id).toBe("healthy");
+  expect(projects.value).toHaveLength(2);
+  expect(availableProjects.value.map((p) => p.id)).toEqual(["healthy"]);
+  await refresh("gap");
+  expect(current.value).toBeUndefined();
+  expect(graph.value).toBeUndefined();
+  expect(problem.value).toContain("检查同步目录");
+  expect(call.mock.calls.map(([url]) => url)).toEqual([
+    "workspace/projects",
+    "workspace/projects",
+  ]);
+});
+it("retains the editor when a refresh detects that the folder vanished", async () => {
+  const call = vi
+    .spyOn(client, "api")
+    .mockResolvedValue([{ id: "draft", available: true }]);
+  await refresh();
+  dirty.value = true;
+  call.mockResolvedValue([{ id: "draft", available: false }]);
+  await refresh("draft");
+  expect(current.value?.id).toBe("draft");
+  expect(problem.value).toContain("草稿");
 });
 it("retains note scope and protects unsaved edits", async () => {
   vi.spyOn(client, "api").mockResolvedValue([]);

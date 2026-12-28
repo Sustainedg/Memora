@@ -32,6 +32,7 @@ from memora.domain.agents import AgentConflict
 from memora.infrastructure.db.models import Project, User
 from memora.schemas import (
     ProjectCreate,
+    ProjectListItem,
     ProjectReassociate,
     ProjectReassociationCandidates,
     ProjectRename,
@@ -58,6 +59,7 @@ def _raise_project_error(
     | ProjectVersionConflict
     | ProjectRenameBlocked
     | ProjectRenameUnsupported
+    | ProjectStorageMissing
     | DefaultProjectConflict
     | ProjectPathViolation
     | ProjectRegistryUnavailable,
@@ -97,17 +99,28 @@ def _raise_project_error(
     raise error
 
 
-@router.get("", response_model=list[ProjectResponse])
+@router.get("", response_model=list[ProjectListItem])
 async def list_projects(
+    response: Response,
     user: User = Depends(authenticated_user),
-) -> list[ProjectResponse]:
+) -> list[ProjectListItem]:
+    response.headers["Cache-Control"] = "no-store"
     workspace = await user_workspace(user)
-    try:
-        return [
-            _response(item) for item in await project_service.list_active(workspace)
-        ]
-    except (ProjectPathViolation, ProjectRegistryUnavailable) as error:
-        _raise_project_error(error)
+    result = []
+    for item in await project_service.list_active(workspace):
+        try:
+            async with project_service.inspect_active(workspace, item.id) as (
+                current,
+                root,
+            ):
+                result.append(
+                    ProjectListItem(
+                        **project_payload(current), available=root is not None
+                    )
+                )
+        except ProjectNotFound:
+            continue
+    return result
 
 
 @router.post("/search")
@@ -142,6 +155,8 @@ async def search_projects(
             )
     except ProjectNotFound as error:
         raise HTTPException(404, "所选项目已不可用，请刷新项目列表") from error
+    except ProjectStorageMissing as error:
+        _raise_project_error(error)
     except ProjectRenameBlocked as error:
         raise HTTPException(409, "项目迁移任务需要处理后再重试") from error
     except ProjectRegistryUnavailable as error:
@@ -284,7 +299,13 @@ async def set_default_project(
     workspace = await user_workspace(user)
     try:
         return _response(await project_service.set_default(workspace, project_id))
-    except (ProjectNotFound, ProjectPathViolation, ProjectRegistryUnavailable) as error:
+    except (
+        ProjectNotFound,
+        ProjectRenameBlocked,
+        ProjectStorageMissing,
+        ProjectPathViolation,
+        ProjectRegistryUnavailable,
+    ) as error:
         _raise_project_error(error)
 
 

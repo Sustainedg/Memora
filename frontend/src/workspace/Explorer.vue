@@ -11,7 +11,14 @@ import {
   FolderCog,
   X,
 } from "@lucide/vue";
-import { current, projects, note, graph, go, busy } from "../state";
+import {
+  current,
+  availableProjects as projects,
+  note,
+  graph,
+  go,
+  busy,
+} from "../state";
 import { visibleFiles } from "./tree";
 const emit = defineEmits<{ choose: [id: string]; find: [] }>();
 const collapsed = ref(new Set<string>()),

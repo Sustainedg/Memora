@@ -9,7 +9,7 @@ import {
   ArrowRight,
   PenLine,
 } from "@lucide/vue";
-import { projects, current, go, choose } from "../state";
+import { projects, availableProjects, current, go, choose } from "../state";
 import { useResource } from "../api/resource";
 
 type Overview = {
@@ -24,7 +24,11 @@ const { data, error, load, loading } =
 </script>
 <template>
   <h1>知识空间统计</h1>
-  <p>统计全部活动项目内的笔记与已解析链接。未撤销凭据包含已过期的凭据。</p>
+  <p>统计可用项目内的笔记与已解析链接。未撤销凭据包含已过期的凭据。</p>
+  <p v-if="data && data.projects < projects.length" role="status">
+    有 {{ projects.length - data.projects }} 个项目暂未计入统计。
+    <button class="link" @click="go('projects')">检查项目目录</button>
+  </p>
   <div v-if="error" role="alert" class="alert">
     {{ error }}<button @click="load">重试</button>
   </div>
@@ -32,7 +36,7 @@ const { data, error, load, loading } =
     <div
       v-for="s in [
         { icon: Files, label: '全部笔记', value: data?.notes },
-        { icon: FolderKanban, label: '活动项目', value: data?.projects },
+        { icon: FolderKanban, label: '可用项目', value: data?.projects },
         { icon: Network, label: '知识链接', value: data?.links },
         { icon: KeyRound, label: '未撤销凭据', value: data?.credentials },
       ]"
@@ -49,7 +53,7 @@ const { data, error, load, loading } =
     <section class="panel">
       <div class="head">
         <h2><Clock3 />最近更新</h2>
-        <small>全部活动项目</small>
+        <small>全部可用项目</small>
       </div>
       <p v-if="loading" class="empty">正在汇总笔记…</p>
       <button
@@ -89,7 +93,7 @@ const { data, error, load, loading } =
         </button>
       </div>
       <button
-        v-for="p in projects.slice(0, 6)"
+        v-for="p in availableProjects.slice(0, 6)"
         :key="p.id"
         class="file"
         @click="choose(p.id)"

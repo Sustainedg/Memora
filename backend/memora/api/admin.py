@@ -7,7 +7,6 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, R
 from sqlalchemy import func, select
 
 from memora import __version__
-from memora.api.dependencies import project_root
 from memora.api.dependencies import projects as project_service
 from memora.api.workspace import RebuildRequest
 from memora.application.engine_preflight import (
@@ -94,30 +93,34 @@ async def platform_overview(
     async def counts(
         workspace: Workspace, project: Project
     ) -> dict[str, object] | None:
-        async with limit, project_service.project_gate(project.id):
-            try:
-                current = await project_service.get_active(workspace, project.id)
-            except ProjectNotFound:
-                return None
-            if await project_service.rename_task_pending(current.id):
-                return None
-            root = await project_root(workspace, current)
-            engine = project_service.engine
-            scope = engine.scope_for_workspace(workspace)
-            summary = await local_summary_async(
-                root, include_previews=False, scan_notes=True
-            )
-            summary["vectors"] = (
-                await engine.indexing.vector_stats(scope, current.memory_project_id)
-            ).to_dict()
-            return summary
+        try:
+            async with (
+                limit,
+                project_service.inspect_active(workspace, project.id) as (
+                    current,
+                    root,
+                ),
+            ):
+                if root is None:
+                    return None
+                summary = await local_summary_async(
+                    root, include_previews=False, scan_notes=True
+                )
+                engine = project_service.engine
+                scope = engine.scope_for_workspace(workspace)
+                summary["vectors"] = (
+                    await engine.indexing.vector_stats(scope, current.memory_project_id)
+                ).to_dict()
+                return summary
+        except (ProjectNotFound, OSError):
+            return None
 
     raw_summaries = await asyncio.gather(*(counts(*item) for item in scoped_projects))
     summaries = [summary for summary in raw_summaries if summary is not None]
     installation = await installation_status(DATA_ROOT, local_only=True)
 
     vector_counts = {"total": 0, "ready": 0, "pending": 0}
-    unknown = False
+    unknown = len(summaries) != len(projects)
     for summary in summaries:
         vectors = summary.get("vectors")
         if not isinstance(vectors, dict) or not vectors.get("available", False):
@@ -131,6 +134,7 @@ async def platform_overview(
         "users": user_count,
         "workspaces": len(workspaces),
         "projects": len(projects),
+        "unavailable_projects": len(projects) - len(summaries),
         "notes": (
             None
             if any(summary.get("notes") is None for summary in summaries)

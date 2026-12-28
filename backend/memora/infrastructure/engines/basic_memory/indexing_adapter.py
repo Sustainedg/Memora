@@ -87,6 +87,7 @@ class BasicMemoryIndexingAdapter:
         process = await asyncio.create_subprocess_exec(
             str(python),
             str(_WORKER),
+            str(storage.users_dir),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
@@ -132,6 +133,7 @@ class BasicMemoryIndexingAdapter:
         process = await asyncio.create_subprocess_exec(
             str(python),
             str(_WORKER),
+            str(storage.users_dir),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
