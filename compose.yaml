@@ -7,10 +7,14 @@ services:
     environment:
       MEMORA_MCP_ORIGIN: ${MEMORA_MCP_ORIGIN:-}
       MEMORA_ENGINE_MODE: ${MEMORA_ENGINE_MODE:-}
+      MEMORA_AUTO_SYNC_ENGINE: ${MEMORA_AUTO_SYNC_ENGINE:-}
       MEMORA_HOST: 0.0.0.0
       MEMORA_DATA_DIR: /var/lib/memora
       MEMORA_SECRET_KEY: ${MEMORA_SECRET_KEY:-}
       MEMORA_DATABASE_URL: ${MEMORA_DATABASE_URL:-}
+      PIP_INDEX_URL: ${PIP_INDEX_URL:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      HTTP_PROXY: ${HTTP_PROXY:-}
     volumes:
       - platform-data:/var/lib/memora
 

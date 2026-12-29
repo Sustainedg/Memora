@@ -3,6 +3,7 @@ import {
   api,
   send,
   ApiError,
+  installationCancelUrl,
   installationJobUrl,
   installationSubmitUrl,
 } from "./api/client";
@@ -16,6 +17,7 @@ export const installing = computed(
 );
 export const pollingError = ref(false);
 export const submitting = ref(false);
+export const cancelling = ref(false);
 let timer: number | undefined,
   sequence = 0;
 let controller: AbortController | undefined;
@@ -50,8 +52,10 @@ function accept(job: Job | null) {
       toast("业务复验失败，已自动恢复旧版本");
     } else if (job.status === "maintenance_blocked") {
       toast("切换失败且恢复未完成，平台处于维护阻断状态");
+    } else if (job.error === "cancelled") {
+      toast("安装任务已取消，可随时重新同步");
     } else {
-      toast("任务未完成，请查看后台引擎管理");
+      toast("任务未完成，请查看平台概览");
     }
   }
 }
@@ -83,7 +87,7 @@ export async function poll() {
       user.value &&
       (installing.value ||
         installation.value?.maintenance ||
-        page.value === "versions" ||
+        page.value === "admin" ||
         pollingError.value)
     )
       timer = window.setTimeout(
@@ -101,13 +105,14 @@ export function monitorInstallation() {
       installation.value = null;
       pollingError.value = false;
       submitting.value = false;
+      cancelling.value = false;
       pendingKey = null;
       if (account?.is_admin) void poll();
     },
     { immediate: true, flush: "sync" },
   );
   watch(page, (p) => {
-    if (p === "versions") void poll();
+    if (p === "admin") void poll();
   });
   onBeforeUnmount(stop);
 }
@@ -147,6 +152,64 @@ export async function submitInstall(target: string, upgrade: boolean) {
   } finally {
     if (user.value === account) {
       submitting.value = false;
+      void poll();
+    }
+  }
+}
+
+export async function submitSync(upgrade: boolean) {
+  if (!user.value?.is_admin || installing.value || submitting.value) return;
+  const account = user.value;
+  const action = upgrade ? "upgrade" : "install";
+  const signature = account.id + ":" + action + ":pinned";
+  if (!pendingKey || pendingKey.signature !== signature) {
+    pendingKey = { signature, key: newKey() };
+  }
+  const key = pendingKey.key;
+  submitting.value = true;
+  try {
+    const job = await send<Job>(
+      installationSubmitUrl(action, undefined, key),
+      "POST",
+      undefined,
+      { "Idempotency-Key": key },
+    );
+    if (user.value === account) {
+      pendingKey = null;
+      accept(job);
+    }
+  } catch (e) {
+    if (user.value === account && e instanceof ApiError && e.status === 409) {
+      pendingKey = null;
+      void poll();
+      throw Error("已有同步任务，已切换到当前进度");
+    }
+    throw e;
+  } finally {
+    if (user.value === account) {
+      submitting.value = false;
+      void poll();
+    }
+  }
+}
+
+export async function cancelInstallation(): Promise<Job | null> {
+  if (!user.value?.is_admin || cancelling.value) return null;
+  const account = user.value;
+  cancelling.value = true;
+  try {
+    const job = await send<Job>(installationCancelUrl, "POST");
+    if (user.value === account) {
+      accept(job);
+      return job;
+    }
+    return null;
+  } catch (e) {
+    if (user.value === account) void poll();
+    throw e;
+  } finally {
+    if (user.value === account) {
+      cancelling.value = false;
       void poll();
     }
   }

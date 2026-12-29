@@ -312,6 +312,184 @@ class PlatformAuthTests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 403)
 
+    def test_installation_rejects_non_pinned_version_and_defaults_to_pin(self):
+        admin = {"Authorization": f"Bearer {self.admin_token}"}
+        rejected = self.client.post(
+            "/api/installation/install?version=0.9.0", headers=admin
+        )
+        self.assertEqual(rejected.status_code, 422)
+        self.assertEqual(
+            rejected.json()["detail"],
+            "引擎版本由平台锁定，仅支持同步当前受支持版本。",
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/installation/upgrade?version=1.0.0", headers=admin
+            ).status_code,
+            422,
+        )
+
+        async def succeed(root, job, *, progress, on_stage, persist, session_factory):
+            job.status = "succeeded"
+            job.version = job.target
+            job.stage = "completed"
+            await persist()
+
+        with patch(
+            "memora.application.engine_switch.execute_switch",
+            side_effect=succeed,
+        ):
+            accepted = self.client.post("/api/installation/install", headers=admin)
+            self.assertEqual(accepted.status_code, 202, accepted.text)
+            self.assertEqual(accepted.json()["target"], "1.1.0")
+            self.client.portal.call(asyncio.wait_for, app.state.installations._task, 2)
+        job = self.client.get("/api/installation/job", headers=admin).json()
+        self.assertEqual(job["status"], "succeeded")
+        self.assertEqual(job["target"], "1.1.0")
+        self.assertEqual(job["version"], "1.1.0")
+
+    def test_engine_status_and_overview_report_pinned_sync_fields(self):
+        admin = {"Authorization": f"Bearer {self.admin_token}"}
+        with patch.dict(
+            os.environ,
+            {"MEMORA_AUTO_SYNC_ENGINE": "", "BMP_AUTO_SYNC_ENGINE": ""},
+        ):
+            status = self.client.get("/api/admin/engine/status", headers=admin)
+            overview = self.client.get("/api/admin/overview", headers=admin)
+            catalog = self.client.get("/api/installation", headers=admin)
+        self.assertEqual(status.status_code, 200, status.text)
+        self.assertEqual(overview.status_code, 200, overview.text)
+        self.assertEqual(catalog.status_code, 200, catalog.text)
+        body = status.json()
+        self.assertEqual(body["pinned_version"], "1.1.0")
+        self.assertIsInstance(body["sync_required"], bool)
+        self.assertEqual(body["sync_required"], body["environment"]["sync_required"])
+        self.assertEqual(body["environment"]["pinned_version"], "1.1.0")
+        self.assertFalse(body["auto_sync_enabled"])
+        memory = overview.json()["basic_memory"]
+        self.assertEqual(memory["pinned_version"], "1.1.0")
+        self.assertIsInstance(memory["sync_required"], bool)
+        self.assertIn("environment", memory)
+        self.assertIn("maintenance", memory)
+        self.assertEqual(catalog.json()["versions"], ["1.1.0"])
+        self.assertEqual(catalog.json()["latest_version"], "1.1.0")
+
+    def test_cancel_api_only_works_during_candidate_install(self) -> None:
+        from memora.infrastructure.project_storage import RuntimeEnvironments
+
+        admin = {"Authorization": f"Bearer {self.admin_token}"}
+        member = {"Authorization": f"Bearer {self.member_token}"}
+        layout = RuntimeEnvironments.for_root(_root)
+        layout.ensure_environments_root()
+        candidate_id = str(uuid4())
+        candidate = layout.environment_root(candidate_id)
+        candidate.mkdir(parents=True)
+
+        self.assertEqual(
+            self.client.post("/api/installation/cancel", headers=admin).status_code,
+            409,
+        )
+        self.assertEqual(self.client.post("/api/installation/cancel").status_code, 401)
+        entered = asyncio.Event()
+
+        async def installer(root, job, *, progress, on_stage, persist, session_factory):
+            job.stage = "candidate_install"
+            job.candidate_environment_id = candidate_id
+            on_stage("candidate_install")
+            await persist()
+            entered.set()
+            await asyncio.Event().wait()
+
+        with patch(
+            "memora.application.engine_switch.execute_switch",
+            side_effect=installer,
+        ):
+            started = self.client.post(
+                "/api/installation/upgrade?version=1.1.0", headers=admin
+            )
+            self.assertEqual(started.status_code, 202, started.text)
+            self.client.portal.call(asyncio.wait_for, entered.wait(), 2)
+            self.assertEqual(
+                self.client.post(
+                    "/api/installation/cancel", headers=member
+                ).status_code,
+                403,
+            )
+            cancelled = self.client.post("/api/installation/cancel", headers=admin)
+            self.assertEqual(cancelled.status_code, 200, cancelled.text)
+            self.assertEqual(cancelled.headers["cache-control"], "no-store")
+            body = cancelled.json()
+            self.assertEqual(body["status"], "failed")
+            self.assertEqual(body["error"], "cancelled")
+            self.assertEqual(body["failed_stage"], "candidate_install")
+        self.assertFalse(candidate.exists())
+        job = self.client.get("/api/installation/job", headers=admin)
+        self.assertEqual(job.headers["cache-control"], "no-store")
+        self.assertEqual(job.json()["error"], "cancelled")
+        self.assertEqual(
+            self.client.post("/api/installation/cancel", headers=admin).status_code,
+            409,
+        )
+
+        # After cancellation a fresh submission is accepted again.
+        async def succeed(root, job, *, progress, on_stage, persist, session_factory):
+            job.status = "succeeded"
+            job.stage = "completed"
+            await persist()
+
+        with patch(
+            "memora.application.engine_switch.execute_switch",
+            side_effect=succeed,
+        ):
+            again = self.client.post(
+                "/api/installation/upgrade?version=1.1.0", headers=admin
+            )
+            self.assertEqual(again.status_code, 202, again.text)
+            self.client.portal.call(asyncio.wait_for, app.state.installations._task, 2)
+        self.assertEqual(
+            self.client.get("/api/installation/job", headers=admin).json()["status"],
+            "succeeded",
+        )
+
+    def test_cancel_api_is_refused_after_backup_stage_started(self) -> None:
+        admin = {"Authorization": f"Bearer {self.admin_token}"}
+        entered = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def installer(root, job, *, progress, on_stage, persist, session_factory):
+            job.stage = "backup_verification"
+            job.maintenance = True
+            on_stage("backup_verification")
+            await persist()
+            entered.set()
+            await finish.wait()
+            job.status = "succeeded"
+            job.stage = "completed"
+            job.maintenance = False
+            await persist()
+
+        with patch(
+            "memora.application.engine_switch.execute_switch",
+            side_effect=installer,
+        ):
+            try:
+                started = self.client.post(
+                    "/api/installation/upgrade?version=1.1.0", headers=admin
+                )
+                self.assertEqual(started.status_code, 202, started.text)
+                self.client.portal.call(asyncio.wait_for, entered.wait(), 2)
+                refused = self.client.post("/api/installation/cancel", headers=admin)
+                self.assertEqual(refused.status_code, 409)
+            finally:
+                self.client.portal.call(finish.set)
+                self.client.portal.call(
+                    asyncio.wait_for, app.state.installations._task, 2
+                )
+        self.assertEqual(
+            self.client.get("/api/installation/job", headers=admin).json()["status"],
+            "succeeded",
+        )
+
     def test_installation_returns_immediately_and_is_observable(self) -> None:
         headers = {"Authorization": f"Bearer {self.admin_token}"}
         member = {"Authorization": f"Bearer {self.member_token}"}
@@ -2309,6 +2487,75 @@ class StreamableMCPTests(unittest.IsolatedAsyncioTestCase):
 
 
 class StartupResilienceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_startup_auto_sync_is_opt_in_only(self) -> None:
+        import importlib
+        from contextlib import asynccontextmanager
+        from types import SimpleNamespace
+
+        app_module = importlib.import_module("memora.app")
+        fake_projects = SimpleNamespace(
+            prepare_engine=AsyncMock(),
+            recover=AsyncMock(),
+            report_unmanaged=AsyncMock(),
+        )
+        calls: list[bool] = []
+
+        class FakeIndex:
+            def __init__(self, *_args):
+                self.close = AsyncMock()
+
+        class FakeInstall:
+            def __init__(self, *_args, **_kwargs):
+                self.recover = AsyncMock()
+                self.close = AsyncMock()
+
+            async def ensure_pinned_engine(self):
+                calls.append(True)
+                return None
+
+        class FakeUpdate:
+            def __init__(self, *_args):
+                self.recover = AsyncMock()
+                self.close = AsyncMock()
+
+        class FakeManager:
+            @asynccontextmanager
+            async def run(self):
+                yield
+
+        fake_engine = SimpleNamespace(dispose=AsyncMock())
+        resolved_root = await asyncio.to_thread(lambda: _root.resolve())
+        for value, expected in (("", 0), ("1", 1), ("false", 0)):
+            calls.clear()
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "MEMORA_AUTO_SYNC_ENGINE": value,
+                        "BMP_AUTO_SYNC_ENGINE": "",
+                    },
+                ),
+                patch.object(app_module, "DATA_ROOT", resolved_root),
+                patch.object(app_module, "assert_database_current", new=AsyncMock()),
+                patch("memora.api.dependencies.projects", fake_projects),
+                patch("memora.application.indexing.IndexService", FakeIndex),
+                patch(
+                    "memora.application.installations.InstallationService",
+                    FakeInstall,
+                ),
+                patch("memora.application.updates.UpdateService", FakeUpdate),
+                patch("memora.manager.stop_workspace_apis", new=AsyncMock()),
+                patch.object(
+                    app_module.agent_mcp, "manager", return_value=FakeManager()
+                ),
+                patch("memora.infrastructure.db.session.engine", fake_engine),
+            ):
+                async with app_module.lifespan(
+                    SimpleNamespace(state=SimpleNamespace())
+                ):
+                    pass
+            self.assertEqual(len(calls), expected, value)
+
     async def test_missing_project_directory_does_not_block_management_startup(
         self,
     ) -> None:

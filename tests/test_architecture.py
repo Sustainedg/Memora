@@ -17,6 +17,7 @@ MANAGED_SEGMENTS = {
     "memory.db",
     "memora",
     "notes",
+    "pip-cache",
     "project",
     "projects",
     "runtime",

@@ -12,9 +12,34 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from memora import manager
 from memora.application import engine_recovery, engine_switch
+from memora.infrastructure import environment
+from memora.infrastructure.runtime.environments import (
+    environment_status,
+    pinned_engine_version,
+)
 from memora.infrastructure.runtime.packages import InstallError
 
 logger = logging.getLogger(__name__)
+
+_AUTO_SYNC_DEFAULT = False
+
+
+def set_auto_sync_default(enabled: bool) -> None:
+    """Whether a real server start should synchronize the pinned engine."""
+    global _AUTO_SYNC_DEFAULT
+    _AUTO_SYNC_DEFAULT = bool(enabled)
+
+
+def should_auto_sync_engine() -> bool:
+    """Resolve the explicit environment override, then the server default."""
+    raw = environment.get("AUTO_SYNC_ENGINE")
+    if raw is not None and raw.strip():
+        value = raw.strip().lower()
+        if value in {"1", "true", "yes"}:
+            return True
+        if value in {"0", "false", "no"}:
+            return False
+    return _AUTO_SYNC_DEFAULT
 
 
 class Event(BaseModel):
@@ -68,19 +93,30 @@ class InstallationBusy(Exception):
     pass
 
 
+class InstallationNotCancellable(Exception):
+    """The current job is absent or already past the cancelable window."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
 class InstallationService:
     def __init__(
         self,
         root: Path,
         *,
         session_factory: async_sessionmaker[AsyncSession] | None = None,
+        run_preflight: bool = False,
     ) -> None:
         self.root = root
         self._session_factory = session_factory
+        self._run_preflight = run_preflight
         self._path = root / "installation.json"
         self._task: asyncio.Task[None] | None = None
         self.current: Installation | None = None
         self._lock = asyncio.Lock()
+        self._cancel_requested_job_id: str | None = None
 
     def _write(self, job: Installation) -> None:
         tmp = self._path.with_suffix(".tmp")
@@ -249,6 +285,70 @@ class InstallationService:
                     manager.release_install()
             return job.model_copy(deep=True)
 
+    async def cancel(self) -> Installation:
+        """Cancel a running job only while it is still installing its candidate."""
+        async with self._lock:
+            job = self.current
+            if (
+                job is None
+                or job.status != "running"
+                or self._task is None
+                or self._task.done()
+            ):
+                raise InstallationNotCancellable("no_running_job")
+            if (
+                job.stage not in {"queued", "candidate_install"}
+                or job.maintenance
+                or job.pointer_switched
+            ):
+                raise InstallationNotCancellable("not_cancellable_stage")
+            self._cancel_requested_job_id = job.id
+            task = self._task
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        current = self.current
+        if current is None:
+            raise InstallationNotCancellable("no_running_job")
+        return current.model_copy(deep=True)
+
+    async def ensure_pinned_engine(self) -> Installation | None:
+        """Start one background sync when the active engine is behind the pin.
+
+        Never replays interrupted, failed, rolled back or maintenance blocked
+        jobs (ADR-0002), and never overrides a corrupt pointer.
+        """
+        if not should_auto_sync_engine():
+            return None
+        pinned = pinned_engine_version()
+        status = await asyncio.to_thread(environment_status, self.root)
+        if status.get("status") == "invalid_pointer":
+            logger.warning("启动自动同步引擎跳过：活动引擎指针无效")
+            return None
+        current_version = status.get("version")
+        if current_version == pinned:
+            return None
+        current_job = self.current
+        if (
+            (current_job is not None and current_job.status == "running")
+            or (self._task is not None and not self._task.done())
+            or manager.switch_maintenance_active()
+            or (current_job is not None and current_job.maintenance)
+            or (current_job is not None and current_job.status == "maintenance_blocked")
+        ):
+            return None
+        if current_job is not None:
+            if current_job.status == "interrupted":
+                return None
+            if current_job.target == pinned and current_job.status in {
+                "failed",
+                "rolled_back",
+            }:
+                return None
+        action: Literal["install", "upgrade"] = (
+            "upgrade" if current_version else "install"
+        )
+        return await self.start(action, pinned, f"auto-sync:{pinned}:{uuid4().hex}")
+
     async def _finish(self, job: Installation) -> None:
         try:
             await asyncio.to_thread(self._write, job)
@@ -282,6 +382,9 @@ class InstallationService:
         try:
             async with manager.install_execution():
                 with manager.switch_operator():
+                    options: dict[str, object] = {}
+                    if self._run_preflight:
+                        options["run_preflight"] = True
                     await engine_switch.execute_switch(
                         self.root,
                         job,
@@ -289,8 +392,22 @@ class InstallationService:
                         on_stage=on_stage,
                         persist=persist,
                         session_factory=self._session_factory,
+                        **options,
                     )
         except asyncio.CancelledError:
+            if job.id == self._cancel_requested_job_id:
+                job.status = "failed"
+                job.error = "cancelled"
+                job.failed_stage = job.stage
+                job.finished_at = datetime.now(UTC)
+                job.maintenance = False
+                manager.leave_switch_maintenance()
+                if job.candidate_environment_id and not job.pointer_switched:
+                    await self._discard_recorded_candidate(job.candidate_environment_id)
+                    job.candidate_environment_id = None
+                self._cancel_requested_job_id = None
+                await self._finish(job)
+                return
             job.status = "interrupted"
             job.interrupted_stage = job.stage
             job.failed_stage = job.failed_stage or job.stage
@@ -333,6 +450,8 @@ class InstallationService:
             manager.leave_switch_maintenance()
             await self._finish(job)
         finally:
+            if self._cancel_requested_job_id == job.id:
+                self._cancel_requested_job_id = None
             job.finished_at = job.finished_at or datetime.now(UTC)
             if job.status != "maintenance_blocked" and not job.maintenance:
                 manager.leave_switch_maintenance()

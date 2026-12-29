@@ -157,7 +157,15 @@ it("keeps configuration in settings and preserves old bookmarks", () => {
 it("retains only the admin destination when arriving signed out", async () => {
   clear();
   await router.push("/admin/engine");
-  expect(router.currentRoute.value.query.area).toBe("engine");
+  expect(router.currentRoute.value.query.area).toBe("platform");
+});
+
+it("redirects the hidden engine page to the platform overview", async () => {
+  user.value!.is_admin = true;
+  vi.spyOn(client, "api").mockResolvedValue(null);
+  await router.push("/admin/engine");
+  expect(router.currentRoute.value.name).toBe("admin");
+  expect(router.currentRoute.value.path).toBe("/admin");
 });
 
 it("共享引擎下个人维护入口失效，配置仅在后台开放", async () => {
@@ -172,4 +180,13 @@ it("共享引擎下个人维护入口失效，配置仅在后台开放", async (
   user.value!.is_admin = true;
   await router.push("/admin/engine/settings");
   expect(router.currentRoute.value.name).toBe("engineSettings");
+});
+
+it("falls back to the platform overview when the shared engine is disabled", async () => {
+  user.value!.is_admin = true;
+  user.value!.shared_engine = false;
+  await router.push("/admin/engine");
+  await router.push("/admin/engine/settings");
+  expect(router.currentRoute.value.name).toBe("admin");
+  expect(router.currentRoute.value.path).toBe("/admin");
 });

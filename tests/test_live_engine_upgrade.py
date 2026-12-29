@@ -261,6 +261,7 @@ def check_switch_drill(root: Path, mode: str, scenario: str) -> None:
     from memora.application import engine_switch
     from memora.infrastructure.db.session import DATA_ROOT, upgrade_database
     from memora.infrastructure.project_storage import RuntimeEnvironments
+    from memora.infrastructure.runtime import environments
     from memora.infrastructure.runtime.environments import (
         active_environment,
         environment_python,
@@ -279,6 +280,9 @@ def check_switch_drill(root: Path, mode: str, scenario: str) -> None:
     )
     candidate_version = environment_version(candidate_selection.root)
     check.assertTrue(old_version and candidate_version)
+    # The opt-in drill deliberately exercises a cross-version upgrade, so this
+    # isolated subprocess pins the candidate as the platform-supported version.
+    environments.PINNED_ENGINE_VERSION = candidate_version
     check.assertNotEqual(old_version, candidate_version)
 
     # Put both real installations in the disposable data root. The candidate is

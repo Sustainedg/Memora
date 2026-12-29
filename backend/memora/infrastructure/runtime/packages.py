@@ -1,11 +1,13 @@
 """Read isolated package metadata and stream only safe installation events."""
 
 import asyncio
+import contextlib
 import os
 import re
 import shutil
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -15,16 +17,19 @@ import httpx
 from packaging.version import Version
 from pydantic import BaseModel, ValidationError
 
+from memora.infrastructure import environment
 from memora.infrastructure.project_storage import (
     RuntimeEnvironments,
     StoragePathViolation,
 )
 from memora.infrastructure.runtime.environments import (
+    PINNED_ENGINE_VERSION,
     RuntimeSelectionInvalid,
     active_environment,
     environment_python,
     environment_version,
     new_pointer,
+    pinned_engine_version,
     runtime_python,
     sites,
     write_pointer,
@@ -34,6 +39,7 @@ __all__ = [
     "CandidateEnvironment",
     "Catalog",
     "InstallError",
+    "PINNED_ENGINE_VERSION",
     "Progress",
     "environment_python",
     "environment_version",
@@ -42,9 +48,82 @@ __all__ = [
     "installed_version",
     "installation_status",
     "pip_event",
+    "pinned_engine_version",
     "releases",
     "runtime_python",
 ]
+
+#: Stop an install only after this many seconds without output or written packages.
+DEFAULT_INSTALL_IDLE_TIMEOUT = 300
+#: Absolute safety ceiling for one install command; 0 disables the ceiling.
+DEFAULT_INSTALL_MAX_TIMEOUT = 7200
+#: Creating an empty virtual environment is a bounded local step.
+VENV_CREATE_TIMEOUT = 180
+#: How often the write observer checks for newly written distributions.
+WRITE_POLL_INTERVAL = 2.0
+PIP_TIMEOUT_ARGS = ("--timeout", "60", "--retries", "5")
+
+
+def _int_environment(name: str, default: int, *, minimum: int = 0) -> int:
+    raw = environment.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return default
+    return max(minimum, value)
+
+
+def install_idle_timeout() -> int:
+    """Seconds without progress before an install is treated as stalled."""
+    return _int_environment(
+        "ENGINE_INSTALL_IDLE_TIMEOUT", DEFAULT_INSTALL_IDLE_TIMEOUT, minimum=30
+    )
+
+
+def install_max_timeout() -> int:
+    """Absolute install ceiling in seconds; zero means idle-only."""
+    return _int_environment(
+        "ENGINE_INSTALL_TIMEOUT", DEFAULT_INSTALL_MAX_TIMEOUT, minimum=0
+    )
+
+
+def _child_environment(overrides: dict[str, str] | None) -> dict[str, str]:
+    child = {
+        **os.environ,
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUNBUFFERED": "1",
+    }
+    if overrides:
+        child.update(overrides)
+    return child
+
+
+def _pip_environment(layout: RuntimeEnvironments) -> dict[str, str]:
+    """Per-command pip environment; never mutates the platform process."""
+    overrides: dict[str, str] = {}
+    if not os.environ.get("PIP_CACHE_DIR"):
+        try:
+            overrides["PIP_CACHE_DIR"] = str(layout.ensure_pip_cache_dir())
+        except (StoragePathViolation, OSError) as error:
+            raise InstallError("environment_failed") from error
+    if not os.environ.get("PIP_INDEX_URL"):
+        index = environment.get("ENGINE_PIP_INDEX_URL")
+        if index and index.strip():
+            overrides["PIP_INDEX_URL"] = index.strip()
+    proxy = environment.get("UPDATE_PROXY")
+    if (
+        proxy
+        and proxy.strip()
+        and not any(
+            os.environ.get(name)
+            for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+        )
+    ):
+        overrides["HTTPS_PROXY"] = proxy.strip()
+        overrides["HTTP_PROXY"] = proxy.strip()
+    return overrides
 
 
 class Progress(Protocol):
@@ -105,22 +184,21 @@ async def releases() -> list[str]:
 async def installation_status(
     data_root: Path, *, local_only: bool = False
 ) -> dict[str, object]:
+    """Administrator catalog in pinned mode; never reaches out to PyPI."""
+    del local_only
     selection_error: str | None = None
     try:
         current = await installed_version(data_root)
     except RuntimeSelectionInvalid:
         current = None
         selection_error = "invalid_runtime_pointer"
-    options = [] if local_only else await releases()
-    latest = options[0] if options else None
+    pinned = pinned_engine_version()
     return Catalog(
         installed=bool(current),
         version=current,
-        latest_version=latest,
-        versions=options,
-        update_available=bool(
-            current and latest and Version(latest) > Version(current)
-        ),
+        latest_version=pinned,
+        versions=[pinned],
+        update_available=bool(current and current != pinned),
         selection_error=selection_error,
     ).model_dump()
 
@@ -167,70 +245,138 @@ def _written(env: Path, planned: set[str], started: int) -> int:
 
 
 async def _observe_writes(
-    env: Path, planned: set[str], started: int, progress: Progress
+    env: Path,
+    planned: set[str],
+    started: int,
+    progress: Progress,
+    touch: Callable[[], None],
 ) -> None:
     last = 0
     while True:
-        await asyncio.sleep(2)
+        await asyncio.sleep(WRITE_POLL_INTERVAL)
         count = await asyncio.to_thread(_written, env, planned, started)
         if count > last:
+            touch()
             progress("installing", "", count, len(planned))
             last = count
 
 
-async def _run(command: list[str], progress: Progress, timeout_seconds: int) -> None:
+async def _run(
+    command: list[str],
+    progress: Progress,
+    *,
+    idle_timeout: int,
+    max_timeout: int | None = None,
+    env_overrides: dict[str, str] | None = None,
+) -> None:
     started = time.time_ns()
     observer: asyncio.Task[None] | None = None
     process = await asyncio.create_subprocess_exec(
         *command,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
-        env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"},
+        env=_child_environment(env_overrides),
     )
     assert process.stdout is not None
+    loop = asyncio.get_running_loop()
+    started_at = last_activity = loop.time()
     code = "process_failed"
+
+    def touch() -> None:
+        nonlocal last_activity
+        last_activity = loop.time()
+
+    def remaining_total() -> float | None:
+        if not max_timeout or max_timeout <= 0:
+            return None
+        return max_timeout - (loop.time() - started_at)
+
+    def check_limits() -> None:
+        total_left = remaining_total()
+        if total_left is not None and total_left <= 0:
+            raise InstallError("timeout")
+        if loop.time() - last_activity >= idle_timeout:
+            raise InstallError("idle_timeout")
+
+    async def wait_for_exit() -> int:
+        while True:
+            if process.returncode is not None:
+                return process.returncode
+            check_limits()
+            total_left = remaining_total()
+            idle_left = idle_timeout - (loop.time() - last_activity)
+            window = 15.0
+            if idle_left > 0:
+                window = min(window, idle_left)
+            if total_left is not None and total_left > 0:
+                window = min(window, total_left)
+            try:
+                return await asyncio.wait_for(process.wait(), timeout=max(0.01, window))
+            except TimeoutError:
+                continue
+
     try:
-        async with asyncio.timeout(timeout_seconds):
-            buffer = b""
-            while chunk := await process.stdout.read(8192):
-                lines = (buffer + chunk).split(b"\n")
-                buffer = lines.pop()[-8192:]
-                for raw in lines:
-                    line = raw.decode("utf-8", errors="replace").strip()
-                    event = pip_event(line)
-                    if event and event[0] == "installing" and observer is None:
-                        planned = {
-                            _name(name)
-                            for name in line.partition(":")[2].split(",")
-                            if name.strip()
-                        }
-                        progress("installing", "", 0, len(planned))
-                        observer = asyncio.create_task(
-                            _observe_writes(
-                                Path(command[0]).parent.parent,
-                                planned,
-                                started,
-                                progress,
-                            )
+        buffer = b""
+        stream = process.stdout
+        while True:
+            check_limits()
+            total_left = remaining_total()
+            idle_left = idle_timeout - (loop.time() - last_activity)
+            window = 15.0
+            if idle_left > 0:
+                window = min(window, idle_left)
+            if total_left is not None and total_left > 0:
+                window = min(window, total_left)
+            try:
+                chunk = await asyncio.wait_for(
+                    stream.read(8192), timeout=max(0.01, window)
+                )
+            except TimeoutError:
+                continue
+            if not chunk:
+                break
+            touch()
+            lines = (buffer + chunk).split(b"\n")
+            buffer = lines.pop()[-8192:]
+            for raw in lines:
+                line = raw.decode("utf-8", errors="replace").strip()
+                event = pip_event(line)
+                if event and event[0] == "installing" and observer is None:
+                    planned = {
+                        _name(name)
+                        for name in line.partition(":")[2].split(",")
+                        if name.strip()
+                    }
+                    progress("installing", "", 0, len(planned))
+                    observer = asyncio.create_task(
+                        _observe_writes(
+                            Path(command[0]).parent.parent,
+                            planned,
+                            started,
+                            progress,
+                            touch,
                         )
-                    elif event and observer is None:
-                        progress(*event)
-                    if "No space left" in line or "WinError 112" in line:
-                        code = "disk"
-                    elif "Permission denied" in line or "WinError 5" in line:
-                        code = "permission"
-                    elif "No matching distribution" in line:
-                        code = "incompatible"
-                    elif "ConnectionError" in line or "TimeoutError" in line:
-                        code = "network"
-            if await process.wait():
-                raise InstallError(code)
+                    )
+                elif event and observer is None:
+                    progress(*event)
+                if "No space left" in line or "WinError 112" in line:
+                    code = "disk"
+                elif "Permission denied" in line or "WinError 5" in line:
+                    code = "permission"
+                elif "No matching distribution" in line:
+                    code = "incompatible"
+                elif "ConnectionError" in line or "TimeoutError" in line:
+                    code = "network"
+        if await wait_for_exit():
+            raise InstallError(code)
     finally:
         if observer is not None:
             observer.cancel()
             await asyncio.gather(observer, return_exceptions=True)
         if process.returncode is None:
-            process.kill()
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+        with contextlib.suppress(BaseException):
             await process.wait()
 
 
@@ -242,9 +388,18 @@ async def install_package(root: Path, version: str, progress: Progress) -> str:
         # environment: that would silently change which interpreter runs.
         raise InstallError("runtime_selection_invalid") from error
     python = selection.python
+    layout = RuntimeEnvironments.for_root(root)
     progress("environment", "")
     if not python.is_file():
-        await _run([sys.executable, "-m", "venv", str(selection.root)], progress, 120)
+        await _run(
+            [sys.executable, "-m", "venv", str(selection.root)],
+            progress,
+            idle_timeout=VENV_CREATE_TIMEOUT,
+            max_timeout=VENV_CREATE_TIMEOUT,
+        )
+    pip_env = _pip_environment(layout)
+    idle_timeout = install_idle_timeout()
+    max_timeout = install_max_timeout() or None
     progress("resolving", "basic-memory")
     await _run(
         [
@@ -256,17 +411,20 @@ async def install_package(root: Path, version: str, progress: Progress) -> str:
             "--disable-pip-version-check",
             "--progress-bar",
             "off",
+            *PIP_TIMEOUT_ARGS,
             "--upgrade",
             f"basic-memory=={version}",
         ],
         progress,
-        900,
+        idle_timeout=idle_timeout,
+        max_timeout=max_timeout,
+        env_overrides=pip_env,
     )
     progress("verifying", "")
     installed = await asyncio.to_thread(environment_version, selection.root)
     if installed != version:
         raise InstallError("verification_failed")
-    if not selection.legacy:
+    if not selection.legacy and not selection.bundled and selection.environment_id:
         # Upgrading the active environment in place keeps the pointer and the
         # installed package consistent; nothing else is switched by this path.
         await asyncio.to_thread(
@@ -307,10 +465,18 @@ async def install_candidate(
     try:
         progress("environment", "")
         attempted = True
-        await _run([sys.executable, "-m", "venv", str(env_root)], progress, 120)
+        await _run(
+            [sys.executable, "-m", "venv", str(env_root)],
+            progress,
+            idle_timeout=VENV_CREATE_TIMEOUT,
+            max_timeout=VENV_CREATE_TIMEOUT,
+        )
         python = environment_python(env_root)
         if not python.is_file():
             raise InstallError("environment_failed")
+        pip_env = _pip_environment(layout)
+        idle_timeout = install_idle_timeout()
+        max_timeout = install_max_timeout() or None
         progress("resolving", "basic-memory")
         await _run(
             [
@@ -322,10 +488,13 @@ async def install_candidate(
                 "--disable-pip-version-check",
                 "--progress-bar",
                 "off",
+                *PIP_TIMEOUT_ARGS,
                 f"basic-memory=={version}",
             ],
             progress,
-            900,
+            idle_timeout=idle_timeout,
+            max_timeout=max_timeout,
+            env_overrides=pip_env,
         )
         progress("verifying", "")
         installed = await asyncio.to_thread(environment_version, env_root)

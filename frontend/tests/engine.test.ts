@@ -16,7 +16,7 @@ import {
   jobSummary,
   stageLabel,
 } from "../src/engineStatus";
-import { installation } from "../src/installation";
+import { installation, pollingError } from "../src/installation";
 import InstallProgress from "../src/InstallProgress.vue";
 
 const mocks = vi.hoisted(() => ({
@@ -41,13 +41,17 @@ vi.mock("../src/api/client", () => ({
   engineCompatibilityUrl: "admin/engine/compatibility",
   installationCatalogUrl: "installation",
   installationJobUrl: "installation/job",
+  installationCancelUrl: "installation/cancel",
   installationLocalUrl: "installation/local",
-  installationSubmitUrl: (action: string, version: string, key?: string) =>
-    "installation/" +
-    action +
-    "?version=" +
-    encodeURIComponent(version) +
-    (key ? "&idempotency_key=" + encodeURIComponent(key) : ""),
+  size: (n: number) => n + " B",
+  installationSubmitUrl: (action: string, version?: string, key?: string) => {
+    const query: string[] = [];
+    if (version) query.push("version=" + encodeURIComponent(version));
+    if (key) query.push("idempotency_key=" + encodeURIComponent(key));
+    return (
+      "installation/" + action + (query.length ? "?" + query.join("&") : "")
+    );
+  },
 }));
 
 vi.mock("../src/state", async () => {
@@ -56,8 +60,11 @@ vi.mock("../src/state", async () => {
   mocks.state.user = user;
   return {
     user,
-    page: vueRef("versions"),
+    page: vueRef("home"),
     toast: mocks.toast,
+    go: vi.fn(),
+    dirty: vueRef(false),
+    current: vueRef(undefined),
   };
 });
 
@@ -103,19 +110,30 @@ const record = (
   ...over,
 });
 
+const environment = (
+  over: Partial<EngineStatus["environment"]> = {},
+): EngineStatus["environment"] => ({
+  status: "legacy",
+  pointer_present: false,
+  pointer_valid: true,
+  legacy: true,
+  bundled: false,
+  environment_id: null,
+  version: "1.0.0",
+  installed: true,
+  warning: null,
+  pinned_version: "1.1.0",
+  sync_required: true,
+  ...over,
+});
+
 const status = (over: Partial<EngineStatus> = {}): EngineStatus => ({
   installed_version: "1.0.0",
+  pinned_version: "1.1.0",
+  sync_required: true,
+  auto_sync_enabled: false,
   selection_error: null,
-  environment: {
-    status: "legacy",
-    pointer_present: false,
-    pointer_valid: true,
-    legacy: true,
-    environment_id: null,
-    version: "1.0.0",
-    installed: true,
-    warning: null,
-  },
+  environment: environment(),
   maintenance: false,
   context,
   candidate_hint: "PyPI 可安装列表不等于已验证列表",
@@ -170,6 +188,7 @@ beforeEach(() => {
       is_admin: true,
     };
   installation.value = null;
+  pollingError.value = false;
   vi.stubGlobal(
     "confirm",
     vi.fn(() => true),
@@ -179,6 +198,7 @@ beforeEach(() => {
 afterEach(() => {
   scope.stop();
   installation.value = null;
+  pollingError.value = false;
   vi.clearAllMocks();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -310,16 +330,18 @@ it("管理员引擎页展示指针损坏告警、兼容记录与未验证口径"
   mocks.api.mockImplementation(async (url: string) => {
     if (url === "admin/engine/status") {
       return status({
-        environment: {
+        environment: environment({
           status: "invalid_pointer",
           pointer_present: true,
           pointer_valid: false,
           legacy: false,
+          bundled: false,
           environment_id: null,
           version: null,
           installed: false,
           warning: "活动引擎指针损坏或指向无效环境，已拒绝启动引擎。",
-        },
+          sync_required: false,
+        }),
         selection_error: "invalid_runtime_pointer",
       });
     }
@@ -435,16 +457,17 @@ it("迟到响应和切换账号不会覆盖引擎页旧状态", async () => {
   firstResolver?.(
     status({
       installed_version: "9.9.9",
-      environment: {
+      environment: environment({
         status: "active",
         pointer_present: true,
         pointer_valid: true,
         legacy: false,
+        bundled: false,
         environment_id: "00000000-0000-0000-0000-000000000000",
         version: "9.9.9",
         installed: true,
         warning: null,
-      },
+      }),
     }),
   );
   await flushPromises();
@@ -472,4 +495,295 @@ it("后台任务失败和维护阻断仍由共享状态展示", () => {
   expect(blocked.find("section.job").classes()).toContain(
     "maintenance_blocked",
   );
+});
+
+const platformData = (
+  memory: Partial<
+    EngineStatus["environment"] & {
+      installed: boolean;
+      version: string | null;
+      latest_version: string | null;
+      versions: string[];
+      update_available: boolean;
+      selection_error: string | null;
+      pinned_version: string;
+      sync_required: boolean;
+      maintenance: boolean;
+      environment: EngineStatus["environment"];
+    }
+  > = {},
+) => {
+  const {
+    installed,
+    version,
+    latest_version,
+    versions,
+    update_available,
+    selection_error,
+    pinned_version,
+    sync_required,
+    maintenance,
+    environment: env,
+    ...environmentOverrides
+  } = memory;
+  const readyEnvironment = environment({
+    status: "bundled",
+    bundled: true,
+    legacy: false,
+    installed: true,
+    version: "1.1.0",
+    pinned_version: "1.1.0",
+    sync_required: false,
+    ...environmentOverrides,
+  });
+  return {
+    users: 2,
+    workspaces: 2,
+    projects: 3,
+    unavailable_projects: 0,
+    notes: 5,
+    storage_bytes: 2048,
+    vectors: { ready: 1, total: 4, available: true },
+    basic_memory: {
+      installed: installed ?? true,
+      version: version ?? "1.1.0",
+      latest_version: latest_version ?? "1.1.0",
+      versions: versions ?? ["1.1.0"],
+      update_available: update_available ?? false,
+      selection_error: selection_error ?? null,
+      pinned_version: pinned_version ?? "1.1.0",
+      sync_required: sync_required ?? false,
+      environment: env ?? readyEnvironment,
+      maintenance: maintenance ?? false,
+    },
+  };
+};
+
+it("平台概览就绪态完全只读，仅展示内置引擎与锁定版本", async () => {
+  const Platform = (await import("../src/admin/Platform.vue")).default;
+  mocks.api.mockImplementation(async (url: string) => {
+    if (url === "admin/overview") return platformData();
+    if (url === "installation/job") return null;
+    throw Error("unexpected " + url);
+  });
+  const wrapper = mount(Platform);
+  await flushPromises();
+  const text = wrapper.text();
+  expect(text).toContain("平台概览");
+  expect(text).toContain("1.1.0");
+  expect(text).toContain("内置引擎");
+  expect(text).toContain("环境来源");
+  expect(text).not.toContain("需同步至平台锁定版本");
+  expect(text).not.toContain("引擎管理");
+  expect(text).not.toContain("立即同步引擎");
+  expect(text).not.toContain("重试同步");
+  expect(wrapper.find("select").exists()).toBe(false);
+  const buttons = wrapper.findAll("button").map((item) => item.text());
+  expect(buttons.join(" ")).not.toContain("同步");
+  expect(buttons.join(" ")).not.toContain("取消");
+  wrapper.unmount();
+});
+
+it("平台概览已就绪时即使残留旧失败任务也不再展示重试同步按钮", async () => {
+  const Platform = (await import("../src/admin/Platform.vue")).default;
+  installation.value = job({
+    status: "failed",
+    stage: "candidate_install",
+    failed_stage: "candidate_install",
+    error: "cancelled",
+  });
+  mocks.api.mockImplementation(async (url: string) => {
+    if (url === "admin/overview") return platformData();
+    if (url === "installation/job") return installation.value;
+    throw Error("unexpected " + url);
+  });
+  const wrapper = mount(Platform);
+  await flushPromises();
+  const buttons = wrapper.findAll("button").map((item) => item.text());
+  expect(buttons.join(" ")).not.toContain("重试同步");
+  expect(buttons.join(" ")).not.toContain("立即同步引擎");
+  wrapper.unmount();
+});
+
+it("平台概览对待同步与失败态提供锁定版本重试按钮且不传版本", async () => {
+  const Platform = (await import("../src/admin/Platform.vue")).default;
+  mocks.api.mockImplementation(async (url: string) => {
+    if (url === "admin/overview")
+      return platformData({
+        version: "1.0.0",
+        installed: true,
+        pinned_version: "1.1.0",
+        sync_required: true,
+        environment: environment({
+          status: "legacy",
+          bundled: false,
+          version: "1.0.0",
+          pinned_version: "1.1.0",
+          sync_required: true,
+        }),
+      });
+    if (url === "installation/job") return installation.value;
+    throw Error("unexpected " + url);
+  });
+  const wrapper = mount(Platform);
+  await flushPromises();
+  installation.value = job({
+    status: "failed",
+    stage: "candidate_install",
+    failed_stage: "candidate_install",
+    error: "network",
+  });
+  await flushPromises();
+  const text = wrapper.text();
+  expect(text).toContain("当前版本");
+  expect(text).toContain("1.0.0");
+  expect(text).toContain("平台锁定版本");
+  expect(text).toContain("需同步至平台锁定版本");
+  expect(text).toContain("重试同步");
+  expect(text).not.toContain("引擎管理");
+  mocks.send.mockResolvedValue(
+    job({ status: "succeeded", stage: "completed", version: "1.1.0" }),
+  );
+  const submit = wrapper.find("button.primary");
+  expect(submit.text()).toContain("重试同步");
+  await submit.trigger("click");
+  await flushPromises();
+  expect(mocks.send).toHaveBeenCalledTimes(1);
+  const call = mocks.send.mock.calls[0];
+  const url = String(call?.[0]);
+  expect(url).toContain("installation/upgrade");
+  expect(url).not.toContain("version=");
+  expect(url).toContain("idempotency_key=");
+  const headers = call?.[3] as Record<string, string>;
+  expect(headers["Idempotency-Key"]).toBeTruthy();
+  wrapper.unmount();
+});
+
+it("平台概览仅在候选安装阶段提供取消，并刷新终态概览", async () => {
+  const Platform = (await import("../src/admin/Platform.vue")).default;
+  let overviewCalls = 0;
+  mocks.api.mockImplementation(async (url: string) => {
+    if (url === "admin/overview") {
+      overviewCalls += 1;
+      return platformData({
+        version: "1.0.0",
+        sync_required: true,
+        environment: environment({
+          status: "legacy",
+          bundled: false,
+          version: "1.0.0",
+          sync_required: true,
+        }),
+      });
+    }
+    if (url === "installation/job") return installation.value;
+    throw Error("unexpected " + url);
+  });
+  const wrapper = mount(Platform);
+  await flushPromises();
+  expect(overviewCalls).toBe(1);
+  installation.value = job({
+    status: "running",
+    stage: "candidate_install",
+    target: "1.1.0",
+    maintenance: false,
+  });
+  await flushPromises();
+  expect(wrapper.text()).toContain("取消");
+  mocks.send.mockResolvedValue(
+    job({
+      status: "failed",
+      stage: "candidate_install",
+      failed_stage: "candidate_install",
+      error: "cancelled",
+    }),
+  );
+  await wrapper
+    .findAll("button")
+    .find((item) => item.text().includes("取消"))
+    ?.trigger("click");
+  await flushPromises();
+  expect(mocks.send).toHaveBeenCalledWith("installation/cancel", "POST");
+  expect(installation.value?.error).toBe("cancelled");
+  expect(mocks.toast).toHaveBeenCalledWith("安装任务已取消，可随时重新同步");
+  await flushPromises();
+  expect(overviewCalls).toBeGreaterThanOrEqual(2);
+  wrapper.unmount();
+
+  const blocked = mount(Platform);
+  await flushPromises();
+  installation.value = job({
+    status: "running",
+    stage: "backup_verification",
+    maintenance: true,
+  });
+  await flushPromises();
+  expect(blocked.text()).toContain("维护窗口");
+  expect(blocked.findAll("button").map((item) => item.text())).not.toContain(
+    "取消",
+  );
+  blocked.unmount();
+});
+
+it("共享引擎设置页保留共享引擎维护入口", async () => {
+  const Settings = (await import("../src/Settings.vue")).default;
+  if (mocks.state.user)
+    mocks.state.user.value = {
+      id: "admin",
+      email: "admin@example.com",
+      is_admin: true,
+      shared_engine: true,
+    };
+  mocks.api.mockImplementation(async (url: string) => {
+    if (url === "admin/engine/setup/config")
+      return {
+        schema: {},
+        overrides: [],
+        editable_settings: {},
+        reranker_api_base: null,
+        reranker_api_key_configured: false,
+      };
+    if (url === "admin/engine/setup/embedding")
+      return {
+        configured: true,
+        provider: "fastembed",
+        model: "bge",
+        key_saved: false,
+      };
+    if (url === "admin/engine/vector-job")
+      return {
+        job: null,
+        vectors: { ready: 0, total: 0, pending: 0, available: true },
+        running: true,
+        sync_pending: false,
+      };
+    throw Error("unexpected " + url);
+  });
+  const wrapper = mount(Settings);
+  await flushPromises();
+  const text = wrapper.text();
+  expect(text).toContain("共享引擎设置");
+  expect(text).toContain("重启共享引擎");
+  expect(text).toContain("全部重建");
+  wrapper.unmount();
+});
+
+it("管理后台侧边栏不再展示引擎管理入口", async () => {
+  const AdminLayout = (await import("../src/admin/AdminLayout.vue")).default;
+  if (mocks.state.user)
+    mocks.state.user.value = {
+      id: "admin",
+      email: "admin@example.com",
+      is_admin: true,
+      shared_engine: true,
+    };
+  const wrapper = mount(AdminLayout, {
+    global: { stubs: { RouterView: true } },
+  });
+  const text = wrapper.text();
+  expect(text).toContain("平台概览");
+  expect(text).toContain("共享引擎设置");
+  expect(text).toContain("平台升级");
+  expect(text).not.toContain("引擎管理");
+  wrapper.unmount();
 });

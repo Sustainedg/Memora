@@ -26,7 +26,7 @@ const dimensions = ref<number | undefined>(undefined);
 const rerank = ref(false);
 const warning = ref("");
 const { state, busy, error, submit } = useInitialization(() =>
-  location.replace("/admin/engine"),
+  location.replace("/admin"),
 );
 const heading = computed(
   () => ["创建管理员账号", "选择数据存储方式", "设置知识检索"][step.value],
@@ -287,8 +287,8 @@ function next() {
               <p>
                 确认后将在
                 {{ database === "sqlite" ? "SQLite" : "PostgreSQL" }}
-                创建平台并设置管理员 {{ email }}。登录后请在「引擎管理」安装
-                Basic Memory。
+                创建平台并设置管理员 {{ email }}。登录后系统会自动准备 Basic
+                Memory 引擎，可在「平台概览」查看进度。
               </p>
             </template>
           </div>

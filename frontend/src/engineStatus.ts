@@ -60,7 +60,11 @@ export const failureLabels: Record<string, string> = {
   permission: "无法写入引擎目录，请检查权限或文件占用。",
   incompatible: "当前 Python 环境或软件源找不到兼容的包。",
   network: "下载依赖时网络连接失败。",
-  timeout: "任务超时，请检查网络后重试。",
+  timeout: "安装总耗时超出上限，请检查网络或配置 PyPI 镜像源后重试。",
+  idle_timeout:
+    "下载或安装长时间无进展已自动中止，请检查网络或配置 PyPI 镜像源后重试。",
+  cancelled: "安装任务已手动取消，可随时重新提交。",
+  version_locked: "引擎版本由当前平台版本锁定，不支持手动切换到其他版本。",
   index_offline: "无法获取发布列表，请稍后重试。",
   invalid_version: "目标版本不可用，请重新检查更新。",
   verification_failed: "安装完成后的版本校验失败。",
@@ -98,6 +102,7 @@ export function jobSummary(job: EngineJob | null): string {
   if (job.status === "rolled_back") return "业务复验失败，已自动恢复";
   if (job.status === "maintenance_blocked") return "维护阻断";
   if (job.status === "interrupted") return "任务已中断";
+  if (job.error === "cancelled") return "任务已取消";
   return "切换失败";
 }
 
@@ -205,6 +210,7 @@ export function candidateLabel(
 
 export function environmentStatusLabel(status: string): string {
   if (status === "active") return "活动指针有效";
+  if (status === "bundled") return "内置引擎已就绪";
   if (status === "legacy") return "兼容环境（未设置指针）";
   if (status === "missing") return "未安装引擎";
   if (status === "invalid_pointer") return "指针损坏";

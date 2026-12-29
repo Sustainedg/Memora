@@ -302,6 +302,10 @@ class RuntimeEnvironments:
         return self.data_root / RUNTIME_COMPATIBILITY_FILE
 
     @property
+    def pip_cache_dir(self) -> Path:
+        return self.data_root / "pip-cache"
+
+    @property
     def users_directory(self) -> Path:
         return self.data_root / "users"
 
@@ -347,6 +351,11 @@ class RuntimeEnvironments:
             raise StoragePathViolation("数据根目录无效")
         _ensure_directory(self.environments_root, self.data_root)
         return self.environments_root
+
+    def ensure_pip_cache_dir(self) -> Path:
+        if not self.data_root.is_dir() or _is_link(self.data_root):
+            raise StoragePathViolation("数据根目录无效")
+        return _ensure_directory(self.pip_cache_dir, self.data_root)
 
 
 @dataclass(frozen=True)

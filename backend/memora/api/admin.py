@@ -17,7 +17,9 @@ from memora.application.indexing import IndexBusy, IndexJob
 from memora.application.installations import (
     Installation,
     InstallationBusy,
+    InstallationNotCancellable,
     InstallationService,
+    should_auto_sync_engine,
 )
 from memora.application.projects import ProjectNotFound
 from memora.auth import administrator
@@ -25,7 +27,10 @@ from memora.domain.engine import VectorStats
 from memora.infrastructure.db.models import Project, User, Workspace
 from memora.infrastructure.db.session import DATA_ROOT, sessions
 from memora.infrastructure.notes.local_views import local_summary_async
-from memora.infrastructure.runtime.environments import environment_status
+from memora.infrastructure.runtime.environments import (
+    environment_status,
+    pinned_engine_version,
+)
 from memora.infrastructure.runtime.layout import (
     SharedEngine,
     shared_engine,
@@ -118,6 +123,15 @@ async def platform_overview(
     raw_summaries = await asyncio.gather(*(counts(*item) for item in scoped_projects))
     summaries = [summary for summary in raw_summaries if summary is not None]
     installation = await installation_status(DATA_ROOT, local_only=True)
+    environment = await asyncio.to_thread(environment_status, DATA_ROOT)
+    pinned = pinned_engine_version()
+    installation = {
+        **installation,
+        "pinned_version": pinned,
+        "sync_required": bool(environment.get("sync_required")),
+        "environment": environment,
+        "maintenance": project_service.engine.runtime.is_switch_maintenance_active(),
+    }
 
     vector_counts = {"total": 0, "ready": 0, "pending": 0}
     unknown = len(summaries) != len(projects)
@@ -154,6 +168,19 @@ async def platform_overview(
     }
 
 
+@router.post("/installation/cancel")
+async def cancel_installation(
+    response: Response,
+    service: InstallationService = Depends(_service),
+    _: User = Depends(administrator),
+) -> Installation:
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return await service.cancel()
+    except InstallationNotCancellable as error:
+        raise HTTPException(409, "Installation cannot be cancelled") from error
+
+
 @router.post("/installation/{action}", status_code=202)
 async def start_installation(
     action: Literal["install", "upgrade"],
@@ -178,8 +205,11 @@ async def start_installation(
     ),
 ) -> Installation:
     idempotency_key = idempotency_header or idempotency_query or request_id
+    pinned = pinned_engine_version()
+    if version is not None and version != pinned:
+        raise HTTPException(422, "引擎版本由平台锁定，仅支持同步当前受支持版本。")
     try:
-        return await service.start(action, version, idempotency_key)
+        return await service.start(action, pinned, idempotency_key)
     except InstallationBusy as error:
         raise HTTPException(409, "Installation already in progress") from error
     except OSError as error:
@@ -256,6 +286,7 @@ async def engine_status(
     response.headers["Cache-Control"] = "no-store"
     local = await installation_status(DATA_ROOT, local_only=True)
     environment = await asyncio.to_thread(environment_status, DATA_ROOT)
+    pinned = pinned_engine_version()
     try:
         context = await asyncio.to_thread(
             EnginePreflightService(DATA_ROOT).compatibility_context
@@ -271,6 +302,9 @@ async def engine_status(
     capabilities = project_service.engine.capabilities
     return {
         "installed_version": local.get("version"),
+        "pinned_version": pinned,
+        "sync_required": bool(environment.get("sync_required")),
+        "auto_sync_enabled": should_auto_sync_engine(),
         "selection_error": local.get("selection_error"),
         "environment": environment,
         "maintenance": project_service.engine.runtime.is_switch_maintenance_active(),

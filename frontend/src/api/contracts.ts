@@ -150,14 +150,22 @@ export type EngineCompatibility = {
 
 export type EngineEnvironmentStatus = {
   status:
-    "active" | "legacy" | "missing" | "invalid_pointer" | "invalid_environment";
+    | "active"
+    | "bundled"
+    | "legacy"
+    | "missing"
+    | "invalid_pointer"
+    | "invalid_environment";
   pointer_present: boolean;
   pointer_valid: boolean;
   legacy: boolean;
+  bundled: boolean;
   environment_id: string | null;
   version: string | null;
   installed: boolean;
   warning: string | null;
+  pinned_version: string;
+  sync_required: boolean;
 };
 
 export type EngineContext = {
@@ -170,6 +178,9 @@ export type EngineContext = {
 
 export type EngineStatus = {
   installed_version: string | null;
+  pinned_version: string;
+  sync_required: boolean;
+  auto_sync_enabled: boolean;
   selection_error: string | null;
   environment: EngineEnvironmentStatus;
   maintenance: boolean;

@@ -99,8 +99,7 @@ export const router = createRouter({
         },
         {
           path: "engine",
-          name: "versions",
-          component: () => import("./admin/Engine.vue"),
+          redirect: "/admin",
         },
         {
           path: "update",
@@ -130,7 +129,6 @@ export type Page =
   | "sync"
   | "admin"
   | "engineSettings"
-  | "versions"
   | "updates";
 export function destination(name: Page, id?: string, path?: string) {
   const scoped = ["notes", "graph"].includes(name);

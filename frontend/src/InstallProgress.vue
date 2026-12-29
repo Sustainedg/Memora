@@ -101,7 +101,11 @@ const latestStage = computed(() => {
       <template v-if="job.failed_stage"
         >失败阶段：{{ stageLabel(job.failed_stage) }}。</template
       >
-      排除问题后可重新提交。
+      {{
+        job.error === "cancelled"
+          ? "可随时重新提交。"
+          : "排除问题后可重新提交。"
+      }}
     </p>
     <p v-if="job.status === 'rolled_back'" role="status">
       业务复验未通过，已停止新引擎并按恢复点自动恢复旧版本、配置、数据库和项目文件。

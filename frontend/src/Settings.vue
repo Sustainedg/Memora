@@ -4,6 +4,7 @@ import { Save, RotateCcw, Plug, Search } from "@lucide/vue";
 import type { WorkspaceSettings, EmbeddingSettings } from "./api/contracts";
 import { api, send } from "./api/client";
 import { dirty, toast, go, user } from "./state";
+import SharedMaintenance from "./admin/SharedMaintenance.vue";
 const account = user.value?.id;
 const shared = user.value?.shared_engine;
 const setup = shared ? "admin/engine/setup/" : "setup/";
@@ -169,7 +170,7 @@ async function submit(test = false) {
     if (changed) {
       dirty.value = false;
       toast("已提交验证，验证通过后保存设置并重建索引");
-      await go(shared ? "versions" : "sync");
+      await go(shared ? "engineSettings" : "sync");
     } else {
       await load();
       if (alive)
@@ -204,6 +205,7 @@ function reset() {
     配置适用于{{ shared ? "全平台所有工作区的" : "工作区内的" }} Basic Memory
     引擎，部分修改需重启引擎生效。平台本地编辑器独立运行。
   </p>
+  <SharedMaintenance v-if="shared && user?.is_admin" />
   <div class="alert" v-if="error">
     {{ error }}<button v-if="!config" @click="load">重试</button>
   </div>

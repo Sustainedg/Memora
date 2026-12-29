@@ -20,6 +20,13 @@ from memora.api.projects import router as projects_router
 from memora.api.settings import router as settings_router
 from memora.api.updates import router as updates_router
 from memora.api.workspace import router as workspace_router
+from memora.application.installations import (
+    InstallationBusy,
+    should_auto_sync_engine,
+)
+from memora.application.installations import (
+    set_auto_sync_default as set_auto_sync_default,
+)
 from memora.infrastructure.db.session import (
     DATA_ROOT,
     assert_database_current,
@@ -72,6 +79,11 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     application.state.installations = installs
     application.state.updates = updates
     application.state.indexing = IndexService(DATA_ROOT, projects)
+    if should_auto_sync_engine():
+        try:
+            await installs.ensure_pinned_engine()
+        except (InstallationBusy, OSError) as error:
+            logger.warning("启动自动同步引擎跳过：%s", type(error).__name__)
     try:
         application.state.agent_mcp = agent_mcp.manager()
         async with application.state.agent_mcp.run():
@@ -115,7 +127,7 @@ for router in (
 
 @app.get("/initialize", include_in_schema=False)
 async def setup_complete() -> RedirectResponse:
-    return RedirectResponse("/admin/engine", headers={"Cache-Control": "no-store"})
+    return RedirectResponse("/admin", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/bootstrap")

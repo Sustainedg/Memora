@@ -29,11 +29,7 @@ async function login() {
     await identify();
     const area = router.currentRoute.value.query.area;
     await router.replace(
-      area === "engine"
-        ? "/admin/engine"
-        : area === "platform"
-          ? "/admin"
-          : "/app",
+      area === "engine" || area === "platform" ? "/admin" : "/app",
     );
   } catch (e) {
     err.value = (e as Error).message;

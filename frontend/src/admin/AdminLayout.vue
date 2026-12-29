@@ -3,7 +3,6 @@ import { ref } from "vue";
 import {
   SlidersHorizontal,
   ShieldCheck,
-  Boxes,
   LayoutDashboard,
   ArrowLeft,
   LogOut,
@@ -22,12 +21,6 @@ const mobile = ref(false);
         <small>平台管理</small>
         <button :class="{ active: page === 'admin' }" @click="go('admin')">
           <LayoutDashboard />平台概览
-        </button>
-        <button
-          :class="{ active: page === 'versions' }"
-          @click="go('versions')"
-        >
-          <Boxes />引擎管理
         </button>
         <button
           v-if="user.shared_engine"

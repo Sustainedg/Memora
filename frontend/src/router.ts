@@ -23,7 +23,7 @@ router.beforeEach(async (to) => {
     if (to.meta.admin)
       return {
         name: "login",
-        query: { area: to.name === "versions" ? "engine" : "platform" },
+        query: { area: "platform" },
       };
     return to.name === "login" || "/login";
   }
@@ -35,7 +35,7 @@ router.beforeEach(async (to) => {
   )
     return { name: "profile" };
   if (!user.value.shared_engine && to.name === "engineSettings")
-    return { name: "versions" };
+    return { name: "admin" };
   if (to.name === "notes" && to.hash) {
     const path = to.hash.slice(6);
     if (

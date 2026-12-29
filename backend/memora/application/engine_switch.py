@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import os
 import re
 from pathlib import Path
 from typing import Protocol
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -27,7 +29,10 @@ from memora.infrastructure.runtime.environments import (
     RuntimeSelection,
     RuntimeSelectionInvalid,
     active_environment,
+    bundled_environment,
     environment_version,
+    new_bundled_pointer,
+    pinned_engine_version,
 )
 from memora.infrastructure.runtime.packages import CandidateEnvironment, InstallError
 
@@ -45,7 +50,7 @@ TERMINAL_STAGES = ("completed", "rolled_back", "maintenance_blocked", "interrupt
 RECOVERY_GUIDANCE = (
     "切换失败且无法完整恢复原引擎状态，平台已进入维护阻断。"
     "请暂停同步和写入，不要删除引擎目录、数据库或恢复点；"
-    "按最近的服务器备份恢复数据后重启平台，并在引擎管理页确认运行版本。"
+    "按最近的服务器备份恢复数据后重启平台，并在平台概览页确认运行版本。"
 )
 
 
@@ -111,6 +116,72 @@ def _selection_version(selection: RuntimeSelection) -> str | None:
     return None
 
 
+def _storage_has_engine_data(storage: UserStorage | SharedEngineStorage) -> bool:
+    """Return True when a local engine SQLite database already exists."""
+    try:
+        return bool(storage.database.exists())
+    except OSError:
+        return True
+
+
+async def _verify_import(python: Path) -> None:
+    """Fast check that the selected interpreter really imports Basic Memory."""
+    process = await asyncio.create_subprocess_exec(
+        str(python),
+        "-c",
+        "import basic_memory",
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        async with asyncio.timeout(30):
+            code = await process.wait()
+    except TimeoutError as error:
+        raise EngineSwitchError("preflight_unverified") from error
+    finally:
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            await asyncio.gather(process.wait(), return_exceptions=True)
+    if code != 0:
+        raise EngineSwitchError("preflight_unverified")
+
+
+def _pointer_snapshot(root: Path) -> tuple[bool, bytes | None]:
+    pointer = RuntimeEnvironments.for_root(root).pointer_file
+    if not pointer.exists() and not pointer.is_symlink():
+        return False, None
+    if pointer.is_symlink() or not pointer.is_file():
+        raise EngineSwitchError("runtime_selection_invalid")
+    return True, pointer.read_bytes()
+
+
+def _restore_pointer_snapshot(root: Path, present: bool, payload: bytes | None) -> None:
+    pointer = RuntimeEnvironments.for_root(root).pointer_file
+    if not present:
+        if pointer.exists():
+            if pointer.is_symlink() or not pointer.is_file():
+                raise EngineSwitchError("runtime_restore_invalid")
+            pointer.unlink()
+        return
+    if (
+        payload is None
+        or pointer.exists()
+        and (pointer.is_symlink() or not pointer.is_file())
+    ):
+        raise EngineSwitchError("runtime_restore_invalid")
+    temporary = pointer.with_name(f"{pointer.name}.{uuid4().hex}.restore.tmp")
+    try:
+        temporary.write_bytes(payload)
+        if os.name != "nt":
+            temporary.chmod(0o600)
+        temporary.replace(pointer)
+        if os.name != "nt":
+            pointer.chmod(0o600)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def _validate_candidate(
     root: Path, candidate: CandidateEnvironment, expected_version: str
 ) -> None:
@@ -155,19 +226,21 @@ async def verify_business_runtime(
     root: Path,
     storages: list[UserStorage | SharedEngineStorage],
     *,
-    environment_id: str,
+    environment_id: str | None,
     version: str,
+    bundled: bool = False,
 ) -> dict[str, object]:
     """Prove the activated candidate serves the real configurations and registry."""
     try:
         selection = await asyncio.to_thread(active_environment, root)
     except RuntimeSelectionInvalid as error:
         raise EngineSwitchError("business_verification_failed") from error
-    if (
-        selection.legacy
-        or selection.environment_id != environment_id
-        or selection.version != version
-    ):
+    if selection.legacy or selection.version != version:
+        raise EngineSwitchError("business_verification_failed")
+    if bundled:
+        if not selection.bundled:
+            raise EngineSwitchError("business_verification_failed")
+    elif selection.bundled or selection.environment_id != environment_id:
         raise EngineSwitchError("business_verification_failed")
     for storage in storages:
         runtime = await manager.ensure_api_server(storage, root)
@@ -196,6 +269,7 @@ async def verify_restored_runtime(
     version = await asyncio.to_thread(_selection_version, selection)
     if (
         selection.legacy != source.legacy
+        or selection.bundled != source.bundled
         or selection.environment_id != source.environment_id
         or version != source.version
         or (source.python_present and not selection.python.is_file())
@@ -238,15 +312,12 @@ def _storage_map(
 
 async def _resolve_target(root: Path, job: SwitchableJob) -> str:
     del root
-    if job.target:
-        version = job.target
-    else:
-        options = await packages.releases()
-        if not options:
-            raise EngineSwitchError("index_offline")
-        version = options[0]
+    pinned = pinned_engine_version()
+    version = job.target or pinned
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) or len(version) > 32:
         raise EngineSwitchError("invalid_version")
+    if version != pinned:
+        raise EngineSwitchError("version_locked")
     return version
 
 
@@ -258,11 +329,15 @@ async def execute_switch(
     on_stage,
     persist,
     session_factory: async_sessionmaker[AsyncSession] | None = None,
+    run_preflight: bool = False,
 ) -> None:
     """Run candidate install, preflight, backup, switch, verify and rollback."""
     root = await asyncio.to_thread(lambda: Path(root).resolve())
     point: engine_recovery.RecoveryPoint | None = None
     candidate: CandidateEnvironment | None = None
+    using_bundled = False
+    target = ""
+    previous_pointer: tuple[bool, bytes | None] | None = None
     storages: list[UserStorage | SharedEngineStorage] = []
     storages_by_key: dict[str, UserStorage | SharedEngineStorage] = {}
 
@@ -297,89 +372,136 @@ async def execute_switch(
         )
 
         target = await _resolve_target(root, job)
-        candidate = await install_candidate_for_switch(
-            root, version=target, progress=progress
-        )
-        _validate_candidate(root, candidate, target)
-        job.candidate_version = candidate.version
-        job.candidate_environment_id = candidate.environment_id
+        bundled = await asyncio.to_thread(bundled_environment, root)
+        if bundled is not None and bundled.version == target:
+            using_bundled = True
+            candidate = None
+            job.candidate_version = target
+            job.candidate_environment_id = None
+        else:
+            candidate = await install_candidate_for_switch(
+                root, version=target, progress=progress
+            )
+            _validate_candidate(root, candidate, target)
+            job.candidate_version = candidate.version
+            job.candidate_environment_id = candidate.environment_id
         await persist()
 
         await stage("capability_verification")
-        preflight = EnginePreflightService(root)
-        record = await preflight.run_preflight(
-            candidate, upgrade=job.action == "upgrade"
-        )
-        job.compatibility_record_id = record.id
-        if not record.verified or (
-            job.action == "upgrade" and not record.cross_version
-        ):
-            await preflight.discard_candidate(candidate)
-            job.candidate_environment_id = None
-            candidate = None
-            raise EngineSwitchError(
-                "preflight_unverified"
-                if not record.verified
-                else "cross_version_unverified"
+        if run_preflight and not using_bundled:
+            assert candidate is not None
+            preflight = EnginePreflightService(root)
+            record = await preflight.run_preflight(
+                candidate, upgrade=job.action == "upgrade"
             )
-        await persist()
+            job.compatibility_record_id = record.id
+            if not record.verified or (
+                job.action == "upgrade" and not record.cross_version
+            ):
+                await preflight.discard_candidate(candidate)
+                job.candidate_environment_id = None
+                candidate = None
+                raise EngineSwitchError(
+                    "preflight_unverified"
+                    if not record.verified
+                    else "cross_version_unverified"
+                )
+            await persist()
+        else:
+            python = (
+                bundled.python
+                if using_bundled and bundled is not None
+                else candidate.python
+                if candidate is not None
+                else None
+            )
+            if python is None:
+                raise EngineSwitchError("candidate_invalid")
+            try:
+                await _verify_import(python)
+            except EngineSwitchError:
+                await discard_candidate()
+                raise
 
         storages = await engine_recovery.deployment_storages(root, session_factory)
         storages_by_key = _storage_map(storages)
 
-        await stage("backup_verification")
-        manager.enter_switch_maintenance()
-        job.maintenance = True
-        await persist()
-        try:
-            point = await engine_recovery.create_recovery_point(
-                root,
-                job_id=job.id,
-                storages=storages,
-                session_factory=session_factory,
-            )
-            await engine_recovery.verify_recovery_point(point)
-        except engine_recovery.RecoveryUnavailable as error:
-            manager.leave_switch_maintenance()
-            job.maintenance = False
+        needs_recovery_point = job.previous_version is not None or any(
+            _storage_has_engine_data(storage) for storage in storages
+        )
+        if needs_recovery_point:
+            await stage("backup_verification")
+            manager.enter_switch_maintenance()
+            job.maintenance = True
+            await persist()
+            try:
+                point = await engine_recovery.create_recovery_point(
+                    root,
+                    job_id=job.id,
+                    storages=storages,
+                    session_factory=session_factory,
+                )
+                await engine_recovery.verify_recovery_point(point)
+            except engine_recovery.RecoveryUnavailable as error:
+                manager.leave_switch_maintenance()
+                job.maintenance = False
+                job.recovery.status = "not_required"
+                raise EngineSwitchError(
+                    error.code or "recovery_point_unavailable"
+                ) from error
+            job.recovery.status = "verified"
+            job.recovery.evidence = {
+                "storages": len(point.metadata.storages),
+                "projects": sum(1 for item in point.metadata.projects if item.present),
+                "mappings": len(point.metadata.mappings),
+            }
+            await persist()
+        else:
             job.recovery.status = "not_required"
-            raise EngineSwitchError(
-                error.code or "recovery_point_unavailable"
-            ) from error
-        job.recovery.status = "verified"
-        job.recovery.evidence = {
-            "storages": len(point.metadata.storages),
-            "projects": sum(1 for item in point.metadata.projects if item.present),
-            "mappings": len(point.metadata.mappings),
-        }
-        await persist()
+            await persist()
 
         await stage("stop_old_process")
         await manager.stop_workspace_apis()
 
         await stage("switch")
-        await engine_recovery.verify_recovery_point(point)
-        if engine_recovery.pointer_differs_from_recovery(point):
-            raise EngineSwitchError("runtime_changed")
-        await asyncio.to_thread(
-            environments.write_pointer,
-            root,
-            environments.new_pointer(candidate.environment_id, candidate.version),
-        )
+        if point is not None:
+            await engine_recovery.verify_recovery_point(point)
+            if engine_recovery.pointer_differs_from_recovery(point):
+                raise EngineSwitchError("runtime_changed")
+        else:
+            previous_pointer = await asyncio.to_thread(_pointer_snapshot, root)
+        if using_bundled:
+            pointer = new_bundled_pointer(target)
+        else:
+            assert candidate is not None
+            pointer = environments.new_pointer(
+                candidate.environment_id, candidate.version
+            )
+        await asyncio.to_thread(environments.write_pointer, root, pointer)
         job.pointer_switched = True
         await persist()
 
         await stage("business_verification")
-        await verify_business_runtime(
-            root,
-            storages,
-            environment_id=candidate.environment_id,
-            version=candidate.version,
-        )
+        if using_bundled:
+            await verify_business_runtime(
+                root,
+                storages,
+                environment_id=None,
+                version=target,
+                bundled=True,
+            )
+        else:
+            assert candidate is not None
+            await verify_business_runtime(
+                root,
+                storages,
+                environment_id=candidate.environment_id,
+                version=candidate.version,
+            )
         if point is not None:
             await engine_recovery.discard_recovery_point_async(point)
         job.status = "succeeded"
-        job.version = candidate.version
+        job.version = target
         job.stage = "completed"
         job.recovery.status = "not_required"
         job.recovery.guidance = None
@@ -402,10 +524,10 @@ async def execute_switch(
             code,
         )
         pointer_changed = bool(
-            point is not None
-            and (
-                job.pointer_switched
-                or engine_recovery.pointer_differs_from_recovery(point)
+            job.pointer_switched
+            or (
+                point is not None
+                and engine_recovery.pointer_differs_from_recovery(point)
             )
         )
         if point is not None and pointer_changed:
@@ -439,6 +561,40 @@ async def execute_switch(
             except Exception as restore_error:  # noqa: BLE001 - maintenance boundary
                 logger.error(
                     "引擎切换回滚失败 %s（%s）",
+                    job.id,
+                    getattr(restore_error, "code", type(restore_error).__name__),
+                )
+                job.status = "maintenance_blocked"
+                job.stage = "maintenance_blocked"
+                job.recovery.status = "failed"
+                job.recovery.guidance = RECOVERY_GUIDANCE
+                job.maintenance = True
+                manager.enter_switch_maintenance()
+                on_stage("maintenance_blocked")
+                await persist()
+            return
+
+        if pointer_changed and point is None:
+            # First install without an old recovery point: put back the exact
+            # pointer state (usually absent) so a failed switch never leaves a
+            # half-activated candidate behind.
+            try:
+                present, payload = previous_pointer or (False, None)
+                await asyncio.to_thread(
+                    _restore_pointer_snapshot, root, present, payload
+                )
+                await discard_candidate()
+                job.status = "failed"
+                job.stage = failed_stage
+                job.pointer_switched = False
+                job.maintenance = False
+                job.recovery.status = "not_required"
+                manager.leave_switch_maintenance()
+                on_stage(failed_stage)
+                await persist()
+            except Exception as restore_error:  # noqa: BLE001 - maintenance boundary
+                logger.error(
+                    "首次安装指针回退失败 %s（%s）",
                     job.id,
                     getattr(restore_error, "code", type(restore_error).__name__),
                 )

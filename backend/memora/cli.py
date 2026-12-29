@@ -82,6 +82,9 @@ def main(prog: str = "memora") -> None:
 
         asyncio.run(upgrade_database())
         return
+    from memora.application.installations import set_auto_sync_default
+
+    set_auto_sync_default(True)
     uvicorn.run(
         "memora.app:app",
         host=host,

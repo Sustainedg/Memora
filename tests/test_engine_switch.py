@@ -118,7 +118,7 @@ class SwitchBase(unittest.IsolatedAsyncioTestCase):
         shared = patch.object(engine_recovery, "shared_engine", return_value=False)
         shared.start()
         self.addCleanup(shared.stop)
-        self.service = InstallationService(self.root)
+        self.service = InstallationService(self.root, run_preflight=True)
         self.addAsyncCleanup(self.service.close)
 
     def tearDown(self):
@@ -218,6 +218,139 @@ class SwitchBase(unittest.IsolatedAsyncioTestCase):
 
 
 class ControlledSwitchTests(SwitchBase):
+    async def test_bundled_upgrade_rolls_back_to_the_old_pointer_on_failure(self):
+        bundled = self.root.parent / "bundled-upgrade"
+        fake_environment(bundled, "1.1.0")
+        env = dict(os.environ)
+        env.pop("BMP_BUNDLED_ENGINE_DIR", None)
+        env["MEMORA_BUNDLED_ENGINE_DIR"] = str(bundled)
+        service = InstallationService(self.root)
+        self.addAsyncCleanup(service.close)
+        before_note = self.note.read_bytes()
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(
+                engine_switch,
+                "install_candidate_for_switch",
+                new=AsyncMock(side_effect=AssertionError("pip candidate used")),
+            ),
+            patch.object(engine_switch, "_verify_import", new=AsyncMock()),
+            patch.object(
+                engine_switch,
+                "verify_business_runtime",
+                new=AsyncMock(
+                    side_effect=engine_switch.EngineSwitchError(
+                        "business_verification_failed"
+                    )
+                ),
+            ),
+            patch.object(
+                engine_switch,
+                "verify_restored_runtime",
+                new=AsyncMock(return_value={"engines": 0}),
+            ),
+        ):
+            await service.start("upgrade", "1.1.0")
+            await asyncio.wait_for(service._task, 20)
+            result = service.current
+            selection = environments.active_environment(self.root)
+        assert result is not None
+        self.assertEqual(result.status, "rolled_back", result.error)
+        self.assertEqual(result.failed_stage, "business_verification")
+        self.assertFalse(result.pointer_switched)
+        self.assertIsNone(result.candidate_environment_id)
+        self.assertTrue(selection.legacy)
+        self.assertEqual(environments.environment_version(selection.root), "1.0.0")
+        self.assertTrue(self.old_python.is_file())
+        self.assertIsNone(environments.read_pointer(self.root))
+        self.assertEqual(self.note.read_bytes(), before_note)
+        self.assertFalse((self.root / "engine-recovery").exists())
+
+    async def test_default_switch_skips_preflight_and_runs_import_check(self):
+        candidate = self._candidate("1.1.0")
+        service = InstallationService(self.root)
+        self.addAsyncCleanup(service.close)
+        with (
+            patch.object(
+                engine_switch,
+                "install_candidate_for_switch",
+                new=AsyncMock(return_value=candidate),
+            ),
+            patch.object(engine_switch, "_verify_import", new=AsyncMock()) as verified,
+            patch(
+                "memora.application.engine_preflight.EnginePreflightService.preflight_candidate",
+                new=AsyncMock(side_effect=AssertionError("preflight used")),
+            ),
+            patch.object(
+                engine_switch,
+                "verify_business_runtime",
+                new=AsyncMock(return_value={"engines": 1}),
+            ),
+        ):
+            await service.start("upgrade", "1.1.0")
+            await asyncio.wait_for(service._task, 20)
+            result = service.current
+        assert result is not None
+        self.assertEqual(result.status, "succeeded", result.error)
+        verified.assert_awaited_once_with(candidate.python)
+        stages = [event.stage for event in result.events]
+        self.assertIn("backup_verification", stages)
+        self.assertIn("capability_verification", stages)
+        selection = environments.active_environment(self.root)
+        self.assertFalse(selection.legacy)
+        self.assertEqual(selection.environment_id, candidate.environment_id)
+        self.assertEqual(selection.version, "1.1.0")
+
+    async def test_default_switch_keeps_recovery_point_rollback_contract(self):
+        candidate = self._candidate("1.1.0")
+        service = InstallationService(self.root)
+        self.addAsyncCleanup(service.close)
+        with (
+            patch.object(
+                engine_switch,
+                "install_candidate_for_switch",
+                new=AsyncMock(return_value=candidate),
+            ),
+            patch.object(engine_switch, "_verify_import", new=AsyncMock()),
+            patch.object(
+                engine_switch,
+                "verify_business_runtime",
+                new=AsyncMock(
+                    side_effect=engine_switch.EngineSwitchError(
+                        "business_verification_failed"
+                    )
+                ),
+            ),
+            patch.object(
+                engine_switch,
+                "verify_restored_runtime",
+                new=AsyncMock(return_value={"engines": 0}),
+            ),
+        ):
+            await service.start("upgrade", "1.1.0")
+            await asyncio.wait_for(service._task, 20)
+            result = service.current
+        assert result is not None
+        self.assertEqual(result.status, "rolled_back", result.error)
+        self.assertEqual(result.failed_stage, "business_verification")
+        self.assertEqual(result.recovery.status, "restored")
+        self.assertFalse(candidate.root.exists())
+        selection = environments.active_environment(self.root)
+        self.assertTrue(selection.legacy)
+        self.assertTrue(self.old_python.is_file())
+        self.assertIn("原始内容", self.note.read_text(encoding="utf-8"))
+
+    async def test_switch_rejects_a_non_pinned_target_version(self):
+        candidate = self._candidate("1.1.0")
+        with self._run_patches(candidate) as stack:
+            await self.service.start("upgrade", "0.9.0")
+            result = await self._finish(self.service)
+            stack.installer.assert_not_awaited()
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.error, "version_locked")
+        self.assertEqual(result.failed_stage, "candidate_install")
+        self.assertIsNone(environments.read_pointer(self.root))
+
     async def test_target_none_with_same_idempotency_key_is_idempotent(self):
         candidate = self._candidate("1.1.0")
         with (
@@ -226,13 +359,14 @@ class ControlledSwitchTests(SwitchBase):
                 engine_switch.packages,
                 "releases",
                 new=AsyncMock(return_value=["1.1.0"]),
-            ),
+            ) as releases,
         ):
             first = await self.service.start("upgrade", None, "latest-key")
             second = await self.service.start("upgrade", None, "latest-key")
             self.assertEqual(first.id, second.id)
             self.assertIsNone(second.target)
             result = await self._finish(self.service)
+        releases.assert_not_awaited()
         self.assertEqual(result.status, "succeeded", result.error)
         self.assertIsNone(result.target)
         self.assertEqual(result.candidate_version, "1.1.0")
@@ -362,16 +496,16 @@ class ControlledSwitchTests(SwitchBase):
         self.assertIsNone(environments.read_pointer(self.root))
 
     async def test_upgrade_without_cross_version_never_switches(self):
-        candidate = self._candidate("1.0.0")
+        candidate = self._candidate("1.1.0")
         record = _record(
             verified=True,
             upgrade=True,
             cross_version=False,
-            source="1.0.0",
-            target="1.0.0",
+            source="1.1.0",
+            target="1.1.0",
         )
         with self._run_patches(candidate, record=record):
-            await self.service.start("upgrade", "1.0.0")
+            await self.service.start("upgrade", "1.1.0")
             result = await self._finish(self.service)
         self.assertEqual(result.status, "failed")
         self.assertEqual(result.failed_stage, "capability_verification")
@@ -526,6 +660,201 @@ class ControlledSwitchTests(SwitchBase):
         # A new submission is refused while maintenance is blocked.
         with self.assertRaises(InstallationBusy):
             await self.service.start("upgrade", "1.1.0", "another-key")
+
+
+class FreshInstallSwitchTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(folder.cleanup)
+        self.base = Path(folder.name).resolve()
+        self.root = self.base / "data"
+        self.root.mkdir()
+        self.layout = RuntimeEnvironments.for_root(self.root)
+        self.layout.ensure_environments_root()
+        self.bundled = self.base / "bundled-engine"
+        self.saved = (
+            manager._install_requested,
+            manager._platform_update,
+            manager._switch_maintenance,
+            set(manager._index_users),
+            set(manager._maintenance),
+        )
+        manager.leave_switch_maintenance()
+        shared = patch.object(engine_recovery, "shared_engine", return_value=False)
+        shared.start()
+        self.addCleanup(shared.stop)
+
+    def tearDown(self):
+        install, update, maintenance, index_users, locked = self.saved
+        manager._install_requested = install
+        manager._platform_update = update
+        manager._switch_maintenance = maintenance
+        manager._index_users.clear()
+        manager._index_users.update(index_users)
+        manager._maintenance.clear()
+        manager._maintenance.update(locked)
+
+    def _env(self, values: dict[str, str]):
+        env = dict(os.environ)
+        env.pop("MEMORA_BUNDLED_ENGINE_DIR", None)
+        env.pop("BMP_BUNDLED_ENGINE_DIR", None)
+        env.update(values)
+        return patch.dict(os.environ, env, clear=True)
+
+    def _candidate(self, version: str = "1.1.0") -> CandidateEnvironment:
+        environment_id = str(uuid4())
+        root = self.layout.environment_root(environment_id)
+        python = fake_environment(root, version)
+        return CandidateEnvironment(
+            environment_id=environment_id,
+            root=root,
+            python=python,
+            version=version,
+        )
+
+    async def test_first_install_skips_preflight_and_empty_recovery_point(self):
+        candidate = self._candidate()
+        service = InstallationService(self.root)
+        self.addAsyncCleanup(service.close)
+        with (
+            self._env({}),
+            patch.object(
+                engine_switch,
+                "install_candidate_for_switch",
+                new=AsyncMock(return_value=candidate),
+            ),
+            patch.object(engine_switch, "_verify_import", new=AsyncMock()) as verified,
+            patch(
+                "memora.application.engine_preflight.EnginePreflightService.preflight_candidate",
+                new=AsyncMock(side_effect=AssertionError("preflight used")),
+            ),
+        ):
+            await service.start("install", "1.1.0")
+            await asyncio.wait_for(service._task, 20)
+            result = service.current
+        assert result is not None
+        self.assertEqual(result.status, "succeeded", result.error)
+        self.assertEqual(result.previous_version, None)
+        self.assertEqual(result.version, "1.1.0")
+        verified.assert_awaited_once_with(candidate.python)
+        stages = [event.stage for event in result.events]
+        self.assertNotIn("backup_verification", stages)
+        self.assertIn("business_verification", stages)
+        self.assertFalse(result.maintenance)
+        pointer = environments.read_pointer(self.root)
+        assert pointer is not None
+        self.assertEqual(pointer.source, "managed")
+        self.assertEqual(pointer.environment_id, candidate.environment_id)
+        self.assertFalse((self.root / "engine-recovery").exists())
+
+    async def test_first_install_uses_bundled_engine_without_downloading(self):
+        fake_environment(self.bundled, "1.1.0")
+        service = InstallationService(self.root)
+        self.addAsyncCleanup(service.close)
+        with (
+            self._env({"MEMORA_BUNDLED_ENGINE_DIR": str(self.bundled)}),
+            patch.object(
+                engine_switch,
+                "install_candidate_for_switch",
+                new=AsyncMock(side_effect=AssertionError("pip candidate used")),
+            ),
+            patch.object(engine_switch, "_verify_import", new=AsyncMock()) as verified,
+        ):
+            await service.start("install", "1.1.0")
+            await asyncio.wait_for(service._task, 20)
+            result = service.current
+            selection = environments.active_environment(self.root)
+        assert result is not None
+        self.assertEqual(result.status, "succeeded", result.error)
+        verified.assert_awaited_once_with(environments.environment_python(self.bundled))
+        self.assertIsNone(result.candidate_environment_id)
+        pointer = environments.read_pointer(self.root)
+        assert pointer is not None
+        self.assertEqual(pointer.source, "bundled")
+        self.assertIsNone(pointer.environment_id)
+        self.assertTrue(selection.bundled)
+        self.assertEqual(selection.version, "1.1.0")
+
+    async def test_first_install_failure_rolls_back_pointer_and_candidate(self):
+        candidate = self._candidate()
+        service = InstallationService(self.root)
+        self.addAsyncCleanup(service.close)
+        with (
+            self._env({}),
+            patch.object(
+                engine_switch,
+                "install_candidate_for_switch",
+                new=AsyncMock(return_value=candidate),
+            ),
+            patch.object(engine_switch, "_verify_import", new=AsyncMock()),
+            patch.object(
+                engine_switch,
+                "verify_business_runtime",
+                new=AsyncMock(
+                    side_effect=engine_switch.EngineSwitchError(
+                        "business_verification_failed"
+                    )
+                ),
+            ),
+        ):
+            await service.start("install", "1.1.0")
+            await asyncio.wait_for(service._task, 20)
+            result = service.current
+        assert result is not None
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.failed_stage, "business_verification")
+        self.assertFalse(result.pointer_switched)
+        self.assertFalse(result.maintenance)
+        self.assertFalse(candidate.root.exists())
+        self.assertIsNone(environments.read_pointer(self.root))
+        self.assertFalse(self.layout.pointer_file.exists())
+
+    async def test_first_install_after_postgres_wizard_config_succeeds(self):
+        # First-run wizard writes deployment.json + config.json before BM is
+        # ever installed. Because no prior BM runtime or local engine DB exists,
+        # first install must not demand a SQLite recovery point.
+        user_storage = UserStorage.for_owner(self.root, str(uuid4()))
+        ensure_user_layout(user_storage)
+        user_storage.config_file.write_text(
+            json.dumps({"database_backend": "postgres", "projects": {}}),
+            encoding="utf-8",
+        )
+        (self.root / "deployment.json").write_text(
+            json.dumps(
+                {
+                    "secret": "x" * 64,
+                    "database_url": "postgresql+asyncpg://u:p@db:5432/platform",
+                    "admin_id": user_storage.owner_id,
+                }
+            ),
+            encoding="utf-8",
+        )
+        candidate = self._candidate()
+        service = InstallationService(self.root)
+        self.addAsyncCleanup(service.close)
+        with (
+            self._env({}),
+            patch.object(
+                engine_switch,
+                "install_candidate_for_switch",
+                new=AsyncMock(return_value=candidate),
+            ),
+            patch.object(engine_switch, "_verify_import", new=AsyncMock()),
+            patch.object(
+                engine_switch,
+                "verify_business_runtime",
+                new=AsyncMock(return_value={"engines": 1}),
+            ),
+        ):
+            await service.start("install", "1.1.0")
+            await asyncio.wait_for(service._task, 20)
+            result = service.current
+        assert result is not None
+        self.assertEqual(result.status, "succeeded", result.error)
+        self.assertNotIn("backup_verification", [e.stage for e in result.events])
+        pointer = environments.read_pointer(self.root)
+        assert pointer is not None
+        self.assertEqual(pointer.environment_id, candidate.environment_id)
 
 
 class RecoverInterruptedSwitchTests(SwitchBase):

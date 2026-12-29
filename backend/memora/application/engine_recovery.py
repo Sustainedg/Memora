@@ -132,6 +132,7 @@ class SourceSnapshot(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     legacy: bool
+    bundled: bool = False
     environment_id: str | None = None
     version: str | None = None
     python_present: bool
@@ -551,6 +552,7 @@ def _create_sync(
         raise RecoveryUnavailable("runtime_selection_invalid")
     source = SourceSnapshot(
         legacy=selection.legacy,
+        bundled=selection.bundled,
         environment_id=selection.environment_id,
         version=selection.version or source_version,
         python_present=python_present,
@@ -1031,6 +1033,7 @@ def _restore_pointer(point: RecoveryPoint) -> None:
     source = point.metadata.source
     if (
         current.legacy != source.legacy
+        or current.bundled != source.bundled
         or current.environment_id != source.environment_id
         or (current.version or environment_version(current.root)) != source.version
     ):
