@@ -59,7 +59,6 @@ _RUNTIME_NAMES = {
     "workspace_environment",
     "workspace_database_settings",
     "provision_workspace_database",
-    "install_or_upgrade",
     "install_candidate_locked",
     "candidate_reservation",
     "install_execution",

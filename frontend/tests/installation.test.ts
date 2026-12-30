@@ -1,14 +1,10 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as client from "../src/api/client";
 import {
-  cancelling,
-  cancelInstallation,
   installation,
   installing,
   poll,
   pollingError,
-  submitInstall,
-  submitSync,
   type Job,
 } from "../src/installation";
 import { user } from "../src/state";
@@ -39,6 +35,11 @@ const running: Job = {
 
 beforeEach(() => {
   vi.useFakeTimers();
+  vi.stubGlobal("sessionStorage", {
+    getItem: () => null,
+    setItem: vi.fn(),
+    removeItem: vi.fn(),
+  });
   vi.stubGlobal("window", globalThis);
   user.value = { id: "first", email: "first@example.com", is_admin: true };
 });
@@ -84,30 +85,26 @@ it("新一轮查询开始后丢弃迟到的旧响应", async () => {
   expect(installation.value).toBeNull();
 });
 
-it("重复提交后接回已有任务", async () => {
-  vi.spyOn(client, "send").mockRejectedValue(
-    new client.ApiError(409, "conflict"),
-  );
-  vi.spyOn(client, "api").mockResolvedValue(running);
-  await expect(submitInstall("1.0", false)).rejects.toThrow("已有安装任务");
-  expect(installation.value?.id).toBe("job-1");
-});
-
-it("普通账号不会请求后台任务或提交安装", async () => {
+it("普通账号不会请求后台任务，也没有安装写入口", async () => {
   user.value = { id: "other", email: "other@example.com", is_admin: false };
-  const get = vi.spyOn(client, "api"),
-    post = vi.spyOn(client, "send");
+  const get = vi.spyOn(client, "api");
+  const post = vi.spyOn(client, "send");
   await poll();
-  await submitInstall("1.0", false);
   expect(get).not.toHaveBeenCalled();
   expect(post).not.toHaveBeenCalled();
+  const module = await import("../src/installation");
+  expect("submitInstall" in module).toBe(false);
+  expect("submitSync" in module).toBe(false);
+  expect("cancelInstallation" in module).toBe(false);
 });
-it("安装进度断网后继续查询而不重复提交", async () => {
+
+it("安装进度断网后继续只读查询而不重复提交", async () => {
   installation.value = running;
   const get = vi
     .spyOn(client, "api")
     .mockRejectedValueOnce(Error("offline"))
     .mockResolvedValueOnce({ ...running, event_count: 2 });
+  const post = vi.spyOn(client, "send");
   await poll();
   expect(pollingError.value).toBe(true);
   // A network error is neither a task failure nor a success.
@@ -117,27 +114,7 @@ it("安装进度断网后继续查询而不重复提交", async () => {
   expect(installing.value).toBe(true);
   expect(installation.value?.event_count).toBe(2);
   expect(pollingError.value).toBe(false);
-});
-
-it("重复提交带幂等键，网络失败后重试复用同一个键且不会并发提交", async () => {
-  const post = vi
-    .spyOn(client, "send")
-    .mockRejectedValueOnce(new Error("offline"))
-    .mockResolvedValueOnce(running);
-  vi.spyOn(client, "api")
-    .mockResolvedValueOnce(null)
-    .mockResolvedValue(running);
-  await expect(submitInstall("1.1.0", true)).rejects.toThrow("offline");
-  const firstKey = post.mock.calls[0]?.[3] as Record<string, string>;
-  expect(firstKey["Idempotency-Key"]).toBeTruthy();
-  expect(post.mock.calls[0]?.[0]).toContain("idempotency_key=");
-  const first = submitInstall("1.1.0", true);
-  const second = submitInstall("1.1.0", true);
-  await Promise.all([first, second]);
-  expect(post).toHaveBeenCalledTimes(2);
-  const retryKey = post.mock.calls[1]?.[3] as Record<string, string>;
-  expect(retryKey["Idempotency-Key"]).toBe(firstKey["Idempotency-Key"]);
-  expect(installation.value?.id).toBe("job-1");
+  expect(post).not.toHaveBeenCalled();
 });
 
 it("切换账号或退出登录时停止轮询并清空旧状态", async () => {
@@ -164,60 +141,21 @@ it("切换账号或退出登录时停止轮询并清空旧状态", async () => {
   scope.stop();
 });
 
-it("锁定版同步提交不传版本号，网络失败后复用幂等键", async () => {
-  const post = vi
-    .spyOn(client, "send")
-    .mockRejectedValueOnce(new Error("offline"))
-    .mockResolvedValueOnce({ ...running, target: "1.1.0" });
-  vi.spyOn(client, "api").mockResolvedValue(null);
-  await expect(submitSync(true)).rejects.toThrow("offline");
-  const first = post.mock.calls[0];
-  const url = String(first?.[0]);
-  expect(url).toContain("installation/upgrade");
-  expect(url).not.toContain("version=");
-  expect(url).toContain("idempotency_key=");
-  const headers = first?.[3] as Record<string, string>;
-  expect(headers["Idempotency-Key"]).toBeTruthy();
-  await submitSync(true);
-  expect(post).toHaveBeenCalledTimes(2);
-  const retry = post.mock.calls[1];
-  expect(retry?.[0]).toBe(first?.[0]);
-  const retryHeaders = retry?.[3] as Record<string, string>;
-  expect(retryHeaders["Idempotency-Key"]).toBe(headers["Idempotency-Key"]);
-});
-
-it("候选安装阶段取消后保留可重试失败态并释放提交状态", async () => {
-  const cancelled: Job = {
+it("刷新页面后重新获取最近任务状态，不保留旧终态", async () => {
+  installation.value = {
     ...running,
-    status: "failed",
-    error: "cancelled",
-    failed_stage: "candidate_install",
-    finished_at: "2026-12-17T12:00:05Z",
+    status: "succeeded",
+    version: "1.1.0",
+    stage: "completed",
   };
-  const post = vi.spyOn(client, "send").mockResolvedValue(cancelled);
-  const get = vi.spyOn(client, "api").mockResolvedValue(cancelled);
-  installation.value = running;
-  await cancelInstallation();
-  expect(post).toHaveBeenCalledWith("installation/cancel", "POST");
-  expect(installation.value?.status).toBe("failed");
-  expect(installation.value?.error).toBe("cancelled");
-  expect(cancelling.value).toBe(false);
-  expect(get).toHaveBeenCalled();
-});
-
-it("进入切换窗口后取消被拒绝并重新同步服务端状态", async () => {
-  const post = vi
-    .spyOn(client, "send")
-    .mockRejectedValueOnce(new client.ApiError(409, "conflict"));
-  const get = vi
-    .spyOn(client, "api")
-    .mockResolvedValue({ ...running, stage: "backup_verification" });
-  installation.value = { ...running, stage: "backup_verification" };
-  await expect(cancelInstallation()).rejects.toThrow("conflict");
-  expect(post).toHaveBeenCalledTimes(1);
-  expect(get).toHaveBeenCalled();
-  expect(installation.value?.stage).toBe("backup_verification");
-  expect(cancelling.value).toBe(false);
+  const get = vi.spyOn(client, "api").mockResolvedValueOnce(null);
+  await poll();
+  expect(installation.value).toBeNull();
+  expect(installation.value?.id).not.toBe("job-1");
+  expect(get).toHaveBeenCalledWith(
+    "installation/job",
+    expect.objectContaining({ cache: "no-store" }),
+  );
 });
 
 it("管理员进入平台概览页面时自动轮询一次任务状态", async () => {

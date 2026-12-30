@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from "vue";
 
-import { installing, submitting } from "../installation";
+import { installation, installing } from "../installation";
 import { user, go } from "../state";
 import { useVectorJob, stages, jobErrors } from "../vectorJob";
 
@@ -9,6 +9,11 @@ const { snapshot, busy, error, submit } = useVectorJob(true);
 const job = computed(() => snapshot.value?.job);
 const message = ref("");
 const restarting = ref(false);
+const maintenanceBlocked = computed(
+  () =>
+    !!installation.value?.maintenance ||
+    installation.value?.status === "maintenance_blocked",
+);
 const disabled = computed(
   () =>
     !snapshot.value ||
@@ -16,7 +21,7 @@ const disabled = computed(
     busy.value ||
     restarting.value ||
     installing.value ||
-    submitting.value,
+    maintenanceBlocked.value,
 );
 const controller = new AbortController();
 const account = user.value?.id;
@@ -51,13 +56,22 @@ async function run(action: "restart" | "repair" | "full") {
       <h2>共享引擎</h2>
       <button @click="go('engineSettings')">配置模型与索引</button>
     </div>
-    <p>所有工作区共用一个引擎。维护期间仍可读写本地笔记。</p>
+    <p>
+      {{
+        maintenanceBlocked
+          ? "所有工作区共用一个引擎。引擎切换或恢复期间暂停写入，请等待维护结束。"
+          : "所有工作区共用一个引擎。普通索引维护期间仍可读写本地笔记；引擎切换或恢复期间暂停写入。"
+      }}
+    </p>
     <p role="status">
       {{
         error ||
         (snapshot ? (snapshot.running ? "运行中" : "未运行") : "正在读取状态")
       }}
       {{ message }}
+    </p>
+    <p v-if="maintenanceBlocked" role="alert">
+      引擎处于维护或阻断状态，暂时禁用共享引擎维护操作；请待维护结束并确认恢复后再试。
     </p>
     <p v-if="job" role="status">
       {{ job.operation === "restart" ? "共享引擎重启" : "索引任务" }} ·

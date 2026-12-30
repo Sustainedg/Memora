@@ -298,6 +298,14 @@ class RuntimeEnvironments:
         return self.data_root / RUNTIME_POINTER_FILE
 
     @property
+    def provision_journal(self) -> Path:
+        return self.data_root / "engine-provision.json"
+
+    @property
+    def deployment_file(self) -> Path:
+        return self.data_root / "deployment.json"
+
+    @property
     def compatibility_file(self) -> Path:
         return self.data_root / RUNTIME_COMPATIBILITY_FILE
 

@@ -28,11 +28,9 @@ from memora.infrastructure.runtime.environments import (
     active_environment,
     environment_python,
     environment_version,
-    new_pointer,
     pinned_engine_version,
     runtime_python,
     sites,
-    write_pointer,
 )
 
 __all__ = [
@@ -44,7 +42,6 @@ __all__ = [
     "environment_python",
     "environment_version",
     "install_candidate",
-    "install_package",
     "installed_version",
     "installation_status",
     "pip_event",
@@ -62,6 +59,10 @@ VENV_CREATE_TIMEOUT = 180
 #: How often the write observer checks for newly written distributions.
 WRITE_POLL_INTERVAL = 2.0
 PIP_TIMEOUT_ARGS = ("--timeout", "60", "--retries", "5")
+_RETRY_ENV_NAMES = (
+    "MEMORA_ENGINE_RETRY_JOB_ID",
+    "BMP_ENGINE_RETRY_JOB_ID",
+)
 
 
 def _int_environment(name: str, default: int, *, minimum: int = 0) -> int:
@@ -91,10 +92,14 @@ def install_max_timeout() -> int:
 
 def _child_environment(overrides: dict[str, str] | None) -> dict[str, str]:
     child = {
-        **os.environ,
-        "PYTHONIOENCODING": "utf-8",
-        "PYTHONUNBUFFERED": "1",
+        key: value for key, value in os.environ.items() if key not in _RETRY_ENV_NAMES
     }
+    child.update(
+        {
+            "PYTHONIOENCODING": "utf-8",
+            "PYTHONUNBUFFERED": "1",
+        }
+    )
     if overrides:
         child.update(overrides)
     return child
@@ -378,59 +383,6 @@ async def _run(
                 process.kill()
         with contextlib.suppress(BaseException):
             await process.wait()
-
-
-async def install_package(root: Path, version: str, progress: Progress) -> str:
-    try:
-        selection = await asyncio.to_thread(active_environment, root)
-    except RuntimeSelectionInvalid as error:
-        # An untrusted pointer must never be bypassed by creating the legacy
-        # environment: that would silently change which interpreter runs.
-        raise InstallError("runtime_selection_invalid") from error
-    python = selection.python
-    layout = RuntimeEnvironments.for_root(root)
-    progress("environment", "")
-    if not python.is_file():
-        await _run(
-            [sys.executable, "-m", "venv", str(selection.root)],
-            progress,
-            idle_timeout=VENV_CREATE_TIMEOUT,
-            max_timeout=VENV_CREATE_TIMEOUT,
-        )
-    pip_env = _pip_environment(layout)
-    idle_timeout = install_idle_timeout()
-    max_timeout = install_max_timeout() or None
-    progress("resolving", "basic-memory")
-    await _run(
-        [
-            str(python),
-            "-m",
-            "pip",
-            "install",
-            "--no-input",
-            "--disable-pip-version-check",
-            "--progress-bar",
-            "off",
-            *PIP_TIMEOUT_ARGS,
-            "--upgrade",
-            f"basic-memory=={version}",
-        ],
-        progress,
-        idle_timeout=idle_timeout,
-        max_timeout=max_timeout,
-        env_overrides=pip_env,
-    )
-    progress("verifying", "")
-    installed = await asyncio.to_thread(environment_version, selection.root)
-    if installed != version:
-        raise InstallError("verification_failed")
-    if not selection.legacy and not selection.bundled and selection.environment_id:
-        # Upgrading the active environment in place keeps the pointer and the
-        # installed package consistent; nothing else is switched by this path.
-        await asyncio.to_thread(
-            write_pointer, root, new_pointer(selection.environment_id, installed)
-        )
-    return installed
 
 
 @dataclass(frozen=True)

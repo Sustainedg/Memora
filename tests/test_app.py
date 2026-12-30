@@ -305,48 +305,136 @@ class PlatformAuthTests(unittest.TestCase):
             self.client.post("/api/login", json=credentials).status_code, 200
         )
 
-    def test_package_management_requires_admin(self) -> None:
-        response = self.client.post(
-            "/api/installation/upgrade",
-            headers={"Authorization": f"Bearer {self.member_token}"},
-        )
-        self.assertEqual(response.status_code, 403)
-
-    def test_installation_rejects_non_pinned_version_and_defaults_to_pin(self):
+    def test_retired_installation_write_endpoints_have_no_side_effects(self):
         admin = {"Authorization": f"Bearer {self.admin_token}"}
-        rejected = self.client.post(
-            "/api/installation/install?version=0.9.0", headers=admin
-        )
-        self.assertEqual(rejected.status_code, 422)
-        self.assertEqual(
-            rejected.json()["detail"],
-            "引擎版本由平台锁定，仅支持同步当前受支持版本。",
-        )
-        self.assertEqual(
-            self.client.post(
-                "/api/installation/upgrade?version=1.0.0", headers=admin
-            ).status_code,
-            422,
-        )
+        member = {"Authorization": f"Bearer {self.member_token}"}
+        from memora import manager
 
-        async def succeed(root, job, *, progress, on_stage, persist, session_factory):
-            job.status = "succeeded"
-            job.version = job.target
-            job.stage = "completed"
-            await persist()
-
-        with patch(
-            "memora.application.engine_switch.execute_switch",
-            side_effect=succeed,
+        before_job = app.state.installations.job_snapshot()
+        before_pointer = (
+            (_root / "engine-runtime.json").read_bytes()
+            if (_root / "engine-runtime.json").exists()
+            else None
+        )
+        before_environments = (
+            sorted(
+                item.name for item in (_root / "basic-memory-environments").iterdir()
+            )
+            if (_root / "basic-memory-environments").is_dir()
+            else []
+        )
+        before_snapshot = (
+            (_root / "installation.json").read_bytes()
+            if (_root / "installation.json").exists()
+            else None
+        )
+        variants = (
+            ("/api/installation/install", {}),
+            ("/api/installation/upgrade", {}),
+            ("/api/installation/cancel", {}),
+            ("/api/installation/install?version=0.9.0", {}),
+            ("/api/installation/upgrade?version=1.1.0", {}),
+            (
+                "/api/installation/upgrade?idempotency_key=key-one",
+                {"Idempotency-Key": "key-two"},
+            ),
+            ("/api/installation/upgrade", {"Idempotency-Key": "key-one"}),
+        )
+        with (
+            patch.object(
+                app.state.installations,
+                "start",
+                new=AsyncMock(side_effect=AssertionError("start called")),
+            ) as start,
+            patch.object(
+                app.state.installations,
+                "cancel",
+                new=AsyncMock(side_effect=AssertionError("cancel called")),
+            ) as cancel,
         ):
-            accepted = self.client.post("/api/installation/install", headers=admin)
-            self.assertEqual(accepted.status_code, 202, accepted.text)
-            self.assertEqual(accepted.json()["target"], "1.1.0")
-            self.client.portal.call(asyncio.wait_for, app.state.installations._task, 2)
-        job = self.client.get("/api/installation/job", headers=admin).json()
-        self.assertEqual(job["status"], "succeeded")
-        self.assertEqual(job["target"], "1.1.0")
-        self.assertEqual(job["version"], "1.1.0")
+            for path, extra in variants:
+                for headers, expected in (
+                    ({}, 401),
+                    (member, 403),
+                    ({**admin, **extra}, 410),
+                ):
+                    with self.subTest(path=path, headers=headers):
+                        response = self.client.post(path, headers=headers)
+                        self.assertEqual(response.status_code, expected, response.text)
+                        self.assertEqual(
+                            response.headers.get("cache-control"), "no-store"
+                        )
+                        if expected == 410:
+                            self.assertEqual(
+                                response.json(),
+                                {"detail": "引擎随平台版本交付，请联系部署维护人员。"},
+                            )
+                            self.assertNotIn(str(_root), response.text)
+            start.assert_not_awaited()
+            cancel.assert_not_awaited()
+        self.assertEqual(app.state.installations.job_snapshot(), before_job)
+        self.assertEqual(
+            (_root / "engine-runtime.json").read_bytes()
+            if (_root / "engine-runtime.json").exists()
+            else None,
+            before_pointer,
+        )
+        current_environments = (
+            sorted(
+                item.name for item in (_root / "basic-memory-environments").iterdir()
+            )
+            if (_root / "basic-memory-environments").is_dir()
+            else []
+        )
+        self.assertEqual(current_environments, before_environments)
+        self.assertEqual(
+            (_root / "installation.json").read_bytes()
+            if (_root / "installation.json").exists()
+            else None,
+            before_snapshot,
+        )
+        self.assertFalse(manager._install_lock.locked())
+
+    def test_retired_installation_write_endpoints_refuse_agent_credentials(self):
+        admin = {"Authorization": f"Bearer {self.admin_token}"}
+        agent = self.client.post(
+            "/api/workspace/agents",
+            headers=admin,
+            json={"name": "Retired Endpoint Probe", "request_id": str(uuid4())},
+        )
+        self.assertEqual(agent.status_code, 201, agent.text)
+        issued = self.client.post(
+            f"/api/workspace/agents/{agent.json()['id']}/credentials",
+            headers=admin,
+        )
+        self.assertEqual(issued.status_code, 201, issued.text)
+        agent_headers = {"Authorization": f"Bearer {issued.json()['token']}"}
+        for path in (
+            "/api/installation/install",
+            "/api/installation/upgrade",
+            "/api/installation/cancel",
+        ):
+            with self.subTest(path=path):
+                response = self.client.post(path, headers=agent_headers)
+                self.assertEqual(response.status_code, 401, response.text)
+                self.assertEqual(response.headers.get("cache-control"), "no-store")
+
+    def test_installation_job_and_retired_paths_are_hidden_from_openapi(self):
+        schema = app.openapi()
+        paths = schema.get("paths", {})
+        for path in (
+            "/api/installation/install",
+            "/api/installation/upgrade",
+            "/api/installation/cancel",
+        ):
+            self.assertNotIn(path, paths)
+        self.assertIn("/api/installation/job", paths)
+        self.assertIn("/api/installation", paths)
+        self.assertIn("/api/installation/local", paths)
+        self.assertNotIn(
+            "/api/installation/{action}",
+            paths,
+        )
 
     def test_engine_status_and_overview_report_pinned_sync_fields(self):
         admin = {"Authorization": f"Bearer {self.admin_token}"}
@@ -371,129 +459,18 @@ class PlatformAuthTests(unittest.TestCase):
         self.assertIsInstance(memory["sync_required"], bool)
         self.assertIn("environment", memory)
         self.assertIn("maintenance", memory)
+        self.assertIn("job_id", memory)
+        self.assertIn("job_status", memory)
+        current = app.state.installations.current
+        self.assertEqual(memory["job_id"], current.id if current is not None else None)
         self.assertEqual(catalog.json()["versions"], ["1.1.0"])
         self.assertEqual(catalog.json()["latest_version"], "1.1.0")
-
-    def test_cancel_api_only_works_during_candidate_install(self) -> None:
-        from memora.infrastructure.project_storage import RuntimeEnvironments
-
-        admin = {"Authorization": f"Bearer {self.admin_token}"}
-        member = {"Authorization": f"Bearer {self.member_token}"}
-        layout = RuntimeEnvironments.for_root(_root)
-        layout.ensure_environments_root()
-        candidate_id = str(uuid4())
-        candidate = layout.environment_root(candidate_id)
-        candidate.mkdir(parents=True)
-
-        self.assertEqual(
-            self.client.post("/api/installation/cancel", headers=admin).status_code,
-            409,
-        )
-        self.assertEqual(self.client.post("/api/installation/cancel").status_code, 401)
-        entered = asyncio.Event()
-
-        async def installer(root, job, *, progress, on_stage, persist, session_factory):
-            job.stage = "candidate_install"
-            job.candidate_environment_id = candidate_id
-            on_stage("candidate_install")
-            await persist()
-            entered.set()
-            await asyncio.Event().wait()
-
-        with patch(
-            "memora.application.engine_switch.execute_switch",
-            side_effect=installer,
-        ):
-            started = self.client.post(
-                "/api/installation/upgrade?version=1.1.0", headers=admin
-            )
-            self.assertEqual(started.status_code, 202, started.text)
-            self.client.portal.call(asyncio.wait_for, entered.wait(), 2)
-            self.assertEqual(
-                self.client.post(
-                    "/api/installation/cancel", headers=member
-                ).status_code,
-                403,
-            )
-            cancelled = self.client.post("/api/installation/cancel", headers=admin)
-            self.assertEqual(cancelled.status_code, 200, cancelled.text)
-            self.assertEqual(cancelled.headers["cache-control"], "no-store")
-            body = cancelled.json()
-            self.assertEqual(body["status"], "failed")
-            self.assertEqual(body["error"], "cancelled")
-            self.assertEqual(body["failed_stage"], "candidate_install")
-        self.assertFalse(candidate.exists())
-        job = self.client.get("/api/installation/job", headers=admin)
-        self.assertEqual(job.headers["cache-control"], "no-store")
-        self.assertEqual(job.json()["error"], "cancelled")
-        self.assertEqual(
-            self.client.post("/api/installation/cancel", headers=admin).status_code,
-            409,
-        )
-
-        # After cancellation a fresh submission is accepted again.
-        async def succeed(root, job, *, progress, on_stage, persist, session_factory):
-            job.status = "succeeded"
-            job.stage = "completed"
-            await persist()
-
-        with patch(
-            "memora.application.engine_switch.execute_switch",
-            side_effect=succeed,
-        ):
-            again = self.client.post(
-                "/api/installation/upgrade?version=1.1.0", headers=admin
-            )
-            self.assertEqual(again.status_code, 202, again.text)
-            self.client.portal.call(asyncio.wait_for, app.state.installations._task, 2)
-        self.assertEqual(
-            self.client.get("/api/installation/job", headers=admin).json()["status"],
-            "succeeded",
-        )
-
-    def test_cancel_api_is_refused_after_backup_stage_started(self) -> None:
-        admin = {"Authorization": f"Bearer {self.admin_token}"}
-        entered = asyncio.Event()
-        finish = asyncio.Event()
-
-        async def installer(root, job, *, progress, on_stage, persist, session_factory):
-            job.stage = "backup_verification"
-            job.maintenance = True
-            on_stage("backup_verification")
-            await persist()
-            entered.set()
-            await finish.wait()
-            job.status = "succeeded"
-            job.stage = "completed"
-            job.maintenance = False
-            await persist()
-
-        with patch(
-            "memora.application.engine_switch.execute_switch",
-            side_effect=installer,
-        ):
-            try:
-                started = self.client.post(
-                    "/api/installation/upgrade?version=1.1.0", headers=admin
-                )
-                self.assertEqual(started.status_code, 202, started.text)
-                self.client.portal.call(asyncio.wait_for, entered.wait(), 2)
-                refused = self.client.post("/api/installation/cancel", headers=admin)
-                self.assertEqual(refused.status_code, 409)
-            finally:
-                self.client.portal.call(finish.set)
-                self.client.portal.call(
-                    asyncio.wait_for, app.state.installations._task, 2
-                )
-        self.assertEqual(
-            self.client.get("/api/installation/job", headers=admin).json()["status"],
-            "succeeded",
-        )
 
     def test_installation_returns_immediately_and_is_observable(self) -> None:
         headers = {"Authorization": f"Bearer {self.admin_token}"}
         member = {"Authorization": f"Bearer {self.member_token}"}
         finish = asyncio.Event()
+        service = app.state.installations
 
         async def installer(root, job, *, progress, on_stage, persist, session_factory):
             progress("installing", "", 3, 12)
@@ -508,26 +485,25 @@ class PlatformAuthTests(unittest.TestCase):
             side_effect=installer,
         ):
             try:
-                response = self.client.post(
-                    "/api/installation/install?version=1.1.0", headers=headers
+                job = self.client.portal.call(
+                    service.start, "install", "1.1.0", "observable-key"
                 )
-                self.assertEqual(response.status_code, 202)
-                job = self.client.get("/api/installation/job", headers=headers)
-                self.assertEqual(job.headers["cache-control"], "no-store")
-                self.assertEqual(job.json()["id"], response.json()["id"])
-                self.assertEqual(job.json()["events"][-1]["completed"], 3)
+                self.assertEqual(job.idempotency_key, "observable-key")
+                current = self.client.get("/api/installation/job", headers=headers)
+                self.assertEqual(current.headers["cache-control"], "no-store")
+                self.assertEqual(current.json()["id"], job.id)
+                self.assertEqual(current.json()["events"][-1]["completed"], 3)
                 self.assertEqual(
                     self.client.get(
                         "/api/installation/job", headers=member
                     ).status_code,
                     403,
                 )
-                self.assertEqual(
-                    self.client.post(
-                        "/api/installation/upgrade", headers=headers
-                    ).status_code,
-                    409,
+                rejected = self.client.post(
+                    "/api/installation/upgrade",
+                    headers={**headers, "Idempotency-Key": "other-key"},
                 )
+                self.assertEqual(rejected.status_code, 410)
                 self.assertEqual(
                     self.client.get("/api/installation/job").status_code, 401
                 )
@@ -537,7 +513,7 @@ class PlatformAuthTests(unittest.TestCase):
                 )
             finally:
                 self.client.portal.call(finish.set)
-            self.client.portal.call(asyncio.wait_for, app.state.installations._task, 2)
+            self.client.portal.call(asyncio.wait_for, service._task, 2)
             self.assertEqual(
                 self.client.get("/api/installation/job", headers=headers).json()[
                     "status"
@@ -545,15 +521,14 @@ class PlatformAuthTests(unittest.TestCase):
                 "succeeded",
             )
 
-    def test_engine_switch_api_idempotency_permissions_and_no_side_effects(
-        self,
-    ) -> None:
+    def test_engine_job_read_only_api_permissions_and_no_side_effects(self) -> None:
         from memora import manager
         from memora.infrastructure.runtime import packages
 
         admin = {"Authorization": f"Bearer {self.admin_token}"}
         member = {"Authorization": f"Bearer {self.member_token}"}
         finish = asyncio.Event()
+        service = app.state.installations
 
         async def installer(root, job, *, progress, on_stage, persist, session_factory):
             on_stage("candidate_install")
@@ -568,31 +543,27 @@ class PlatformAuthTests(unittest.TestCase):
             side_effect=installer,
         ):
             try:
-                first = self.client.post(
-                    "/api/installation/upgrade?version=1.1.0",
-                    headers={**admin, "Idempotency-Key": "retry-key-1"},
+                first = self.client.portal.call(
+                    service.start, "upgrade", "1.1.0", "retry-key-1"
                 )
-                self.assertEqual(first.status_code, 202, first.text)
-                repeated = self.client.post(
-                    "/api/installation/upgrade?version=1.1.0",
-                    headers={**admin, "Idempotency-Key": "retry-key-1"},
+                repeated = self.client.portal.call(
+                    service.start, "upgrade", "1.1.0", "retry-key-1"
                 )
-                self.assertEqual(repeated.status_code, 202)
-                self.assertEqual(repeated.json()["id"], first.json()["id"])
-                conflict = self.client.post(
-                    "/api/installation/upgrade?version=1.1.0",
-                    headers={**admin, "Idempotency-Key": "other-key"},
-                )
-                self.assertEqual(conflict.status_code, 409)
-                self.assertEqual(
-                    self.client.post("/api/installation/upgrade").status_code, 401
-                )
-                self.assertEqual(
-                    self.client.post(
-                        "/api/installation/upgrade", headers=member
-                    ).status_code,
-                    403,
-                )
+                self.assertEqual(repeated.id, first.id)
+                with self.assertRaises(Exception) as caught:
+                    self.client.portal.call(
+                        service.start, "upgrade", "1.1.0", "other-key"
+                    )
+                self.assertEqual(type(caught.exception).__name__, "InstallationBusy")
+                for path, headers, expected in (
+                    ("/api/installation/upgrade", {}, 401),
+                    ("/api/installation/upgrade", member, 403),
+                    ("/api/installation/upgrade", admin, 410),
+                    ("/api/installation/install", admin, 410),
+                    ("/api/installation/cancel", admin, 410),
+                ):
+                    response = self.client.post(path, headers=headers)
+                    self.assertEqual(response.status_code, expected, path)
                 self.assertEqual(
                     self.client.get("/api/installation/job").status_code, 401
                 )
@@ -653,7 +624,7 @@ class PlatformAuthTests(unittest.TestCase):
                 )
             finally:
                 self.client.portal.call(finish.set)
-            self.client.portal.call(asyncio.wait_for, app.state.installations._task, 2)
+            self.client.portal.call(asyncio.wait_for, service._task, 2)
 
     def test_switch_maintenance_blocks_real_writes_and_reports_status(self) -> None:
         from memora import manager
@@ -695,7 +666,7 @@ class PlatformAuthTests(unittest.TestCase):
             refused = self.client.post(
                 "/api/installation/upgrade?version=1.1.0", headers=admin
             )
-            self.assertEqual(refused.status_code, 409)
+            self.assertEqual(refused.status_code, 410)
         finally:
             manager.leave_switch_maintenance()
         allowed = self.client.put(
@@ -1384,6 +1355,14 @@ def tearDownModule() -> None:
         asyncio.run(stop_workspace_apis())
     except BaseException:  # noqa: BLE001 - teardown must never mask test results
         pass
+    try:
+        from memora.infrastructure.db.session import engine as platform_engine
+    except ImportError:
+        platform_engine = None
+    if platform_engine is not None:
+        # Dispose the platform connection pool before removing the temporary
+        # SQLite directory; otherwise Windows keeps platform.db locked.
+        asyncio.run(platform_engine.dispose())
     # On Windows, terminate_process returns before the OS releases the
     # engine's memory.db handle; retrying the removal for a few seconds
     # reliably clears it (verified: attempt 1 always succeeds).

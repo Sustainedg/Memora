@@ -13,6 +13,7 @@ MANAGED_SEGMENTS = {
     "config",
     "empty",
     "history",
+    "engine-provision.json",
     "logs",
     "memory.db",
     "memora",

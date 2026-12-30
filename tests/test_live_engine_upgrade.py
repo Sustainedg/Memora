@@ -27,6 +27,7 @@ import time
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 from uuid import UUID, uuid4
 
 from memora.application.engine_preflight import (
@@ -220,14 +221,18 @@ def _digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _wait_search(client, base: str, project_id: str, token: str) -> None:
+def _wait_search(
+    client, base: str, project_id: str, token: str
+) -> list[dict[str, str]]:
     for _ in range(90):
         response = client.post(
             base + "/search",
             json={"project_ids": [project_id], "q": token, "mode": "indexed"},
         )
-        if response.status_code == 200 and token in response.text:
-            return
+        if response.status_code == 200:
+            hits = list(response.json())
+            if _validated_search(hits, project_id, token, _SEARCH_PATH):
+                return hits
         time.sleep(0.5)
     raise AssertionError(
         f"old version did not index/retrieve {token}: "
@@ -235,8 +240,96 @@ def _wait_search(client, base: str, project_id: str, token: str) -> None:
     )
 
 
+_SEARCH_PATH = "周报/本周.md"
+
+
+def _validated_search(
+    hits: list[dict[str, str]],
+    project_id: str,
+    token: str,
+    expected_path: str,
+) -> bool:
+    """Require one hit with the marker in the same hit's preview and path."""
+    for hit in hits:
+        if hit.get("project_id") != project_id:
+            raise AssertionError(f"foreign project hit: {hit}")
+    return any(
+        hit.get("project_id") == project_id
+        and hit.get("path") == expected_path
+        and token in str(hit.get("preview", ""))
+        for hit in hits
+    )
+
+
+class OfflineSearchPollingTests(unittest.TestCase):
+    """Anti-examples for the marker/path validation; no engine required."""
+
+    def test_marker_and_path_on_separate_hits_do_not_match(self):
+        self.assertFalse(
+            _validated_search(
+                [
+                    {
+                        "project_id": "p1",
+                        "path": _SEARCH_PATH,
+                        "preview": "without marker",
+                    },
+                    {
+                        "project_id": "p1",
+                        "path": "other.md",
+                        "preview": "orchidupgrade",
+                    },
+                ],
+                "p1",
+                "orchidupgrade",
+                _SEARCH_PATH,
+            )
+        )
+
+    def test_foreign_hit_fails_even_when_target_is_present(self):
+        with self.assertRaises(AssertionError):
+            _validated_search(
+                [
+                    {
+                        "project_id": "p1",
+                        "path": _SEARCH_PATH,
+                        "preview": "orchidupgrade",
+                    },
+                    {
+                        "project_id": "p2",
+                        "path": "leak.md",
+                        "preview": "orchidupgrade",
+                    },
+                ],
+                "p1",
+                "orchidupgrade",
+                _SEARCH_PATH,
+            )
+
+    def test_other_hit_first_then_target_later_still_matches(self):
+        self.assertTrue(
+            _validated_search(
+                [
+                    {
+                        "project_id": "p1",
+                        "path": "other.md",
+                        "preview": "orchidupgrade",
+                    },
+                    {
+                        "project_id": "p1",
+                        "path": _SEARCH_PATH,
+                        "preview": "orchidupgrade",
+                    },
+                ],
+                "p1",
+                "orchidupgrade",
+                _SEARCH_PATH,
+            )
+        )
+
+
 def _wait_job(client, timeout: float = 600.0) -> dict[str, object]:
     deadline = time.monotonic() + timeout
+    job_id = None
     seen: dict[str, object] | None = None
     while time.monotonic() < deadline:
         response = client.get("/api/installation/job")
@@ -246,8 +339,11 @@ def _wait_job(client, timeout: float = 600.0) -> dict[str, object]:
             raise AssertionError("job status must be no-store")
         seen = response.json()
         if seen is None:
-            time.sleep(0.1)
-            continue
+            raise AssertionError("startup did not create a switch job")
+        if job_id is None:
+            job_id = seen["id"]
+        if not job_id or seen["id"] != job_id:
+            raise AssertionError("missing or changed switch job ID")
         if seen["status"] != "running":
             return seen
         time.sleep(0.2)
@@ -314,19 +410,38 @@ def check_switch_drill(root: Path, mode: str, scenario: str) -> None:
     engine_switch.install_candidate_for_switch = install_candidate
     asyncio.run(upgrade_database())
     base = "/api/workspace/projects"
+    base_env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("MEMORA_", "BMP_"))
+    }
+    base_env.update(
+        MEMORA_DATA_DIR=str(root),
+        MEMORA_ENGINE_MODE=mode,
+        MEMORA_SECRET_KEY=os.environ["MEMORA_SECRET_KEY"],
+        PYTHONPATH=str(Path(__file__).resolve().parents[1] / "backend"),
+    )
+    drill_password = secrets.token_hex(16)
+    injection_reached = False
+    first_env = {**base_env, "MEMORA_AUTO_SYNC_ENGINE": "0"}
+    second_env = {**base_env, "MEMORA_AUTO_SYNC_ENGINE": "1"}
 
-    with TestClient(app) as client:
+    with patch.dict(os.environ, first_env, clear=True), TestClient(app) as client:
         registration = client.post(
             "/api/register",
             json={
                 "email": f"switch-{mode}@example.org",
-                "password": secrets.token_hex(16),
+                "password": drill_password,
             },
         )
         check.assertEqual(registration.status_code, 200, registration.text)
         client.headers["Authorization"] = (
             "Bearer " + registration.json()["access_token"]
         )
+        before = client.get("/api/installation/job")
+        check.assertEqual(before.status_code, 200)
+        check.assertEqual(before.headers.get("cache-control"), "no-store")
+        check.assertIsNone(before.json())
         project = client.post(
             base,
             json={"name": "升级演练", "request_id": str(uuid4())},
@@ -334,6 +449,7 @@ def check_switch_drill(root: Path, mode: str, scenario: str) -> None:
         check.assertEqual(project.status_code, 201, project.text)
         project_id = project.json()["id"]
         note_rel = "周报/本周.md"
+        check.assertEqual(note_rel, _SEARCH_PATH)
         note_content = "# 升级演练\n\norchidupgrade 原始笔记内容\n"
         note_write = client.post(
             f"{base}/{project_id}/notes",
@@ -342,6 +458,9 @@ def check_switch_drill(root: Path, mode: str, scenario: str) -> None:
         )
         check.assertEqual(note_write.status_code, 200, note_write.text)
 
+        original = client.get(f"{base}/{project_id}/notes/{note_rel}")
+        check.assertEqual(original.status_code, 200, original.text)
+        check.assertIn("orchidupgrade", original.json()["content"])
         storage_view = client.get("/api/workspace/storage")
         check.assertEqual(storage_view.status_code, 200, storage_view.text)
         view_before = storage_view.json()
@@ -394,9 +513,11 @@ def check_switch_drill(root: Path, mode: str, scenario: str) -> None:
             async def fail_after_rewrite(
                 root_arg, storages, *, environment_id, version
             ):
+                nonlocal injection_reached
                 # The new version genuinely started and served the registry,
-                # then the scenario injects rewritten files/config before failing
-                # the business verification so rollback must restore everything.
+                # then the scenario injects rewritten files/config before
+                # failing the business verification so rollback must restore
+                # everything.
                 await original_verify(
                     root_arg,
                     storages,
@@ -418,19 +539,42 @@ def check_switch_drill(root: Path, mode: str, scenario: str) -> None:
                         ("corrupted-mapping", UUID(project_id).hex),
                     )
                     db.commit()
+                injection_reached = True
                 raise engine_switch.EngineSwitchError("business_verification_failed")
 
             engine_switch.verify_business_runtime = fail_after_rewrite
 
-        response = client.post(
-            f"/api/installation/upgrade?version={candidate_version}",
-            headers={"Idempotency-Key": f"live-{mode}-{scenario}"},
+        # The retired Web endpoint is not an input for the opt-in drill.
+        # Re-enter the same temporary application's lifespan with production
+        # startup auto-sync enabled; it creates the single upgrade job.
+    with patch.dict(os.environ, second_env, clear=True), TestClient(app) as second:
+        login = second.post(
+            "/api/login",
+            json={
+                "email": f"switch-{mode}@example.org",
+                "password": drill_password,
+            },
         )
-        check.assertEqual(response.status_code, 202, response.text)
-        job = _wait_job(client)
+        check.assertEqual(login.status_code, 200, login.text)
+        second.headers["Authorization"] = "Bearer " + login.json()["access_token"]
+        job = _wait_job(second)
+        check.assertEqual(str(UUID(job["id"])), job["id"])
+        check.assertEqual(job["action"], "upgrade")
+        check.assertEqual(job["target"], candidate_version)
+        check.assertEqual(job["previous_version"], old_version)
+        check.assertEqual(injection_reached, scenario == "switch_rollback")
+        job_summary = {
+            "status": job.get("status"),
+            "failed_stage": job.get("failed_stage"),
+            "error": job.get("error"),
+            "recovery_status": (job.get("recovery") or {}).get("status"),
+            "maintenance": job.get("maintenance"),
+        }
+        expected_status = "succeeded" if scenario == "switch_success" else "rolled_back"
+        check.assertEqual(job["status"], expected_status, job_summary)
 
         # Paths, sync root and project mapping are always preserved.
-        storage_after = client.get("/api/workspace/storage")
+        storage_after = second.get("/api/workspace/storage")
         check.assertEqual(storage_after.status_code, 200, storage_after.text)
         view_after = storage_after.json()
         entry_after = next(
@@ -442,7 +586,7 @@ def check_switch_drill(root: Path, mode: str, scenario: str) -> None:
         check.assertEqual(project_root_after, project_root_before)
         check.assertEqual(mapping_after, mapping_before)
         check.assertTrue(mapping_after)
-        read_after = client.get(f"{base}/{project_id}/notes/{note_rel}")
+        read_after = second.get(f"{base}/{project_id}/notes/{note_rel}")
         check.assertEqual(read_after.status_code, 200, read_after.text)
         check.assertIn("orchidupgrade", read_after.json()["content"])
 
@@ -463,12 +607,22 @@ def check_switch_drill(root: Path, mode: str, scenario: str) -> None:
             )
             check.assertEqual(_digest(project_root / note_rel), note_digest_before)
             check.assertEqual(_digest(attachment), attachment_digest_before)
+            hits = _wait_search(second, base, project_id, "orchidupgrade")
             check.assertTrue(
-                client.get(f"{base}/{project_id}/notes/{note_rel}").status_code in {200}
+                any(
+                    hit.get("project_id") == project_id and hit.get("path") == note_rel
+                    for hit in hits
+                ),
+                hits,
+            )
+            check.assertTrue(
+                second.get(f"{base}/{project_id}/notes/{note_rel}").status_code in {200}
             )
             check.assertFalse((root / "engine-recovery" / str(job["id"])).exists())
         else:
             check.assertEqual(job["status"], "rolled_back", job)
+            check.assertEqual(job["version"], old_version)
+            check.assertEqual(job["error"], "business_verification_failed")
             check.assertEqual(job["failed_stage"], "business_verification", job)
             check.assertEqual(job["recovery"]["status"], "restored", job)
             check.assertFalse(job["maintenance"])
@@ -498,8 +652,8 @@ def check_switch_drill(root: Path, mode: str, scenario: str) -> None:
             )
             # The old version is actually serving the restored data again.
             check.assertTrue(manager._api_processes)
-            _wait_search(client, base, project_id, "orchidupgrade")
-            dashboard = client.get("/api/dashboard?project_id=" + project_id)
+            _wait_search(second, base, project_id, "orchidupgrade")
+            dashboard = second.get("/api/dashboard?project_id=" + project_id)
             check.assertEqual(dashboard.status_code, 200, dashboard.text)
             check.assertTrue(dashboard.json()["runtime"]["running"])
             check.assertNotIn(str(root), json.dumps(job, ensure_ascii=False))

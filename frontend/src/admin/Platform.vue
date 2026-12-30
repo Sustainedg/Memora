@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, watch } from "vue";
 import {
   Users,
   Layers,
@@ -7,21 +7,10 @@ import {
   Files,
   RefreshCw,
   Boxes,
-  Play,
-  X,
 } from "@lucide/vue";
 import { size } from "../api/client";
 import { useResource } from "../api/resource";
-import {
-  cancelling,
-  cancelInstallation,
-  installing,
-  installation,
-  poll,
-  pollingError,
-  submitting,
-  submitSync,
-} from "../installation";
+import { installation, poll } from "../installation";
 import { environmentStatusLabel } from "../engineStatus";
 import InstallProgress from "../InstallProgress.vue";
 
@@ -34,7 +23,9 @@ type Environment = {
   installed: boolean;
   warning: string | null;
   pinned_version: string;
+  pointer_version: string | null;
   sync_required: boolean;
+  version_incompatible: boolean;
 };
 type BasicMemory = {
   installed: boolean;
@@ -47,6 +38,8 @@ type BasicMemory = {
   sync_required: boolean;
   environment: Environment;
   maintenance: boolean;
+  job_id: string | null;
+  job_status: string | null;
 };
 type Platform = {
   users: number;
@@ -60,44 +53,42 @@ type Platform = {
 };
 
 const { data, error, loading, load } = useResource<Platform>("admin/overview");
-const actionError = ref("");
 const basic = computed(() => data.value?.basic_memory);
 const environment = computed(() => basic.value?.environment);
 const job = computed(() => installation.value);
-const running = computed(() => job.value?.status === "running");
-const abnormal = computed(
-  () =>
-    !!job.value &&
-    ["failed", "interrupted", "rolled_back", "maintenance_blocked"].includes(
-      job.value.status,
-    ),
+const taskId = computed(() => job.value?.id || basic.value?.job_id || "");
+const taskStatus = computed(
+  () => job.value?.status || basic.value?.job_status || "",
 );
-const blocked = computed(() => {
-  const current = basic.value;
-  const env = environment.value;
-  return (
-    !!current?.maintenance ||
-    !!current?.selection_error ||
-    env?.status === "invalid_pointer" ||
-    env?.status === "invalid_environment" ||
-    job.value?.status === "maintenance_blocked"
-  );
-});
+const hasPointerIssue = computed(
+  () =>
+    !!basic.value?.selection_error ||
+    environment.value?.status === "invalid_pointer" ||
+    environment.value?.status === "invalid_environment",
+);
+const isBlocked = computed(
+  () => hasPointerIssue.value || taskStatus.value === "maintenance_blocked",
+);
+const isLiveMaintenance = computed(
+  () =>
+    !isBlocked.value &&
+    !!basic.value?.maintenance &&
+    taskStatus.value === "running",
+);
+const isUnknownMaintenance = computed(
+  () =>
+    !isBlocked.value &&
+    !!basic.value?.maintenance &&
+    taskStatus.value !== "running",
+);
 const needsSync = computed(
-  () => !!basic.value && (basic.value.sync_required || !basic.value.version),
-);
-const canSync = computed(
   () =>
-    needsSync.value &&
-    !running.value &&
-    !blocked.value &&
-    !submitting.value &&
-    !installing.value,
-);
-const syncLabel = computed(() =>
-  abnormal.value && job.value?.status !== "maintenance_blocked"
-    ? "重试同步"
-    : "立即同步引擎",
+    !!basic.value &&
+    basic.value.sync_required &&
+    !basic.value.environment?.version_incompatible &&
+    !isBlocked.value &&
+    !isUnknownMaintenance.value &&
+    taskStatus.value !== "running",
 );
 const sourceLabel = computed(() => {
   const current = environment.value;
@@ -111,24 +102,15 @@ const warnings = computed(() => {
   const list = new Set<string>();
   if (basic.value?.selection_error)
     list.add(
-      "活动引擎指针损坏或指向无效环境，已拒绝启动引擎，请检查后切换版本。",
+      "活动引擎指针损坏或指向无效环境，已拒绝启动引擎，请保留恢复现场并联系部署维护人员。",
     );
   if (environment.value?.warning) list.add(environment.value.warning);
-  if (basic.value?.maintenance)
-    list.add("引擎切换维护窗口中：暂停与恢复点快照不一致的写入。");
+  if (isLiveMaintenance.value)
+    list.add(
+      "引擎切换维护窗口中：正在验证新版本，写入已短暂暂停，请等待任务完成。",
+    );
   return [...list];
 });
-const cancelable = computed(
-  () =>
-    running.value &&
-    (job.value?.stage === "queued" ||
-      job.value?.stage === "candidate_install") &&
-    !job.value?.maintenance,
-);
-const syncDisabled = computed(
-  () => submitting.value || installing.value || pollingError.value,
-);
-
 watch(
   () => installation.value?.status,
   (next, previous) => {
@@ -137,32 +119,6 @@ watch(
     }
   },
 );
-
-async function sync() {
-  if (!canSync.value || syncDisabled.value) return;
-  actionError.value = "";
-  try {
-    await submitSync(!!basic.value?.version);
-  } catch (e) {
-    actionError.value = (e as Error).message;
-  }
-}
-
-async function cancel() {
-  if (!cancelable.value || cancelling.value) return;
-  if (
-    !confirm(
-      "将取消正在进行的引擎安装任务，已清理未激活的候选环境，可随时重新提交。继续吗？",
-    )
-  )
-    return;
-  actionError.value = "";
-  try {
-    await cancelInstallation();
-  } catch (e) {
-    actionError.value = (e as Error).message;
-  }
-}
 
 void poll();
 </script>
@@ -208,7 +164,17 @@ void poll();
     </div>
     <div v-if="basic" class="row spread wrap">
       <div>
-        当前版本<strong>{{ basic.version || "未安装" }}</strong>
+        当前版本<strong>{{
+          basic.version || (environment?.pointer_version ? "不可用" : "未安装")
+        }}</strong>
+      </div>
+      <div
+        v-if="
+          environment?.pointer_version &&
+          environment.pointer_version !== basic.version
+        "
+      >
+        指针记录版本<strong>{{ environment.pointer_version }}</strong>
       </div>
       <div>
         平台锁定版本<strong>{{ basic.pinned_version }}</strong>
@@ -227,20 +193,22 @@ void poll();
         }}</strong>
       </div>
     </div>
-    <p v-if="basic && (basic.sync_required || !basic.version)" role="status">
-      需同步至平台锁定版本 <strong>{{ basic.pinned_version }}</strong>
+    <p v-if="needsSync" role="status">
+      当前引擎需要同步至平台锁定版本
+      <strong>{{
+        basic?.pinned_version
+      }}</strong>，但后台不再提供同步、重试或取消操作；请联系部署维护人员。
     </p>
-    <div v-if="canSync" class="row wrap">
-      <button class="primary" :disabled="syncDisabled" @click="sync">
-        <Play />{{ submitting ? "正在提交…" : syncLabel }}
-      </button>
-    </div>
-    <div v-if="cancelable" class="row wrap">
-      <button class="outline" :disabled="cancelling" @click="cancel">
-        <X />{{ cancelling ? "正在取消…" : "取消" }}
-      </button>
-    </div>
-    <p v-if="actionError" class="alert" role="alert">{{ actionError }}</p>
+    <p v-if="isBlocked" role="alert">
+      引擎处于阻断状态：请保留恢复现场（当前指针、恢复点和候选环境），核对下方具体原因后联系部署维护人员，不要自动覆盖或删除现场。
+    </p>
+    <p v-else-if="isUnknownMaintenance" role="alert">
+      当前处于维护状态且任务结果暂不可判定：写入已受限，请保留现场并只读核实状态，联系部署维护人员处理，不要擅自判定恢复成功或重试。
+    </p>
+    <p v-if="taskId" role="status">
+      最近任务<code>{{ taskId }}</code>
+      <span v-if="taskStatus"> · {{ taskStatus }}</span>
+    </p>
     <InstallProgress />
   </section>
 </template>

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import json
 import logging
 import os
@@ -14,6 +16,7 @@ from importlib.metadata import Distribution
 from pathlib import Path
 from typing import Literal
 
+import asyncpg
 from packaging.version import Version
 from pydantic import (
     BaseModel,
@@ -23,11 +26,16 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from sqlalchemy.engine import URL, make_url
+from sqlalchemy.exc import ArgumentError
 
 from memora.infrastructure import environment
+from memora.infrastructure.deployment import load_config, read_deployment
 from memora.infrastructure.project_storage import (
     RuntimeEnvironments,
+    SharedEngineStorage,
     StoragePathViolation,
+    UserStorage,
 )
 
 logger = logging.getLogger(__name__)
@@ -221,12 +229,20 @@ def read_pointer(data_root: Path) -> RuntimePointer | None:
     return pointer
 
 
-def _atomic_private_write(path: Path, payload: str) -> None:
+def serialize_pointer(pointer: RuntimePointer) -> bytes:
+    """Exact bytes persisted by write_pointer for task-level evidence."""
+    return (
+        json.dumps(pointer.model_dump(mode="json"), ensure_ascii=False, sort_keys=True)
+        + "\n"
+    ).encode("utf-8")
+
+
+def _atomic_private_write(path: Path, payload: bytes) -> None:
     if path.exists() and (_is_link(path) or not path.is_file()):
         raise RuntimeSelectionInvalid("Engine pointer is invalid")
     temporary = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
     try:
-        with temporary.open("w", encoding="utf-8") as handle:
+        with temporary.open("wb") as handle:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
@@ -255,11 +271,7 @@ def write_pointer(data_root: Path, pointer: RuntimePointer) -> None:
     pointer_path = layout.pointer_file
     if pointer_path.exists() and (_is_link(pointer_path) or not pointer_path.is_file()):
         raise RuntimeSelectionInvalid("Engine pointer is invalid")
-    _atomic_private_write(
-        pointer_path,
-        json.dumps(pointer.model_dump(mode="json"), ensure_ascii=False, sort_keys=True)
-        + "\n",
-    )
+    _atomic_private_write(pointer_path, serialize_pointer(pointer))
 
 
 def _missing_bundled_selection(layout: RuntimeEnvironments) -> RuntimeSelection:
@@ -344,11 +356,40 @@ def environment_status(data_root: Path) -> dict[str, object]:
     pinned = PINNED_ENGINE_VERSION
 
     def with_pinned(
-        payload: dict[str, object], *, version: str | None, invalid: bool = False
+        payload: dict[str, object],
+        *,
+        version: str | None,
+        invalid: bool = False,
+        pointer_version: str | None = None,
     ) -> dict[str, object]:
         payload.setdefault("bundled", False)
         payload["pinned_version"] = pinned
-        payload["sync_required"] = bool(not invalid and version != pinned)
+        payload["pointer_version"] = pointer_version
+        incompatible = False
+        if not invalid:
+            for candidate in (version, pointer_version):
+                if candidate is None:
+                    continue
+                try:
+                    if Version(candidate) > Version(pinned):
+                        incompatible = True
+                        break
+                except ValueError:
+                    continue
+        payload["version_incompatible"] = incompatible
+        if incompatible and not payload.get("warning"):
+            if version is not None:
+                payload["warning"] = (
+                    "活动引擎版本高于平台锁定版本，未自动降级，请确认平台与引擎版本兼容。"
+                )
+            else:
+                payload["warning"] = (
+                    "持久指针记录的引擎版本高于平台锁定版本，已拒绝自动同步和降级，"
+                    "请恢复旧镜像或备份并确认版本兼容性。"
+                )
+        payload["sync_required"] = bool(
+            not invalid and not incompatible and version != pinned
+        )
         return payload
 
     try:
@@ -364,7 +405,7 @@ def environment_status(data_root: Path) -> dict[str, object]:
                 "environment_id": None,
                 "version": None,
                 "installed": False,
-                "warning": "活动引擎指针损坏或指向无效环境，已拒绝启动引擎，请检查后切换版本。",
+                "warning": "活动引擎指针损坏或指向无效环境，已拒绝启动引擎，请恢复兼容的镜像或备份并联系部署维护人员。",
             },
             version=None,
             invalid=True,
@@ -382,6 +423,7 @@ def environment_status(data_root: Path) -> dict[str, object]:
                 "warning": None,
             },
             version=None,
+            pointer_version=pointer.version,
         )
     if selection.legacy:
         installed = selection.python.is_file()
@@ -407,6 +449,7 @@ def environment_status(data_root: Path) -> dict[str, object]:
                 "warning": warning,
             },
             version=version,
+            pointer_version=pointer.version if pointer is not None else None,
         )
     if selection.bundled:
         return with_pinned(
@@ -422,6 +465,7 @@ def environment_status(data_root: Path) -> dict[str, object]:
                 "warning": None,
             },
             version=selection.version,
+            pointer_version=pointer.version if pointer is not None else None,
         )
     return with_pinned(
         {
@@ -435,7 +479,349 @@ def environment_status(data_root: Path) -> dict[str, object]:
             "warning": None,
         },
         version=selection.version,
+        pointer_version=pointer.version if pointer is not None else None,
     )
+
+
+def selection_exceeds_target(data_root: Path, target: str) -> bool:
+    """Whether the durable pointer or runnable selection is newer than target."""
+    pointer = read_pointer(data_root)
+    versions: list[str] = []
+    if pointer is not None:
+        versions.append(pointer.version)
+    selection = active_environment(data_root)
+    version = selection.version
+    if version is None and selection.python.is_file():
+        version = environment_version(selection.root)
+    if version is not None:
+        versions.append(version)
+    target_version = Version(target)
+    for value in versions:
+        try:
+            if Version(value) > target_version:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _proof_warning(reason: str) -> None:
+    logger.warning("首次安装证明无效（%s）", reason)
+
+
+def _read_bounded(path: Path, limit: int) -> bytes | None:
+    try:
+        with path.open("rb") as handle:
+            payload = handle.read(limit + 1)
+    except OSError:
+        return None
+    return payload if len(payload) <= limit else None
+
+
+def _valid_provision_journal_payload(path: Path) -> dict | None:
+    if _is_link(path) or not path.is_file():
+        return None
+    raw = _read_bounded(path, 4096)
+    if raw is None:
+        return None
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    name = payload.get("name")
+    target = payload.get("target")
+    oid = payload.get("oid")
+    if not isinstance(name, str) or not re.fullmatch(r"memora_[a-f0-9]{32}", name):
+        return None
+    if isinstance(oid, bool) or not isinstance(oid, int) or oid <= 0:
+        return None
+    if not isinstance(target, str) or not target:
+        return None
+    return payload
+
+
+def _first_install_proof_precheck(
+    data_root: Path,
+) -> tuple[URL, URL, int] | None:
+    """Verify deploy/config/provision files agree before any network probe."""
+    layout = RuntimeEnvironments.for_root(data_root)
+    journal = layout.provision_journal
+    if _is_link(journal) or not journal.is_file():
+        return None
+    raw = _read_bounded(journal, 4096)
+    if raw is None:
+        _proof_warning("journal_too_large_or_unreadable")
+        return None
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        _proof_warning("journal_invalid_encoding_or_json")
+        return None
+    if not isinstance(payload, dict):
+        _proof_warning("journal_not_object")
+        return None
+    name = payload.get("name")
+    target = payload.get("target")
+    oid = payload.get("oid")
+    if not isinstance(name, str) or not re.fullmatch(r"memora_[a-f0-9]{32}", name):
+        _proof_warning("journal_invalid_name")
+        return None
+    if isinstance(oid, bool) or not isinstance(oid, int) or oid <= 0:
+        _proof_warning("journal_invalid_oid")
+        return None
+    if not isinstance(target, str) or not target:
+        _proof_warning("journal_invalid_target")
+        return None
+    deployment = layout.deployment_file
+    if _is_link(deployment) or not deployment.is_file():
+        return None
+    try:
+        saved = read_deployment(deployment)
+    except (RuntimeError, ValueError, OSError):
+        _proof_warning("deployment_invalid")
+        return None
+    if not saved.database_url:
+        return None
+    try:
+        platform_url = make_url(saved.database_url)
+    except (ValueError, TypeError, ArgumentError):
+        _proof_warning("platform_url_invalid")
+        return None
+    if platform_url.get_backend_name() != "postgresql":
+        return None
+    if target != platform_url.render_as_string(hide_password=True):
+        _proof_warning("target_mismatch")
+        return None
+    shared = SharedEngineStorage.for_root(data_root)
+    config_file = shared.config_file
+    if _is_link(config_file) or not config_file.is_file():
+        return None
+    raw_config = _read_bounded(config_file, 1024 * 1024)
+    if raw_config is None:
+        _proof_warning("engine_config_unreadable")
+        return None
+    try:
+        config = json.loads(raw_config.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        _proof_warning("engine_config_invalid")
+        return None
+    if not isinstance(config, dict) or config.get("database_backend") != "postgres":
+        return None
+    engine_database_url = config.get("database_url")
+    if not isinstance(engine_database_url, str):
+        return None
+    try:
+        engine_url = make_url(engine_database_url)
+    except (ValueError, TypeError, ArgumentError):
+        _proof_warning("engine_url_invalid")
+        return None
+    if engine_url.get_backend_name() != "postgresql":
+        return None
+    if engine_url.database != "basic_memory_shared":
+        _proof_warning("engine_database_mismatch")
+        return None
+    if (
+        engine_url.host,
+        engine_url.port,
+        engine_url.username,
+        engine_url.password,
+    ) != (
+        platform_url.host,
+        platform_url.port,
+        platform_url.username,
+        platform_url.password,
+    ):
+        _proof_warning("engine_connection_mismatch")
+        return None
+    return platform_url, engine_url, oid
+
+
+async def _verify_first_install_database_async(
+    platform_url: URL, engine_url: URL, oid: int
+) -> bool:
+    def connect_args(url: URL, database: str) -> dict[str, object]:
+        return {
+            "host": url.host or "localhost",
+            "port": url.port or 5432,
+            "user": url.username,
+            "password": url.password,
+            "database": database,
+            "timeout": 5,
+            "command_timeout": 5,
+        }
+
+    try:
+        async with asyncio.timeout(10):
+            platform = await asyncpg.connect(
+                **connect_args(platform_url, platform_url.database or "postgres")
+            )
+            try:
+                row = await platform.fetchrow(
+                    "SELECT oid, datdba = (SELECT oid FROM pg_roles "
+                    "WHERE rolname = current_user) AS owned "
+                    "FROM pg_database WHERE datname = $1",
+                    engine_url.database,
+                )
+                if row is None or not row["owned"] or int(row["oid"]) != oid:
+                    return False
+            finally:
+                await platform.close(timeout=5)
+            engine = await asyncpg.connect(
+                **connect_args(engine_url, engine_url.database or "postgres")
+            )
+            try:
+                relations = await engine.fetchval(
+                    "SELECT count(*) FROM pg_class c "
+                    "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE n.nspname NOT LIKE 'pg\\_%' "
+                    "AND n.nspname <> 'information_schema' "
+                    "AND c.relkind IN ('r','p','v','m','S','f')"
+                )
+                schemas = await engine.fetchval(
+                    "SELECT count(*) FROM pg_namespace "
+                    "WHERE nspname NOT LIKE 'pg\\_%' "
+                    "AND nspname <> 'information_schema' AND nspname <> 'public'"
+                )
+                return not relations and not schemas
+            finally:
+                await engine.close(timeout=5)
+    except (
+        OSError,
+        TimeoutError,
+        ValueError,
+        TypeError,
+        asyncpg.PostgresError,
+        asyncpg.InterfaceError,
+    ):
+        return False
+
+
+def _verify_first_install_database(
+    platform_url: URL, engine_url: URL, oid: int
+) -> bool:
+    """Bounded network check of the actual engine database OID/owner/state."""
+
+    async def run() -> bool:
+        return await _verify_first_install_database_async(platform_url, engine_url, oid)
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(run())
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return bool(pool.submit(asyncio.run, run()).result())
+
+
+def first_install_proof(data_root: Path) -> bool:
+    """Whether this deployment proves the wizard created a fresh empty engine DB."""
+    precheck = _first_install_proof_precheck(data_root)
+    if precheck is None:
+        return False
+    platform_url, engine_url, oid = precheck
+    verified = _verify_first_install_database(platform_url, engine_url, oid)
+    if not verified:
+        _proof_warning("database_verification_failed")
+    return verified
+
+
+def deployment_uses_postgres(data_root: Path) -> bool:
+    """Whether the deployment is configured for a PostgreSQL platform/engine DB."""
+    layout = RuntimeEnvironments.for_root(data_root)
+    deployment = layout.deployment_file
+    if deployment.exists() or _is_link(deployment):
+        if _is_link(deployment) or not deployment.is_file():
+            return True
+        try:
+            saved = read_deployment(deployment)
+        except (RuntimeError, ValueError, OSError):
+            return True
+        if not saved.database_url:
+            return False
+        try:
+            return make_url(saved.database_url).get_backend_name() == "postgresql"
+        except (ValueError, TypeError, ArgumentError):
+            return True
+    try:
+        config = load_config(data_root)
+    except (RuntimeError, ValueError, OSError):
+        return True
+    if config is None:
+        return False
+    try:
+        return make_url(config.database_url).get_backend_name() == "postgresql"
+    except (ValueError, TypeError, ArgumentError):
+        return True
+
+
+def database_configuration_parseable(
+    data_root: Path, storages: list[UserStorage | SharedEngineStorage]
+) -> bool:
+    """Whether the trusted deployment and engine database URLs can be parsed."""
+    layout = RuntimeEnvironments.for_root(data_root)
+    deployment = layout.deployment_file
+    if deployment.exists() or _is_link(deployment):
+        if _is_link(deployment) or not deployment.is_file():
+            return False
+        try:
+            saved = read_deployment(deployment)
+        except (RuntimeError, ValueError, OSError):
+            return False
+        if saved.database_url:
+            try:
+                make_url(saved.database_url)
+            except (ValueError, TypeError, ArgumentError):
+                return False
+    else:
+        try:
+            config = load_config(data_root)
+        except (RuntimeError, ValueError, OSError):
+            return False
+        if config is not None:
+            try:
+                make_url(config.database_url)
+            except (ValueError, TypeError, ArgumentError):
+                return False
+    for storage in storages:
+        config_file = storage.config_file
+        if not config_file.exists():
+            continue
+        try:
+            payload = json.loads(config_file.read_text("utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(payload, dict):
+            return False
+        if payload.get("database_backend") != "postgres":
+            continue
+        database_url = payload.get("database_url")
+        if database_url is None:
+            continue
+        if not isinstance(database_url, str):
+            return False
+        try:
+            make_url(database_url)
+        except (ValueError, TypeError, ArgumentError):
+            return False
+    return True
+
+
+def discard_first_install_proof(data_root: Path) -> None:
+    """Clear the wizard provisioning proof after a successful engine switch."""
+    layout = RuntimeEnvironments.for_root(data_root)
+    journal = layout.provision_journal
+    if _is_link(journal):
+        raise StoragePathViolation("首次安装证明文件无效")
+    if not journal.exists():
+        return
+    if _valid_provision_journal_payload(journal) is None:
+        logger.warning("首次安装证明文件损坏，保留原文件")
+        return
+    try:
+        journal.unlink(missing_ok=True)
+    except OSError:
+        logger.warning("首次安装成功后无法清理安装证明文件")
 
 
 def new_pointer(environment_id: str, version: str) -> RuntimePointer:
@@ -464,4 +850,8 @@ def remove_environment(data_root: Path, environment_id: str) -> None:
         raise StoragePathViolation("Engine environment is outside its root")
     if _is_link(root):
         raise StoragePathViolation("Engine environment is a link")
-    shutil.rmtree(root, ignore_errors=True)
+    if not root.exists():
+        return
+    shutil.rmtree(root)
+    if root.exists() or _is_link(root):
+        raise OSError("Engine environment could not be removed")

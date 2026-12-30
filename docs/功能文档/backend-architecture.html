@@ -1058,9 +1058,11 @@
             <small>当前架构　/　记忆引擎</small>
             <h2>一套 Basic Memory 安装，多个工作区进程</h2>
             <p>
-              Basic Memory
-              可以独立安装和升级，<b>目前不支持插拔其他记忆引擎</b>。管理员选择一个全平台版本。工作区、项目和
-              Agent 都没有独立的引擎选择器。
+              日常业务对 Basic Memory 的调用已收进
+              <code>application/ports/engine.py</code> 的
+              <code>KnowledgeEngine</code> 分面端口，BM 实现集中在
+              <code>infrastructure/engines/basic_memory/</code>，并有
+              <code>FakeEngine</code> 契约替身。但目前<b>只有 Basic Memory 一种生产实现</b>，没有引擎注册表或插件加载器，也不能按部署、工作区或项目选择、并存多个引擎。管理员仍选择一个全平台版本。
             </p>
           </div>
           <div class="stats">
@@ -1167,17 +1169,23 @@
             <tbody>
               <tr>
                 <th>记忆引擎产品</th>
-                <td><strong>固定</strong> Basic Memory</td>
+                <td><strong>固定</strong> Basic Memory（唯生产实现）</td>
                 <td>
-                  由后端代码指定。没有引擎注册表、插件加载器或按项目路由的接口。
+                  日常路径只依赖 <code>KnowledgeEngine</code> 端口，测试可用
+                  <code>FakeEngine</code>。生产装配仍由
+                  <code>infrastructure/engines/factory.py</code> 指定；没有插件加载器、多引擎并存或按工作区 / 项目路由的接口。
                 </td>
               </tr>
               <tr>
                 <th>引擎版本</th>
-                <td>全平台一个版本</td>
+                <td>全平台一个版本；升级走受控切换</td>
                 <td>
-                  管理员在后台「引擎管理」中安装或升级。不能让 A、B
-                  同时使用两个版本。升级前需核对索引兼容性，没有自动回滚。
+                  S2 起后台只读，旧「引擎管理」页与安装/升级/取消写接口已退役（管理员 410，
+                  无副作用），引擎同步只由部署进程在启动/受控重启时执行，不能让 A、B
+                  同时使用两个版本。升级先做候选环境预检并生成、核验恢复点，再停旧进程切换指针并做业务复验；
+                  失败按恢复点自动恢复（<code>rolled_back</code>），无法完整恢复则进入
+                  <code>maintenance_blocked</code>。没有手动引擎回滚接口；进程重启只标记中断，不自动重放；
+                  平台概览只读展示任务 ID、进度与恢复提示。
                 </td>
               </tr>
               <tr>
@@ -1214,40 +1222,53 @@
           </table>
         </div>
         <details class="panel evidence">
-          <summary>为什么有 BasicMemoryAdapter，仍不能直接换引擎？</summary>
+          <summary>为什么有了 KnowledgeEngine 端口，仍不能直接换引擎？</summary>
           <p>
-            这个类封装了部分文件预览、图谱和单项目搜索。联合检索还会直接查询引擎数据库，安装、启动、配置和同步也各自依赖
-            Basic Memory 的约定。只替换这一个类，其他环节仍会调用原引擎。
+            日常业务主链路（启停、项目登记、检索、索引、配置、代理）已经收进分面端口
+            <code>KnowledgeEngine</code>，<code>application/</code> 与 <code>api/</code>
+            只依赖端口，BM 细节集中在
+            <code>infrastructure/engines/basic_memory/</code>。但“端口已收口”不等于“可插拔多引擎”：生产实现仍只有 BM，
+            升级 / 预检 / 恢复点也尚未收进端口的 <code>upgrades</code> 槽位。
           </p>
           <ol>
             <li>
-              <b>安装与启动</b>　<code>infrastructure/runtime/packages.py</code>
-              安装 <code>basic-memory=={version}</code>。<code
-                >runtime_server.py</code
-              >
-              启动 <code>basic_memory.api.app:app</code>。<code
-                >manager.py</code
-              >
-              按工作区目录管理进程。
+              <b>端口与组装</b>　<code>application/ports/engine.py</code> 定义 5 个必选端口
+              （<code>EngineRuntimePort</code>、<code>ProjectRegistryPort</code>、<code>SearchEnginePort</code>、<code>IndexingPort</code>、<code>EngineConfigPort</code>）、
+              可选 <code>EngineProxyPort</code> 与预留 <code>upgrades: object | None</code>；
+              <code>domain/engine.py</code> 提供 <code>EngineCapabilities</code>、纯值对象与统一错误；
+              <code>infrastructure/engines/factory.py</code> 是唯一组装入口，
+              <code>fake.py</code> 提供契约替身。没有插件注册表，也没有按部署 / 工作区 / 项目选择引擎。
             </li>
             <li>
-              <b>登记与同步</b>　<code>infrastructure/config.py</code>
-              写入项目清单，<code>application/projects.py</code> 调用
-              <code>POST /v2/projects/config/sync</code
-              >。项目表保存上游项目编号，没有引擎类型字段。
+              <b>BM 实现集中</b>　<code>basic_memory/runtime.py</code> 持有进程表、回环端口与部署级互斥锁；
+              <code>runtime_server.py</code> / <code>worker.py</code> 负责子进程入口；
+              <code>config_store.py</code>、<code>registry_client.py</code>、<code>search_client.py</code>、
+              <code>indexing_adapter.py</code>、<code>proxy_client.py</code>、<code>db_inspector.py</code>
+              分别实现各端口；<code>dialect.py</code> 吸收上游 HTTP 协议与数据库 Schema 差异，
+              <code>storage.py</code> 收口目录布局。项目表仍只保存上游项目编号，没有引擎类型字段。
             </li>
             <li>
-              <b>查询与校验</b>　<code>infrastructure/notes/views.py</code>
-              从引擎 project 表匹配目录、外部 UUID 和内部编号。<code
-                >application/search.py</code
-              >
-              核对映射，<code>infrastructure/notes/adapter.py</code> 调用
-              <code>QUERY /v2/search/</code>，再从授权目录读取预览。
+              <b>尚未收口的边界</b>　C1/C2 的
+              <code>application/engine_preflight.py</code>、<code>engine_switch.py</code>、
+              <code>engine_recovery.py</code>、<code>installations.py</code> 与平台升级
+              <code>updates.py</code> 仍经 <code>manager.py</code> 薄转发层读写
+              <code>BasicMemoryRuntime</code> 的锁与进程状态；<code>tests/test_architecture.py</code>
+              的 AST 守卫仅对这些模块和首启 PostgreSQL 保留最小显式豁免。二期需收口为
+              <code>EngineUpgradePort</code> 才能移除兼容壳与豁免；真正多引擎并存还需版本化 Alembic 迁移。
+            </li>
+            <li>
+              <b>两类升级 / 回滚不要混淆</b>　引擎升级是候选环境预检 → 恢复点核验 → 停旧进程 →
+              切换 <code>engine-runtime.json</code> → 业务复验，失败自动恢复或维护阻断，没有手动引擎回滚；
+              平台自升级是下载 wheel → 隔离导入与 <code>db upgrade</code> → 切换
+              <code>releases/current.json</code>（保留 3 个旧版本）→ 重启，显式
+              <code>POST /api/admin/update/rollback?version=</code> 只切指针、<b>不回退数据库 schema</b>。
+              两者与预检、索引维护共用部署级互斥，冲突返回 <code>409</code>；重启对中断任务只标记
+              <code>interrupted</code>，不自动重放。
             </li>
           </ol>
           <small
-            >以上路径均相对于 backend/memora/。安装范围见
-            ADR-0002，成员与检索规则见 ADR-0004、ADR-0005。</small
+            >以上路径均相对于 backend/memora/。引擎接口边界见 ADR-0015，清理与恢复点见
+            ADR-0002，平台自身升级 / 回滚见 ADR-0011，成员与检索规则见 ADR-0004、ADR-0005。</small
           >
         </details>
       </section>
@@ -1378,10 +1399,12 @@
       <section id="evolution">
         <div class="flex">
           <h2>如果以后要接入第二种引擎</h2>
-          <span class="proposal">设计建议 · 尚未实现</span>
+          <span class="proposal">端口层已落地 · 多引擎选择尚未实现</span>
         </div>
         <p>
-          先决定在哪一层做选择。选择范围越细，同时查询多个项目时需要协调的引擎就越多。
+          首轮已把日常业务路径收进 <code>KnowledgeEngine</code> 端口与
+          <code>application/ports/engine.py</code>，但还没有第二套生产实现或选择器。下面仍是设计建议：
+          先决定在哪一层做选择，选择范围越细，同时查询多个项目时需要协调的引擎就越多。
         </p>
         <div class="phases">
           <div class="panel">
@@ -1412,12 +1435,15 @@
             <span>→</span>
             <div>按工作区选择引擎<small>读取绑定与能力清单</small></div>
             <span>→</span>
-            <div>对应适配器<small>Basic Memory 或其他实现</small></div>
+            <div>KnowledgeEngine 端口<small>已定义；实现仍仅 Basic Memory</small></div>
           </div>
           <ol>
             <li>
               <b>统一接口。</b
-              >每个适配器负责安装或连接、健康检查、同步、检索、重建索引。明确声明能否限定项目范围、支持哪些检索模式。
+              >5 个核心端口（运行时、项目登记、检索、索引、配置）与
+              <code>EngineCapabilities</code> 已在 <code>application/ports/engine.py</code>、
+              <code>domain/engine.py</code> 落地；适配器明确声明能否限定项目范围、支持哪些检索模式。
+              升级 / 预检 / 恢复点待收进预留的 <code>upgrades</code> 槽位（<code>EngineUpgradePort</code>）。
             </li>
             <li>
               <b>保持隔离。</b
@@ -1426,7 +1452,8 @@
             </li>
             <li>
               <b>安全切换。</b>保留平台项目 ID、Markdown
-              原文和授权。为新引擎单独建映射和索引，校验同名文件、撤权和检索结果后再切换。保留旧映射以便回退。
+              原文和授权。为新引擎单独建映射和索引，校验同名文件、撤权和检索结果后再切换。C2 已为
+              BM 版本切换实现候选环境预检、可核验恢复点与失败自动恢复；多引擎并存仍需版本化迁移与选择器。
             </li>
           </ol>
           <p>
@@ -1452,7 +1479,7 @@
         </p>
       </div>
       <footer>
-        第三阶段实现快照 · 多引擎方案尚未实现 ·
+        端口层已落地（ADR-0015）· 多引擎选择尚未实现 ·
         示意数据，页面不连接服务。图中按职责归类，省略响应回程和部分内部调用。
       </footer>
     </main>
@@ -1640,7 +1667,7 @@
           [
             "api/notes.py · _scope / read_note",
             "infrastructure/notes/filesystem.py",
-            "infrastructure/notes/views.py",
+            "infrastructure/notes/local_views.py",
           ],
         ],
         [
@@ -1663,43 +1690,50 @@
           [
             "api/projects.py · sync_registry",
             "application/projects.py · synchronize",
+            "application/ports/engine.py · ProjectRegistryPort",
+            "infrastructure/engines/basic_memory/registry_client.py",
             "application/search.py · indexed_search",
-            "infrastructure/notes/adapter.py · scoped_search",
+            "infrastructure/engines/basic_memory/search_client.py",
           ],
         ],
         [
           "engine",
           "工作区引擎进程",
           "按需启动，工作区之间分开运行",
-          "同一工作区的多个项目使用同一个 Basic Memory API 子进程。它只监听本机回环地址，平台通过项目映射将引擎请求转给它。",
-          "引擎的数据按工作区分开。SQLite 使用各自的数据文件，PostgreSQL 使用各自的数据库。平台管理这些子进程的启动和停止。",
+          "同一工作区的多个项目使用同一个 Basic Memory API 子进程。它只监听本机回环地址，平台通过项目映射将引擎请求转给它。日常启停与代理经 KnowledgeEngine 端口进入，BM 细节收在 basic_memory/ 实现内。",
+          "引擎的数据按工作区分开。SQLite 使用各自的数据文件，PostgreSQL 使用各自的数据库。平台通过 BasicMemoryRuntime（EngineRuntimePort）管理这些子进程的启动、停止与互斥；兼容层 manager.py 只做转发。",
           [
-            "manager.py · ensure_api_server",
+            "infrastructure/engines/basic_memory/runtime.py · ensure_ready",
+            "infrastructure/engines/basic_memory/runtime_server.py",
             "api/workspace.py · _proxy_project_memory",
-            "workspace.py",
+            "application/ports/engine.py · EngineRuntimePort / EngineProxyPort",
           ],
         ],
         [
           "install",
           "后台安装任务",
           "仅管理员提交，平台一次执行一个",
-          "安装请求受理后返回 202 和任务编号，后台继续执行。重复提交正在运行的任务返回 409。登录用户都能查询当前或最近一次任务。",
-          "网页刷新后可以重新查询进度。开始和结束状态写入 installation.json，过程中的最近 12 条事件保留在内存。平台进程重启后，未完成任务标为中断。",
+          "安装请求受理后返回 202 和任务编号，后台继续执行。引擎安装/预检/切换、索引维护与平台升级共用部署级互斥，任一占用时返回 409。登录用户都能查询当前或最近一次任务。",
+          "网页刷新后可以重新查询进度。阶段状态原子写入 installation.json，过程中的最近 12 条事件保留在内存。平台重启后未完成任务标为中断，不自动重放安装或切换。",
           [
             "api/admin.py · start_installation / job_status",
             "application/installations.py · InstallationService",
+            "application/engine_preflight.py",
+            "application/engine_switch.py · application/engine_recovery.py",
           ],
         ],
         [
           "pkg",
           "共用的引擎安装环境",
           "所有工作区使用同一个安装版本",
-          "管理员选择的 Basic Memory 版本安装在平台管理的公共环境里。各工作区从这里启动自己的进程。",
-          "更换版本会停止工作区进程，后续按需启动。安装期间依赖引擎的请求可能暂不可用，本地笔记和图谱仍能使用。",
+          "管理员选择的 Basic Memory 版本先安装到候选环境（basic-memory-environments/<UUID>/），预检、生成并核验恢复点后才切换 engine-runtime.json 指针。各工作区按当前指针启动自己的进程。",
+          "预检期间已运行引擎和本地笔记仍可用；切换短窗以维护状态阻止与快照不一致的写入。复验失败自动恢复旧指针、配置、SQLite 与映射，无法完整恢复则 maintenance_blocked。",
           [
             "infrastructure/runtime/packages.py",
+            "infrastructure/runtime/environments.py",
+            "infrastructure/runtime/preflight.py",
             "application/installations.py",
-            "manager.py",
+            "application/engine_switch.py · engine_recovery.py",
           ],
         ],
       ];
@@ -1759,7 +1793,7 @@
             ["核对映射", "校验根目录和引擎编号。未同步返回 409。"],
             [
               "统一排序",
-              "Basic Memory 在指定范围执行全文、向量或混合查询。引擎不可用返回 503。",
+              "已授权项目交给 KnowledgeEngine.search（SearchEnginePort），由 Basic Memory 在指定范围执行全文、向量或混合查询；适配器二次校验命中归属。引擎不可用返回 503。",
             ],
             [
               "读取预览",
@@ -1786,15 +1820,17 @@
           "安装引擎",
           [3],
           "为什么刷新网页后还能看到安装进度？",
-          "安装由平台后台执行。网页只负责查询进度。平台本身重启会中断任务，无法从中断处续装。",
-          "POST /api/installation/install",
+          "安装由平台后台执行，按候选安装 → 能力预检 → 恢复点核验 → 停旧进程 → 切换 → 业务复验推进。网页只查询进度；平台重启把残留任务标为中断，不自动重放安装或切换。",
+          "POST /api/installation/install（410 已退役；任务由启动决策创建）",
           [
-            ["检查权限", "平台确认提交者是管理员。"],
-            ["接受任务", "返回 202。已有任务执行时返回 409。"],
-            ["安装公共版本", "停止工作区引擎进程，在共用环境中安装。"],
+            ["检查权限并拒绝", "未登录 401、普通成员 403、管理员 410，固定提示联系部署维护人员；不解析版本/幂等键、不调用任务服务。"],
+            ["受控重启创建任务", "部署进程 lifespan 中 ensure_pinned_engine 在启动资格检查通过后执行一次；一次性 MEMORA_ENGINE_RETRY_JOB_ID 仅用于受控重试。"],
+            ["候选安装与预检", "在独立解释器和候选环境安装，核验能力与兼容性并写兼容性记录；此阶段旧引擎与本地笔记仍可用。"],
+            ["生成并核验恢复点", "没有可验证恢复点（含 PostgreSQL 无本地快照）时禁止有迁移风险的切换。"],
+            ["切换与复验", "短窗停旧进程，只激活预检通过的环境并原子替换 engine-runtime.json，再做业务复验；失败自动恢复，无法完整恢复则维护阻断。"],
             [
               "重新查进度",
-              "网页轮询 GET /api/installation/job，刷新后重新查询。",
+              "平台概览与管理员只读轮询 GET /api/installation/job，刷新后重新查询；无写入入口。",
             ],
           ],
         ],

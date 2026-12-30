@@ -19,7 +19,8 @@ from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 from memora import manager
-from memora.application import engine_preflight
+from memora.application import engine_preflight, engine_switch
+from memora.application.installations import Installation
 from memora.infrastructure.project_storage import (
     PreflightSandbox,
     RuntimeEnvironments,
@@ -249,7 +250,9 @@ class CandidateInstallTests(unittest.IsolatedAsyncioTestCase):
         self.layout.ensure_environments_root()
 
     async def test_candidate_install_keeps_the_active_environment(self):
-        async def fake_run(command, progress, time_limit):
+        async def fake_run(
+            command, progress, *, idle_timeout, max_timeout=None, env_overrides=None
+        ):
             if "venv" in command:
                 python = environments.environment_python(Path(command[-1]))
                 python.parent.mkdir(parents=True, exist_ok=True)
@@ -271,7 +274,9 @@ class CandidateInstallTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(selection.root, candidate.root)
 
     async def test_failed_candidate_is_removed_and_changes_nothing(self):
-        async def failing_run(command, progress, time_limit):
+        async def failing_run(
+            command, progress, *, idle_timeout, max_timeout=None, env_overrides=None
+        ):
             if "venv" in command:
                 python = environments.environment_python(Path(command[-1]))
                 python.parent.mkdir(parents=True, exist_ok=True)
@@ -294,18 +299,65 @@ class CandidateInstallTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(packages.InstallError):
             await packages.install_candidate(self.root / "missing", "1.0.0", _progress)
 
-    async def test_install_into_an_untrusted_pointer_is_refused(self):
+    async def test_switch_refuses_an_untrusted_pointer_without_installing(self):
         self.layout.pointer_file.write_text("{oops", encoding="utf-8")
         fake_environment(self.layout.legacy_root, "1.1.0")
-        with self.assertRaises(packages.InstallError) as caught:
-            await packages.install_package(self.root, "1.0.0", _progress)
-        self.assertEqual(str(caught.exception), "runtime_selection_invalid")
+        job = Installation(action="upgrade", target="1.1.0")
+        events: list[str] = []
+
+        async def persist() -> None:
+            return None
+
+        async def forbidden_run(*args, **kwargs):
+            raise AssertionError("installer must not run")
+
+        with patch.object(packages, "_run", side_effect=forbidden_run):
+            await engine_switch.execute_switch(
+                self.root,
+                job,
+                progress=_progress,
+                on_stage=events.append,
+                persist=persist,
+                run_preflight=False,
+            )
+        self.assertEqual(job.status, "failed")
+        self.assertEqual(job.error, "runtime_selection_invalid")
+        self.assertEqual(job.failed_stage, "candidate_install")
+        self.assertEqual(self.layout.pointer_file.read_text("utf-8"), "{oops")
+        self.assertEqual(list(self.layout.environments_root.iterdir()), [])
         catalog = await packages.installation_status(self.root, local_only=True)
         self.assertFalse(catalog["installed"])
         self.assertEqual(catalog["selection_error"], "invalid_runtime_pointer")
         self.assertEqual(
             environments.environment_version(self.layout.legacy_root), "1.1.0"
         )
+
+    async def test_bad_pointer_never_creates_a_legacy_environment(self):
+        self.layout.pointer_file.write_text("{oops", encoding="utf-8")
+        self.assertFalse(
+            environments.environment_python(self.layout.legacy_root).exists()
+        )
+        job = Installation(action="install", target="1.1.0")
+
+        async def persist() -> None:
+            return None
+
+        await engine_switch.execute_switch(
+            self.root,
+            job,
+            progress=_progress,
+            on_stage=lambda stage: None,
+            persist=persist,
+            run_preflight=False,
+        )
+        self.assertEqual(job.status, "failed")
+        self.assertEqual(job.error, "runtime_selection_invalid")
+        self.assertFalse(
+            environments.environment_python(self.layout.legacy_root).exists()
+        )
+        self.assertFalse(self.layout.legacy_root.exists())
+        self.assertEqual(self.layout.pointer_file.read_text("utf-8"), "{oops")
+        self.assertEqual(list(self.layout.environments_root.iterdir()), [])
 
 
 class SandboxCopyTests(unittest.TestCase):
@@ -345,10 +397,14 @@ class SandboxCopyTests(unittest.TestCase):
             [target_root / "memory.db"],
         )
         assert_no_references(target_root, [str(self.source_root)])
-        self.assertIn(
-            str(target_root),
-            (target_root / "config" / "config.json").read_text(encoding="utf-8"),
-        )
+        source_config = self.source_root / "config" / "config.json"
+        target_config = target_root / "config" / "config.json"
+        original = json.loads(source_config.read_text(encoding="utf-8"))
+        copied = json.loads(target_config.read_text(encoding="utf-8"))
+        self.assertEqual(original["projects"]["main"]["path"], str(self.source_root))
+        self.assertEqual(copied["projects"]["main"]["path"], str(target_root))
+        self.assertEqual(copied["projects"]["main"]["mode"], "local")
+        self.assertEqual(sandbox_manifest(self.source_root), self.source_manifest)
         self.assertIn(
             str(target_root),
             (target_root / "notes" / "周报.md").read_text(encoding="utf-8"),
@@ -388,6 +444,692 @@ class SandboxCopyTests(unittest.TestCase):
         (target_root / "escape").symlink_to(self.base)
         with self.assertRaises(PreflightIsolationError):
             assert_no_references(target_root, [str(self.source_root)])
+
+    def test_windows_style_config_values_rewrite_without_host_path_parsing(self):
+        candidate = self.base / "windows-candidate"
+        config_path = candidate / "config" / "config.json"
+        config_path.parent.mkdir(parents=True)
+        old_root = r"C:\Users\张三\资料 库\preflight"
+        new_root = r"C:\Users\张三\资料 库\preflight-candidate"
+        old_fixture_url = "http://127.0.0.1:4321"
+        new_fixture_url = "http://127.0.0.1:43210"
+        old_database_url = "postgresql+asyncpg://u:p@localhost/old_db"
+        new_database_url = "postgresql+asyncpg://u:p@localhost/new_db"
+        payload = {
+            "projects": {
+                "main": old_root,
+                "p_one": {
+                    "path": old_root + r"\工作 目录",
+                    "mode": "local",
+                    "custom": [1, True, "保留"],
+                    "nested": {"x": 3},
+                },
+                "similar": {
+                    "path": r"C:\Users\张三\资料 库\preflight-copy\其他",
+                    "mode": "local",
+                },
+            },
+            "memora_isolated_projects": {"old": old_root + r"\旧项目"},
+            "default_project": "p_one",
+            "semantic_embedding_cache_dir": old_root + r"\preflight-cache",
+            "semantic_embedding_api_base": old_fixture_url + "/v1",
+            "reranker_api_base": old_fixture_url + "/v1",
+            "database_url": old_database_url,
+            "count": 7,
+            "enabled": True,
+            "tags": ["a", 2],
+            "unknown": "keep-me",
+        }
+        config_path.write_text(
+            json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+        )
+        rewrite_sandbox_references(
+            candidate,
+            {
+                old_root: new_root,
+                "127.0.0.1:4321": "127.0.0.1:43210",
+                old_fixture_url: new_fixture_url,
+                old_database_url: new_database_url,
+                "old_db": "new_db",
+            },
+            [],
+            [config_path],
+        )
+        rewritten = json.loads(config_path.read_text(encoding="utf-8"))
+        self.assertEqual(rewritten["projects"]["main"], new_root)
+        self.assertEqual(
+            rewritten["projects"]["p_one"]["path"], new_root + r"\工作 目录"
+        )
+        self.assertEqual(rewritten["projects"]["p_one"]["custom"], [1, True, "保留"])
+        self.assertEqual(rewritten["projects"]["p_one"]["nested"], {"x": 3})
+        self.assertEqual(
+            rewritten["projects"]["similar"]["path"],
+            r"C:\Users\张三\资料 库\preflight-copy\其他",
+        )
+        self.assertEqual(
+            rewritten["memora_isolated_projects"]["old"], new_root + r"\旧项目"
+        )
+        self.assertEqual(rewritten["default_project"], "p_one")
+        self.assertEqual(
+            rewritten["semantic_embedding_cache_dir"], new_root + r"\preflight-cache"
+        )
+        self.assertEqual(
+            rewritten["semantic_embedding_api_base"], new_fixture_url + "/v1"
+        )
+        self.assertEqual(rewritten["reranker_api_base"], new_fixture_url + "/v1")
+        self.assertEqual(rewritten["database_url"], new_database_url)
+        for key in ("count", "enabled", "tags", "unknown"):
+            self.assertEqual(rewritten[key], payload[key])
+
+    def test_unchanged_config_and_text_keep_exact_bytes(self):
+        target_root = self.base / "unchanged-candidate"
+        copy_sandbox_tree(self.source_root, target_root)
+        config_path = target_root / "config" / "config.json"
+        original_config = config_path.read_bytes()
+        note_path = target_root / "notes" / "周报.md"
+        note_path.write_text("# 无路径正文\n\n保持原样。\n", encoding="utf-8")
+        original_note = note_path.read_bytes()
+        rewrite_sandbox_references(
+            target_root,
+            {str(self.base / "unrelated-source"): str(target_root)},
+            [target_root / "memory.db"],
+        )
+        self.assertEqual(config_path.read_bytes(), original_config)
+        self.assertEqual(note_path.read_bytes(), original_note)
+
+    def test_markdown_and_sqlite_rewrite_paths_and_ports(self):
+        source = self.base / "port-source"
+        target = self.base / "port-target"
+        source.mkdir()
+        (source / "notes").mkdir()
+        (source / "notes" / "周报.md").write_text(
+            f"记录位置 {source}\n"
+            f"相似目录 {source}-copy\n"
+            "提供方 http://127.0.0.1:4321/v1\n"
+            "保留正文 4321\n",
+            encoding="utf-8",
+        )
+        with closing(sqlite3.connect(source / "memory.db")) as database:
+            database.execute(
+                "CREATE TABLE project (id INTEGER, path TEXT, similar TEXT, note TEXT)"
+            )
+            database.execute(
+                "INSERT INTO project VALUES (1, ?, ?, ?)",
+                (
+                    str(source),
+                    f"{source}-copy",
+                    "提供方 http://127.0.0.1:4321/v1 保留 4321",
+                ),
+            )
+            database.execute("CREATE TABLE numbers (value INTEGER)")
+            database.execute("INSERT INTO numbers VALUES (4321)")
+            database.commit()
+        original_manifest = sandbox_manifest(source)
+        copy_sandbox_tree(source, target)
+        rewrite_sandbox_references(
+            target,
+            {
+                str(source): str(target),
+                "127.0.0.1:4321": "127.0.0.1:43210",
+                "http://127.0.0.1:4321": "http://127.0.0.1:43210",
+            },
+            [target / "memory.db"],
+        )
+        self.assertEqual(sandbox_manifest(source), original_manifest)
+        note = (target / "notes" / "周报.md").read_text(encoding="utf-8")
+        self.assertIn(f"记录位置 {target}\n", note)
+        self.assertIn(f"相似目录 {source}-copy\n", note)
+        self.assertIn("提供方 http://127.0.0.1:43210/v1\n", note)
+        self.assertIn("保留正文 4321\n", note)
+        with closing(sqlite3.connect(target / "memory.db")) as database:
+            row = database.execute(
+                "SELECT path, similar, note FROM project WHERE id = 1"
+            ).fetchone()
+            number = database.execute("SELECT value FROM numbers").fetchone()
+        self.assertEqual(row[0], str(target))
+        self.assertEqual(row[1], f"{source}-copy")
+        self.assertEqual(row[2], "提供方 http://127.0.0.1:43210/v1 保留 4321")
+        self.assertEqual(number, (4321,))
+        preflight_module.assert_no_references(target, [str(source)])
+
+    def test_residual_check_uses_the_same_boundary_semantics_as_rewrite(self):
+        source = self.base / "boundary-source"
+        target = self.base / "boundary-target"
+        source.mkdir()
+        (source / "notes").mkdir()
+        (source / "notes" / "相似.md").write_text(
+            f"相似目录 {source}-copy\n", encoding="utf-8"
+        )
+        copy_sandbox_tree(source, target)
+        rewrite_sandbox_references(target, {str(source): str(target)}, [])
+        preflight_module.assert_no_references(target, [str(source)])
+        (target / "notes" / "stale.md").write_text(
+            f"未迁移引用 {source}\n", encoding="utf-8"
+        )
+        with self.assertRaises(PreflightIsolationError):
+            preflight_module.assert_no_references(target, [str(source)])
+
+    def test_sqlite_without_rowid_matches_regular_table_rewrite(self):
+        source = self.base / "sqlite-source"
+        target = self.base / "sqlite-target"
+        source.mkdir()
+        old_url = "http://127.0.0.1:4321/v1"
+        new_url = "http://127.0.0.1:43210/v1"
+        with closing(sqlite3.connect(source / "memory.db")) as database:
+            database.execute(
+                "CREATE TABLE regular ("
+                "id INTEGER PRIMARY KEY, path TEXT, similar TEXT, note TEXT, number INTEGER)"
+            )
+            database.execute(
+                "CREATE TABLE strict ("
+                "k TEXT PRIMARY KEY, path TEXT, similar TEXT, note TEXT, "
+                "number INTEGER) WITHOUT ROWID"
+            )
+            database.execute(
+                "CREATE TABLE composite ("
+                "k1 TEXT, k2 INTEGER, path TEXT, similar TEXT, "
+                "PRIMARY KEY (k1, k2)) WITHOUT ROWID"
+            )
+            values = (
+                str(source),
+                f"{source}-copy",
+                f"提供方 {old_url} 保留 4321",
+                4321,
+            )
+            database.execute("INSERT INTO regular VALUES (1, ?, ?, ?, ?)", values)
+            database.execute(
+                "INSERT INTO strict VALUES (?, ?, ?, ?, ?)",
+                ("row-1", *values),
+            )
+            database.execute(
+                "INSERT INTO composite VALUES (?, ?, ?, ?)",
+                ("row", 1, values[0], values[1]),
+            )
+            database.commit()
+        copy_sandbox_tree(source, target)
+        rewrite_sandbox_references(
+            target,
+            {
+                str(source): str(target),
+                "127.0.0.1:4321": "127.0.0.1:43210",
+                "http://127.0.0.1:4321": "http://127.0.0.1:43210",
+            },
+            [target / "memory.db"],
+        )
+        expected = (
+            str(target),
+            f"{source}-copy",
+            f"提供方 {new_url} 保留 4321",
+            4321,
+        )
+        with closing(sqlite3.connect(target / "memory.db")) as database:
+            regular = database.execute(
+                "SELECT path, similar, note, number FROM regular WHERE id = 1"
+            ).fetchone()
+            strict = database.execute(
+                "SELECT path, similar, note, number FROM strict WHERE k = 'row-1'"
+            ).fetchone()
+            composite = database.execute(
+                "SELECT path, similar FROM composite WHERE k1 = 'row' AND k2 = 1"
+            ).fetchone()
+        self.assertEqual(regular, expected)
+        self.assertEqual(strict, expected)
+        self.assertEqual(composite, (str(target), f"{source}-copy"))
+
+    def test_sqlite_declared_rowid_column_preserves_each_record(self):
+        source = self.base / "rowid-name-source"
+        target = self.base / "rowid-name-target"
+        source.mkdir()
+        with closing(sqlite3.connect(source / "memory.db")) as database:
+            database.execute(
+                "CREATE TABLE records ("
+                "_rowid_ TEXT, label TEXT, path TEXT, note BLOB, nullable TEXT)"
+            )
+            database.executemany(
+                "INSERT INTO records VALUES (?, ?, ?, ?, ?)",
+                [
+                    (
+                        "shared",
+                        name,
+                        str(source / name),
+                        b"\x00\xff" + name.encode("ascii"),
+                        None,
+                    )
+                    for name in ("alpha", "beta")
+                ],
+            )
+            database.commit()
+        copy_sandbox_tree(source, target)
+        rewrite_sandbox_references(
+            target, {str(source): str(target)}, [target / "memory.db"]
+        )
+        with closing(sqlite3.connect(target / "memory.db")) as database:
+            actual = database.execute(
+                "SELECT _rowid_, label, path, note, nullable "
+                "FROM records ORDER BY label"
+            ).fetchall()
+        self.assertEqual(
+            actual,
+            [
+                (
+                    "shared",
+                    name,
+                    str(target / name),
+                    b"\x00\xff" + name.encode("ascii"),
+                    None,
+                )
+                for name in ("alpha", "beta")
+            ],
+        )
+        preflight_module.assert_no_references(target, [str(source)])
+
+    def test_sqlite_update_keeps_unchanged_columns_out_of_set_clause(self):
+        source = self.base / "trigger-source"
+        target = self.base / "trigger-target"
+        source.mkdir()
+        with closing(sqlite3.connect(source / "memory.db")) as database:
+            database.executescript(
+                "CREATE TABLE project ("
+                "id INTEGER PRIMARY KEY, path TEXT, title TEXT);"
+                "CREATE TABLE title_history (title TEXT);"
+                "CREATE TRIGGER log_title AFTER UPDATE OF title ON project "
+                "BEGIN INSERT INTO title_history VALUES (NEW.title); END;"
+            )
+            database.execute(
+                "INSERT INTO project VALUES (1, ?, ?)",
+                (str(source), "unchanged"),
+            )
+            database.commit()
+        copy_sandbox_tree(source, target)
+        rewrite_sandbox_references(
+            target, {str(source): str(target)}, [target / "memory.db"]
+        )
+        with closing(sqlite3.connect(target / "memory.db")) as database:
+            self.assertEqual(
+                database.execute("SELECT path, title FROM project").fetchone(),
+                (str(target), "unchanged"),
+            )
+            self.assertEqual(
+                database.execute("SELECT count(*) FROM title_history").fetchone()[0],
+                0,
+            )
+
+    def test_sqlite_table_without_reliable_row_key_is_refused(self):
+        source = self.base / "ambiguous-source"
+        source.mkdir()
+        database_path = source / "memory.db"
+        with closing(sqlite3.connect(database_path)) as database:
+            database.execute(
+                'CREATE TABLE ambiguous ("rowid" TEXT, "_rowid_" TEXT, '
+                '"oid" TEXT, path TEXT)'
+            )
+            database.executemany(
+                "INSERT INTO ambiguous VALUES (?, ?, ?, ?)",
+                [
+                    ("same", "same", "same", str(source / "one")),
+                    ("same", "same", "same", str(source / "two")),
+                ],
+            )
+            database.commit()
+        original = database_path.read_bytes()
+        with self.assertRaises(PreflightIsolationError):
+            rewrite_sandbox_references(
+                source,
+                {
+                    str(source / "one"): str(self.base / "new-one"),
+                    str(source / "two"): str(self.base / "new-two"),
+                },
+                [database_path],
+            )
+        self.assertEqual(database_path.read_bytes(), original)
+
+    def test_sqlite_without_rowid_table_options_are_recognized(self):
+        for options in (
+            "WITHOUT ROWID",
+            "STRICT, WITHOUT ROWID",
+            "WITHOUT ROWID, STRICT",
+            "WITHOUT  ROWID",
+        ):
+            with self.subTest(options=options):
+                folder = self.base / f"options-{uuid4().hex}"
+                folder.mkdir()
+                database_path = folder / "memory.db"
+                with closing(sqlite3.connect(database_path)) as database:
+                    database.execute(
+                        "CREATE TABLE items (id INTEGER PRIMARY KEY, path TEXT) "
+                        + options
+                    )
+                    database.execute(
+                        "INSERT INTO items VALUES (1, ?)", (str(folder / "source"),)
+                    )
+                    database.commit()
+                rewrite_sandbox_references(
+                    folder,
+                    {str(folder / "source"): str(folder / "target")},
+                    [database_path],
+                )
+                with closing(sqlite3.connect(database_path)) as database:
+                    row = database.execute("SELECT * FROM items").fetchone()
+                self.assertEqual(row, (1, str(folder / "target")))
+
+    def test_sqlite_nullable_fallback_keys_are_refused_without_partial_changes(
+        self,
+    ):
+        for name, schema, insert in (
+            (
+                "single-null",
+                "CREATE TABLE a_valid ("
+                "rowid TEXT, _rowid_ TEXT, oid TEXT, "
+                "id TEXT PRIMARY KEY, path TEXT);"
+                "CREATE TABLE b_nullable ("
+                "rowid TEXT, _rowid_ TEXT, oid TEXT, "
+                "id TEXT PRIMARY KEY, path TEXT)",
+                [
+                    ("a_valid", ("ok", "old-a")),
+                    ("b_nullable", (None, "old-b")),
+                ],
+            ),
+            (
+                "composite-null",
+                "CREATE TABLE a_valid ("
+                "rowid TEXT, _rowid_ TEXT, oid TEXT, "
+                "id TEXT PRIMARY KEY, path TEXT);"
+                "CREATE TABLE b_composite ("
+                "rowid TEXT, _rowid_ TEXT, oid TEXT, "
+                "k1 TEXT, k2 TEXT, path TEXT, PRIMARY KEY (k1, k2))",
+                [
+                    ("a_valid", ("ok", "old-a")),
+                    ("b_composite", (None, "x", "old-b")),
+                ],
+            ),
+        ):
+            with self.subTest(name=name):
+                folder = self.base / f"nullable-{uuid4().hex}"
+                folder.mkdir()
+                database_path = folder / "memory.db"
+                with closing(sqlite3.connect(database_path)) as database:
+                    database.executescript(schema)
+                    for table, values in insert:
+                        if table in {"a_valid", "b_nullable"}:
+                            database.execute(
+                                f"INSERT INTO {table} (id, path) VALUES (?, ?)",
+                                values,
+                            )
+                        else:
+                            database.execute(
+                                f"INSERT INTO {table} (k1, k2, path) VALUES (?, ?, ?)",
+                                values,
+                            )
+                    database.commit()
+                old_a = str(folder / "old-a")
+                old_b = str(folder / "old-b")
+                with closing(sqlite3.connect(database_path)) as database:
+                    database.execute(
+                        "UPDATE a_valid SET path = ? WHERE id = 'ok'", (old_a,)
+                    )
+                    if name == "single-null":
+                        database.execute(
+                            "UPDATE b_nullable SET path = ? WHERE id IS NULL",
+                            (old_b,),
+                        )
+                    else:
+                        database.execute(
+                            "UPDATE b_composite SET path = ? "
+                            "WHERE k1 IS NULL AND k2 = 'x'",
+                            (old_b,),
+                        )
+                    database.commit()
+                replacements = {
+                    str(folder / "old-a"): str(folder / "new-a"),
+                    str(folder / "old-b"): str(folder / "new-b"),
+                }
+                with self.assertRaises(PreflightIsolationError):
+                    rewrite_sandbox_references(folder, replacements, [database_path])
+                with closing(sqlite3.connect(database_path)) as database:
+                    self.assertEqual(
+                        database.execute(
+                            "SELECT path FROM a_valid WHERE id = 'ok'"
+                        ).fetchone(),
+                        (old_a,),
+                    )
+                    if name == "single-null":
+                        self.assertEqual(
+                            database.execute(
+                                "SELECT path FROM b_nullable WHERE id IS NULL"
+                            ).fetchone(),
+                            (old_b,),
+                        )
+                    else:
+                        self.assertEqual(
+                            database.execute(
+                                "SELECT path FROM b_composite "
+                                "WHERE k1 IS NULL AND k2 = 'x'"
+                            ).fetchone(),
+                            (old_b,),
+                        )
+
+    def test_sqlite_non_null_fallback_key_updates_normally(self):
+        folder = self.base / f"fallback-{uuid4().hex}"
+        folder.mkdir()
+        database_path = folder / "memory.db"
+        with closing(sqlite3.connect(database_path)) as database:
+            database.execute(
+                "CREATE TABLE items ("
+                "rowid TEXT, _rowid_ TEXT, oid TEXT, "
+                "id TEXT PRIMARY KEY, path TEXT)"
+            )
+            database.execute(
+                "INSERT INTO items (id, path) VALUES ('key', ?)",
+                (str(folder / "old"),),
+            )
+            database.commit()
+        rewrite_sandbox_references(
+            folder,
+            {str(folder / "old"): str(folder / "new")},
+            [database_path],
+        )
+        with closing(sqlite3.connect(database_path)) as database:
+            self.assertEqual(
+                database.execute("SELECT path FROM items").fetchone(),
+                (str(folder / "new"),),
+            )
+
+    def test_sqlite_distinct_table_names_keep_own_rowid_flag(self):
+        folder = self.base / f"catalog-{uuid4().hex}"
+        folder.mkdir()
+        database_path = folder / "memory.db"
+        with closing(sqlite3.connect(database_path)) as database:
+            database.executescript(
+                'CREATE TABLE "Straße" (id TEXT PRIMARY KEY, path TEXT) WITHOUT ROWID;'
+                'CREATE TABLE "STRASSE" (id TEXT, path TEXT);'
+                "INSERT INTO \"Straße\" VALUES ('a', 'placeholder');"
+                "INSERT INTO \"STRASSE\" VALUES ('b', 'placeholder');"
+            )
+            database.execute(
+                "UPDATE \"Straße\" SET path = ? WHERE id = 'a'",
+                (str(folder / "old-a"),),
+            )
+            database.execute(
+                "UPDATE \"STRASSE\" SET path = ? WHERE id = 'b'",
+                (str(folder / "old-b"),),
+            )
+            database.commit()
+        rewrite_sandbox_references(
+            folder,
+            {
+                str(folder / "old-a"): str(folder / "new-a"),
+                str(folder / "old-b"): str(folder / "new-b"),
+            },
+            [database_path],
+        )
+        with closing(sqlite3.connect(database_path)) as database:
+            self.assertEqual(
+                database.execute('SELECT path FROM "Straße"').fetchone(),
+                (str(folder / "new-a"),),
+            )
+            self.assertEqual(
+                database.execute('SELECT path FROM "STRASSE"').fetchone(),
+                (str(folder / "new-b"),),
+            )
+
+    def test_sqlite_zero_row_update_rolls_back_earlier_writes(self):
+        for journal in ("delete", "wal"):
+            with self.subTest(journal=journal):
+                folder = self.base / f"rollback-{journal}-{uuid4().hex}"
+                folder.mkdir()
+                database_path = folder / "memory.db"
+                old_a = str(folder / "old-a")
+                old_b = str(folder / "old-b")
+                with closing(sqlite3.connect(database_path)) as database:
+                    self.assertEqual(
+                        database.execute("PRAGMA journal_mode=" + journal).fetchone()[
+                            0
+                        ],
+                        journal,
+                    )
+                    database.executescript(
+                        "CREATE TABLE items (id INTEGER PRIMARY KEY, path TEXT);"
+                        "CREATE TABLE touched (n INTEGER);"
+                        "CREATE TRIGGER count_changes AFTER UPDATE OF path ON items "
+                        "BEGIN INSERT INTO touched VALUES (1); END;"
+                        "CREATE TRIGGER stop_second BEFORE UPDATE OF path ON items "
+                        "WHEN EXISTS (SELECT 1 FROM touched) "
+                        "BEGIN SELECT RAISE(IGNORE); END;"
+                    )
+                    database.executemany(
+                        "INSERT INTO items VALUES (?, ?)",
+                        [(1, old_a), (2, old_b)],
+                    )
+                    database.commit()
+                with self.assertRaisesRegex(PreflightIsolationError, "exactly one row"):
+                    rewrite_sandbox_references(
+                        folder,
+                        {
+                            old_a: str(folder / "new-a"),
+                            old_b: str(folder / "new-b"),
+                        },
+                        [database_path],
+                    )
+                with closing(sqlite3.connect(database_path)) as database:
+                    self.assertEqual(
+                        database.execute(
+                            "SELECT id, path FROM items ORDER BY id"
+                        ).fetchall(),
+                        [(1, old_a), (2, old_b)],
+                    )
+                    self.assertEqual(
+                        database.execute("SELECT * FROM touched").fetchall(), []
+                    )
+                    self.assertEqual(
+                        database.execute("PRAGMA integrity_check").fetchone(),
+                        ("ok",),
+                    )
+
+    def test_sqlite_without_table_list_metadata_falls_back_to_schema_options(self):
+        folder = self.base / f"fallback-options-{uuid4().hex}"
+        folder.mkdir()
+        database_path = folder / "memory.db"
+        with closing(sqlite3.connect(database_path)) as database:
+            database.set_authorizer(
+                lambda op, name, *rest: (
+                    sqlite3.SQLITE_IGNORE
+                    if op == sqlite3.SQLITE_PRAGMA and name == "table_list"
+                    else sqlite3.SQLITE_OK
+                )
+            )
+            self.assertEqual(database.execute("PRAGMA table_list").fetchall(), [])
+            for suffix, expected in (
+                ("", False),
+                ("STRICT", False),
+                ("WITHOUT ROWID", True),
+                ("WITHOUT ROWID, STRICT", True),
+                ("STRICT, WITHOUT ROWID", True),
+                ("WITHOUT  ROWID", True),
+            ):
+                with self.subTest(suffix=suffix):
+                    sql = (
+                        "CREATE TABLE items ("
+                        "id TEXT PRIMARY KEY, "
+                        "path TEXT DEFAULT 'WITHOUT ROWID') " + suffix
+                    )
+                    database.execute(sql)
+                    ddl = database.execute(
+                        "SELECT sql FROM sqlite_master WHERE name='items'"
+                    ).fetchone()[0]
+                    self.assertEqual(
+                        preflight_module._sqlite_without_rowid(database, "items", ddl),
+                        expected,
+                    )
+                    database.execute("DROP TABLE items")
+
+    def test_markdown_rewrite_preserves_original_newline_bytes(self):
+        source = self.base / "newline-source"
+        target = self.base / "newline-target"
+        source.mkdir()
+        (source / "notes").mkdir()
+        note = source / "notes" / "换行.md"
+        note.write_bytes(
+            b"title\r\n" + f"位置 {source}\r\n".encode() + b"keep\r\nmixed\nline\n"
+        )
+        copy_sandbox_tree(source, target)
+        rewrite_sandbox_references(target, {str(source): str(target)}, [])
+        self.assertEqual(
+            (target / "notes" / "换行.md").read_bytes(),
+            b"title\r\n" + f"位置 {target}\r\n".encode() + b"keep\r\nmixed\nline\n",
+        )
+
+    def test_corrupt_or_unwritable_managed_config_aborts_and_cleans_temp(self):
+        target_root = self.base / "corrupt-candidate"
+        copy_sandbox_tree(self.source_root, target_root)
+        config_path = target_root / "config" / "config.json"
+        config_path.write_text("{", encoding="utf-8")
+        original = config_path.read_bytes()
+        with self.assertRaises(PreflightIsolationError):
+            rewrite_sandbox_references(
+                target_root,
+                {str(self.source_root): str(target_root)},
+                [],
+            )
+        self.assertEqual(config_path.read_bytes(), original)
+        self.assertEqual(list(config_path.parent.glob("*.tmp")), [])
+
+        config_path.write_text(
+            json.dumps(
+                {"projects": {"main": {"path": str(self.source_root)}}},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        original = config_path.read_bytes()
+        with (
+            patch.object(Path, "replace", side_effect=OSError("disk full")),
+            self.assertRaises(PreflightIsolationError),
+        ):
+            rewrite_sandbox_references(
+                target_root,
+                {str(self.source_root): str(target_root)},
+                [],
+            )
+        self.assertEqual(config_path.read_bytes(), original)
+        self.assertEqual(list(config_path.parent.glob("*.tmp")), [])
+
+    def test_decoded_config_validator_catches_unmigrated_references(self):
+        old_root = r"C:\Users\张三\资料 库\source"
+        with self.assertRaises(PreflightIsolationError):
+            preflight_module.assert_config_no_references(
+                {"unknown": {"nested": old_root + r"\项目"}}, [old_root]
+            )
+        preflight_module.assert_config_no_references(
+            {"unknown": r"C:\Users\张三\资料 库\source-copy"}, [old_root]
+        )
+        with self.assertRaises(PreflightIsolationError):
+            preflight_module.assert_config_no_references(
+                {old_root + r"\项目": "value"}, [old_root]
+            )
+        with self.assertRaises(PreflightIsolationError):
+            preflight_module.assert_config_no_references(
+                {"provider": "http://127.0.0.1:4321/v1"}, ["127.0.0.1:4321"]
+            )
 
 
 class SandboxEnvironmentTests(unittest.TestCase):
@@ -545,19 +1287,79 @@ class SandboxConfigurationTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.fixture.stop)
 
     def _plan(self, mode="isolated"):
+        return self._plan_at(self.sandbox_root, mode)
+
+    def _plan_at(self, root, mode="isolated", fixture=None):
+        sandbox = PreflightSandbox.for_root(root).ensure()
         engines, users, owner_ids = engine_preflight._build_plans(
-            self.sandbox, mode, "sqlite", {}
+            sandbox, mode, "sqlite", {}
         )
         return engine_preflight._SandboxPlan(
-            root=self.sandbox_root,
-            sandbox=self.sandbox,
+            root=sandbox.root,
+            sandbox=sandbox,
             mode=mode,
             database="sqlite",
             engines=engines,
             users=users,
             owner_ids=owner_ids,
-            fixture=self.fixture,
+            fixture=fixture or self.fixture,
         )
+
+    async def test_reindex_worker_receives_sandbox_users_dir(self):
+        worker = self.root / "record_worker.py"
+        worker.write_text(
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "request = json.load(sys.stdin)\n"
+            "Path('call.json').write_text(json.dumps([sys.argv[1:], request]), "
+            "encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        for mode in ("isolated", "shared"):
+            with self.subTest(mode=mode):
+                plan = self._plan_at(self.root / mode, mode)
+                engine = plan.engines[0]
+                project = engine.projects[0]
+                with patch.object(engine_preflight, "_WORKER", worker):
+                    await engine_preflight._reindex_project(
+                        plan, Path(sys.executable), engine, project
+                    )
+                args, request = json.loads(
+                    (plan.sandbox.root / "call.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(args, [str(plan.sandbox.root / "users")])
+                self.assertEqual(
+                    request,
+                    {"action": "index", "project": project.engine_name, "full": True},
+                )
+
+    def _copied_plan(self, source_plan, root, fixture):
+        sandbox = PreflightSandbox.for_root(root).ensure()
+        engines = engine_preflight._rebuild_copied_plans(
+            sandbox, source_plan, {}, "sqlite"
+        )
+        return engine_preflight._SandboxPlan(
+            root=sandbox.root,
+            sandbox=sandbox,
+            mode=source_plan.mode,
+            database="sqlite",
+            engines=engines,
+            users={
+                label: sandbox.user(owner_id)
+                for label, owner_id in source_plan.owner_ids.items()
+            },
+            owner_ids=dict(source_plan.owner_ids),
+            fixture=fixture,
+        )
+
+    def _replacement_map(self, source_plan, candidate_root, candidate_fixture):
+        replacements = {str(source_plan.root): str(candidate_root)}
+        if source_plan.fixture.port:
+            replacements[f"127.0.0.1:{source_plan.fixture.port}"] = (
+                f"127.0.0.1:{candidate_fixture.port}"
+            )
+        replacements[source_plan.fixture.url] = candidate_fixture.url
+        return replacements
 
     async def test_isolated_configuration_is_verified_inside_the_sandbox(self):
         plan = self._plan()
@@ -620,6 +1422,278 @@ class SandboxConfigurationTests(unittest.IsolatedAsyncioTestCase):
         for value in ("../escape.md", "a/../../escape.md", "/absolute.md", ""):
             with self.subTest(value=value), self.assertRaises(PreflightIsolationError):
                 engine_preflight._write_synthetic_file(self.sandbox_root, value, b"x")
+
+    async def test_shared_candidate_copy_rewrites_every_project_and_keeps_main_empty(
+        self,
+    ):
+        source_root = self.root / "shared-source"
+        source_plan = self._plan_at(source_root, mode="shared")
+        await engine_preflight._configure_sandbox(
+            source_plan, engine_preflight.FeatureProfile()
+        )
+        source_manifest = sandbox_manifest(source_plan.root)
+        source_config = await engine_preflight._read_config(source_plan.engines[0])
+        source_entries = source_config["projects"]
+
+        candidate_root = self.root / "shared-candidate"
+        copy_sandbox_tree(source_plan.root, candidate_root)
+        candidate_fixture = FixtureProvider().start()
+        self.addCleanup(candidate_fixture.stop)
+        candidate_plan = self._copied_plan(
+            source_plan, candidate_root, candidate_fixture
+        )
+        candidate_config_path = candidate_plan.engines[0].storage.config_file
+        rewrite_sandbox_references(
+            candidate_root,
+            self._replacement_map(
+                source_plan, candidate_root.resolve(), candidate_fixture
+            ),
+            [],
+            [candidate_config_path],
+        )
+        candidate_config = await engine_preflight._read_config(
+            candidate_plan.engines[0]
+        )
+        engine_preflight._verify_config_data(
+            candidate_plan, candidate_plan.engines[0], candidate_config
+        )
+        self.assertEqual(len(candidate_config["projects"]), len(source_entries))
+        expected = engine_preflight._expected_entries(
+            candidate_plan, candidate_plan.engines[0]
+        )
+        entries = candidate_config["projects"]
+        self.assertEqual(entries["main"]["path"], str(expected["main"]))
+        self.assertEqual(
+            {value["path"] for value in entries.values()},
+            {str(path) for path in expected.values()},
+        )
+        same_name_roots = {
+            entries[name]["path"]
+            for name in entries
+            if name != "main" and entries[name]["path"].endswith("个人知识库")
+        }
+        self.assertEqual(len(same_name_roots), 2)
+        self.assertEqual(list(candidate_plan.engines[0].main_root.iterdir()), [])
+        self.assertEqual(sandbox_manifest(source_plan.root), source_manifest)
+
+    async def test_validator_rejects_an_unrewritten_copied_config(self):
+        source_root = self.root / "unmigrated-source"
+        source_plan = self._plan_at(source_root, mode="isolated")
+        await engine_preflight._configure_sandbox(
+            source_plan, engine_preflight.FeatureProfile()
+        )
+        candidate_root = self.root / "unmigrated-candidate"
+        copy_sandbox_tree(source_plan.root, candidate_root)
+        candidate_fixture = FixtureProvider().start()
+        self.addCleanup(candidate_fixture.stop)
+        candidate_plan = self._copied_plan(
+            source_plan, candidate_root, candidate_fixture
+        )
+        candidate_python = candidate_root / "python"
+        candidate_python.write_text("", encoding="utf-8")
+        candidate = packages.CandidateEnvironment(
+            environment_id=str(uuid4()),
+            root=candidate_root,
+            python=candidate_python,
+            version="1.1.0",
+        )
+        service = engine_preflight.EnginePreflightService(
+            self.root, mode="isolated", database="sqlite"
+        )
+        with self.assertRaises(engine_preflight._CapabilityError) as caught:
+            await service._verify_candidate_isolation(
+                candidate_plan, source_plan, candidate
+            )
+        self.assertEqual(caught.exception.code, "config_projects_mismatch")
+
+    async def test_validator_checks_expected_urls_ports_and_cache_dir(self):
+        plan = self._plan()
+        await engine_preflight._configure_sandbox(
+            plan, engine_preflight.FeatureProfile()
+        )
+        engine = plan.engines[0]
+        config = await engine_preflight._read_config(engine)
+        for key, value, code in (
+            (
+                "semantic_embedding_api_base",
+                "http://127.0.0.1:1/v1",
+                "config_embedding_api_base_mismatch",
+            ),
+            (
+                "reranker_api_base",
+                "http://127.0.0.1:1/v1",
+                "config_reranker_api_base_mismatch",
+            ),
+            (
+                "semantic_embedding_cache_dir",
+                str(self.root / "outside-cache"),
+                "config_cache_dir_mismatch",
+            ),
+        ):
+            with self.subTest(key=key):
+                mutated = dict(config)
+                mutated[key] = value
+                with self.assertRaises(engine_preflight._CapabilityError) as caught:
+                    engine_preflight._verify_config_data(plan, engine, mutated)
+                self.assertEqual(caught.exception.code, code)
+        entries = dict(config["projects"])
+        name = next(iter(entries))
+        entries[name] = {
+            "path": str(self.root / "outside-sandbox"),
+            "mode": "local",
+        }
+        mutated = dict(config, projects=entries)
+        with self.assertRaises(engine_preflight._CapabilityError) as caught:
+            engine_preflight._verify_config_data(plan, engine, mutated)
+        self.assertEqual(caught.exception.code, "config_projects_mismatch")
+
+    async def test_reranker_enabled_requires_complete_fixture_configuration(self):
+        plan = self._plan()
+        await engine_preflight._configure_sandbox(
+            plan, engine_preflight.FeatureProfile(reranker_enabled=True)
+        )
+        engine = plan.engines[0]
+        config = await engine_preflight._read_config(engine)
+        engine_preflight._verify_config_data(plan, engine, config)
+        for key in (
+            "reranker_provider",
+            "reranker_model",
+            "reranker_api_base",
+            "reranker_api_key",
+            "reranker_timeout",
+            "reranker_candidates",
+        ):
+            with self.subTest(missing=key):
+                mutated = dict(config)
+                mutated.pop(key, None)
+                with self.assertRaises(engine_preflight._CapabilityError):
+                    engine_preflight._verify_config_data(plan, engine, mutated)
+        for updates in (
+            {"reranker_provider": ""},
+            {"reranker_model": ""},
+            {"reranker_api_key": ""},
+            {"reranker_api_base": "http://127.0.0.1:1/v1"},
+            {"reranker_timeout": 0},
+            {"reranker_candidates": True},
+            {"reranker_enabled": "yes"},
+        ):
+            with self.subTest(updates=updates):
+                mutated = dict(config, **updates)
+                with self.assertRaises(engine_preflight._CapabilityError):
+                    engine_preflight._verify_config_data(plan, engine, mutated)
+
+    async def test_reranker_profile_and_config_switch_must_agree(self):
+        enabled_profile = engine_preflight.FeatureProfile(reranker_enabled=True)
+        enabled_plan = self._plan_at(self.root / "profile-enabled", mode="isolated")
+        await engine_preflight._configure_sandbox(enabled_plan, enabled_profile)
+        enabled_engine = enabled_plan.engines[0]
+        enabled_config = await engine_preflight._read_config(enabled_engine)
+        engine_preflight._verify_config_data(
+            enabled_plan, enabled_engine, enabled_config, enabled_profile
+        )
+        for mutated in (
+            dict(enabled_config, reranker_enabled=False),
+            {
+                key: value
+                for key, value in enabled_config.items()
+                if key != "reranker_enabled"
+            },
+            {
+                key: value
+                for key, value in enabled_config.items()
+                if not key.startswith("reranker_")
+            },
+        ):
+            with self.assertRaises(engine_preflight._CapabilityError):
+                engine_preflight._verify_config_data(
+                    enabled_plan, enabled_engine, mutated, enabled_profile
+                )
+
+        disabled_profile = engine_preflight.FeatureProfile(reranker_enabled=False)
+        disabled_plan = self._plan_at(self.root / "profile-disabled", mode="isolated")
+        await engine_preflight._configure_sandbox(disabled_plan, disabled_profile)
+        disabled_engine = disabled_plan.engines[0]
+        disabled_config = await engine_preflight._read_config(disabled_engine)
+        engine_preflight._verify_config_data(
+            disabled_plan, disabled_engine, disabled_config, disabled_profile
+        )
+        accepted = [
+            {
+                key: value
+                for key, value in disabled_config.items()
+                if key != "reranker_enabled"
+            },
+            dict(disabled_config, reranker_enabled=None),
+            {
+                key: value
+                for key, value in disabled_config.items()
+                if key != "reranker_api_base"
+            },
+            dict(
+                disabled_config,
+                reranker_api_base=f"{disabled_plan.fixture.url}/v1",
+            ),
+        ]
+        for mutated in accepted:
+            engine_preflight._verify_config_data(
+                disabled_plan, disabled_engine, mutated, disabled_profile
+            )
+        rejected = [
+            dict(disabled_config, reranker_enabled=True),
+            dict(
+                disabled_config,
+                reranker_api_base="http://127.0.0.1:1/v1",
+            ),
+        ]
+        for mutated in rejected:
+            with self.assertRaises(engine_preflight._CapabilityError):
+                engine_preflight._verify_config_data(
+                    disabled_plan, disabled_engine, mutated, disabled_profile
+                )
+
+    async def test_candidate_creation_failure_keeps_pointer_and_removes_sandbox(
+        self,
+    ):
+        source_root = self.root / "failure-source"
+        source_plan = self._plan_at(source_root, mode="isolated")
+        await engine_preflight._configure_sandbox(
+            source_plan, engine_preflight.FeatureProfile()
+        )
+        source_config = source_plan.engines[0].storage.config_file
+        source_config.write_text("{", encoding="utf-8")
+        candidate_root = self.root / "failure-candidate"
+        candidate_python = self.root / "failure-python"
+        candidate_python.write_text("", encoding="utf-8")
+        candidate = packages.CandidateEnvironment(
+            environment_id=str(uuid4()),
+            root=candidate_root,
+            python=candidate_python,
+            version="1.1.0",
+        )
+        service = engine_preflight.EnginePreflightService(
+            self.root, mode="isolated", database="sqlite"
+        )
+        layout = RuntimeEnvironments.for_root(self.root)
+        with (
+            patch.object(
+                engine_preflight.tempfile,
+                "mkdtemp",
+                return_value=str(candidate_root),
+            ),
+            self.assertRaises(PreflightIsolationError),
+        ):
+            await service._create_candidate_sandbox(
+                "isolated",
+                "sqlite",
+                candidate,
+                source_root=source_plan.root,
+                source_plan=source_plan,
+                postgres_admin=None,
+                created_pg_databases=[],
+            )
+        self.assertFalse(candidate_root.exists())
+        self.assertFalse(layout.pointer_file.exists())
+        self.assertFalse(layout.compatibility_file.exists())
 
 
 class CapabilityVerificationTests(unittest.TestCase):

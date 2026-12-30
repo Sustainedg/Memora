@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import logging
 import os
 import subprocess
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path
 from typing import Protocol
 
@@ -32,10 +33,10 @@ from memora.infrastructure.runtime.packages import (
     InstallError,
     Progress,
     install_candidate,
-    install_package,
-    releases,
     runtime_python,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class RuntimeStorage(Protocol):
@@ -70,6 +71,47 @@ ALLOWED_ENGINE_ENV = {
 }
 
 
+class _StopUnconfirmed(RuntimeError):
+    """At least one managed API was not confirmed stopped."""
+
+
+_BENIGN_TASKKILL_REASONS = (
+    "没有此任务的实例在运行",
+    "there is no running instance of the task",
+)
+
+
+def _is_benign_taskkill_race(stderr_bytes: bytes) -> bool:
+    """Return True only when every taskkill error is 'no running instance'."""
+    if not stderr_bytes:
+        return False
+    text = stderr_bytes.decode("mbcs" if os.name == "nt" else "utf-8", errors="replace")
+    return _is_benign_taskkill_text(text)
+
+
+def _is_benign_taskkill_text(text: str) -> bool:
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    errors = [
+        line
+        for line in lines
+        if line.startswith("错误:") or line.lower().startswith("error:")
+    ]
+    reasons = [
+        line
+        for line in lines
+        if line.startswith("原因:") or line.lower().startswith("reason:")
+    ]
+    if not errors or len(errors) != len(reasons):
+        return False
+    if len(lines) != len(errors) + len(reasons):
+        return False
+    return all(
+        reason.partition(":")[2].strip().lower().removesuffix(".").removesuffix("。")
+        in _BENIGN_TASKKILL_REASONS
+        for reason in reasons
+    )
+
+
 class BasicMemoryRuntime(EngineRuntimePort):
     """Own every process, lock and maintenance flag for Basic Memory."""
 
@@ -77,6 +119,7 @@ class BasicMemoryRuntime(EngineRuntimePort):
         self._data_root = Path(data_root) if data_root is not None else None
         self._api_processes: dict[Path, asyncio.subprocess.Process] = {}
         self._ports: dict[Path, int] = {}
+        self._stop_pending: dict[Path, asyncio.subprocess.Process] = {}
         self._api_locks: dict[Path, asyncio.Lock] = {}
         self._install_lock = asyncio.Lock()
         self._maintenance: set[Path] = set()
@@ -141,7 +184,11 @@ class BasicMemoryRuntime(EngineRuntimePort):
         return await self.restart_workspace(storage, storage.data_root)
 
     async def stop_all(self) -> None:
-        await self.stop_workspace_apis()
+        try:
+            await self.stop_workspace_apis()
+        except _StopUnconfirmed:
+            # Lifespan teardown still needs to dispose the database engine.
+            logger.warning("Shutdown left an unconfirmed engine process")
 
     def is_switch_maintenance_active(self) -> bool:
         return self.switch_maintenance_active()
@@ -259,6 +306,51 @@ class BasicMemoryRuntime(EngineRuntimePort):
     async def terminate_process(self, process: asyncio.subprocess.Process) -> None:
         if process.returncode is not None:
             return
+        pid = getattr(process, "pid", None)
+        uncertain_tree = False
+        if os.name == "nt" and pid is not None:
+            try:
+                killer = await asyncio.create_subprocess_exec(
+                    "taskkill",
+                    "/PID",
+                    str(pid),
+                    "/T",
+                    "/F",
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.PIPE,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                try:
+                    code = await asyncio.wait_for(killer.wait(), 10)
+                finally:
+                    if killer.returncode is None:
+                        with suppress(ProcessLookupError):
+                            killer.kill()
+                        await asyncio.wait_for(killer.wait(), 5)
+                benign_race = False
+                if code == 255:
+                    stderr_pipe = getattr(killer, "stderr", None)
+                    stderr_bytes = (
+                        await asyncio.wait_for(stderr_pipe.read(), 2)
+                        if stderr_pipe is not None
+                        else b""
+                    )
+                    benign_race = _is_benign_taskkill_race(stderr_bytes)
+                if code != 0 and not benign_race:
+                    logger.warning("Engine tree stop returned %d", code)
+                    uncertain_tree = True
+                else:
+                    await asyncio.wait_for(process.wait(), 5)
+                    if process.returncode is not None:
+                        return
+                    uncertain_tree = True
+            except (OSError, TimeoutError) as error:
+                logger.warning("Engine tree stop failed (%s)", type(error).__name__)
+                uncertain_tree = True
+        if process.returncode is not None:
+            if uncertain_tree:
+                raise _StopUnconfirmed()
+            return
         process.terminate()
         try:
             await asyncio.wait_for(process.wait(), 10)
@@ -268,6 +360,9 @@ class BasicMemoryRuntime(EngineRuntimePort):
             if process.returncode is None:
                 process.kill()
                 await asyncio.wait_for(process.wait(), 5)
+
+        if uncertain_tree or process.returncode is None:
+            raise _StopUnconfirmed()
 
     def runtime_active(self, home: Path) -> bool:
         key = getattr(home, "engine_start_dir", home)
@@ -279,6 +374,8 @@ class BasicMemoryRuntime(EngineRuntimePort):
 
     def running_runtime_url(self, home: Path) -> str | None:
         key = getattr(home, "engine_start_dir", home)
+        if key in self._stop_pending:
+            return None
         process = self._api_processes.get(key)
         port = self._ports.get(key)
         if process is None or process.returncode is not None or port is None:
@@ -301,10 +398,7 @@ class BasicMemoryRuntime(EngineRuntimePort):
                 raise EngineBusyError("Runtime busy")
             self._maintenance.add(key)
             try:
-                process = self._api_processes.pop(key, None)
-                self._ports.pop(key, None)
-                if process and process.returncode is None:
-                    await self.terminate_process(process)
+                await self._stop_api(key, self._api_processes.get(key))
                 yield
             finally:
                 self._maintenance.discard(key)
@@ -324,23 +418,6 @@ class BasicMemoryRuntime(EngineRuntimePort):
 
     async def provision_workspace_database(self, workspace_id: str) -> dict[str, str]:
         return await config_store.provision_workspace_database(workspace_id)
-
-    async def install_or_upgrade(
-        self, data_root: Path, *, version: str | None, progress: Progress
-    ) -> str:
-        progress("checking", "")
-        options = await releases()
-        if not options:
-            raise InstallError("index_offline")
-        if version and version not in options:
-            raise InstallError("invalid_version")
-        target = version or options[0]
-        async with self._install_lock:
-            if self._maintenance or self._index_users or self._platform_update:
-                raise InstallError("index_busy")
-            progress("stopping", "")
-            await self.stop_workspace_apis()
-            return await install_package(data_root, target, progress)
 
     async def install_candidate_locked(
         self, data_root: Path, *, version: str, progress: Progress
@@ -417,6 +494,8 @@ class BasicMemoryRuntime(EngineRuntimePort):
             return {"running": False, "reason": "Platform update in progress"}
         if self._switch_maintenance and not operator:
             return {"running": False, "reason": "Engine switch maintenance"}
+        if key in self._stop_pending:
+            return {"running": False, "reason": "Engine stop unconfirmed"}
         process = self._api_processes.get(key)
         if process is None or process.returncode is not None or key not in self._ports:
             if self._install_lock.locked() and not operator:
@@ -459,11 +538,7 @@ class BasicMemoryRuntime(EngineRuntimePort):
                     await asyncio.wait_for(process.stdout.readline(), timeout=15)
                 )
             except (ValueError, TimeoutError, asyncio.CancelledError) as error:
-                if process.returncode is None:
-                    process.kill()
-                await asyncio.wait_for(process.wait(), 5)
-                self._api_processes.pop(key, None)
-                self._ports.pop(key, None)
+                await self._stop_api(key, process)
                 if isinstance(error, asyncio.CancelledError):
                     raise
                 return {"running": False, "reason": "Runtime failed to bind"}
@@ -484,10 +559,7 @@ class BasicMemoryRuntime(EngineRuntimePort):
                     and dialect.is_healthy_openapi_payload(response.json())
                 ):
                     return {"running": True, "url": url}
-        process = self._api_processes.pop(key, None)
-        self._ports.pop(key, None)
-        if process is not None and process.returncode is None:
-            await self.terminate_process(process)
+        await self._stop_api(key, process)
         return {
             "running": False,
             "reason": "Basic Memory API did not start; inspect its workspace log",
@@ -504,21 +576,45 @@ class BasicMemoryRuntime(EngineRuntimePort):
         if key in self._maintenance or key in self._index_users:
             return False
         async with self._api_locks.setdefault(key, asyncio.Lock()):
-            process = self._api_processes.pop(key, None)
-            self._ports.pop(key, None)
-            if process and process.returncode is None:
-                await self.terminate_process(process)
+            await self._stop_api(key, self._api_processes.get(key))
             runtime = await self._ensure_api_server(storage, data_root)
             return bool(runtime.get("running"))
 
+    async def _stop_api(
+        self, key: Path, process: asyncio.subprocess.Process | None
+    ) -> None:
+        pending = self._stop_pending.get(key)
+        if pending is not None and (
+            pending is not process or pending.returncode is not None
+        ):
+            # A dead launcher cannot prove that a previously failed tree stop succeeded.
+            raise _StopUnconfirmed()
+        if process is None:
+            return
+        self._stop_pending[key] = process
+        await self.terminate_process(process)
+        if process.returncode is None:
+            raise _StopUnconfirmed()
+        if self._stop_pending.get(key) is process:
+            self._stop_pending.pop(key)
+        if self._api_processes.get(key) is not process:
+            raise _StopUnconfirmed()
+        self._api_processes.pop(key)
+        self._ports.pop(key, None)
+
     async def stop_workspace_apis(self) -> None:
-        processes = tuple(self._api_processes.values())
-        self._api_processes.clear()
-        self._ports.clear()
-        await asyncio.gather(
-            *(self.terminate_process(process) for process in processes),
+        entries = tuple(self._api_processes.items())
+        results = await asyncio.gather(
+            *(self._stop_api(key, process) for key, process in entries),
             return_exceptions=True,
         )
+        failed = False
+        for result in results:
+            if isinstance(result, BaseException):
+                failed = True
+                logger.warning("Engine stop unconfirmed (%s)", type(result).__name__)
+        if failed or self._api_processes:
+            raise _StopUnconfirmed()
 
 
 _DEFAULT_RUNTIME: BasicMemoryRuntime | None = None

@@ -1,9 +1,10 @@
 """Administrator-only runtime management and platform overview routes."""
 
 import asyncio
-from typing import Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import func, select
 
 from memora import __version__
@@ -16,13 +17,11 @@ from memora.application.engine_preflight import (
 from memora.application.indexing import IndexBusy, IndexJob
 from memora.application.installations import (
     Installation,
-    InstallationBusy,
-    InstallationNotCancellable,
     InstallationService,
     should_auto_sync_engine,
 )
 from memora.application.projects import ProjectNotFound
-from memora.auth import administrator
+from memora.auth import administrator, authenticated_user, bearer
 from memora.domain.engine import VectorStats
 from memora.infrastructure.db.models import Project, User, Workspace
 from memora.infrastructure.db.session import DATA_ROOT, sessions
@@ -39,6 +38,28 @@ from memora.infrastructure.runtime.layout import (
 from memora.infrastructure.runtime.packages import installation_status
 
 router = APIRouter(prefix="/api", tags=["platform administration"])
+
+ENGINE_RETIRED_DETAIL = "引擎随平台版本交付，请联系部署维护人员。"
+
+
+async def _retired_admin(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+) -> User:
+    try:
+        user = await authenticated_user(credentials)
+    except HTTPException as error:
+        raise HTTPException(
+            error.status_code,
+            error.detail,
+            headers={**(error.headers or {}), "Cache-Control": "no-store"},
+        ) from error
+    if not user.is_admin:
+        raise HTTPException(
+            403,
+            "Administrator access required",
+            headers={"Cache-Control": "no-store"},
+        )
+    return user
 
 
 @router.get("/installation")
@@ -61,7 +82,7 @@ async def job_status(
     _: User = Depends(administrator),
 ) -> Installation | None:
     response.headers["Cache-Control"] = "no-store"
-    return service.current
+    return service.job_snapshot()
 
 
 @router.get("/installation/local")
@@ -76,6 +97,7 @@ async def local_version(
 @router.get("/admin/overview")
 async def platform_overview(
     response: Response,
+    service: InstallationService = Depends(_service),
     _: User = Depends(administrator),
 ) -> dict[str, object]:
     response.headers["Cache-Control"] = "no-store"
@@ -124,6 +146,7 @@ async def platform_overview(
     summaries = [summary for summary in raw_summaries if summary is not None]
     installation = await installation_status(DATA_ROOT, local_only=True)
     environment = await asyncio.to_thread(environment_status, DATA_ROOT)
+    job = service.job_snapshot()
     pinned = pinned_engine_version()
     installation = {
         **installation,
@@ -131,6 +154,8 @@ async def platform_overview(
         "sync_required": bool(environment.get("sync_required")),
         "environment": environment,
         "maintenance": project_service.engine.runtime.is_switch_maintenance_active(),
+        "job_id": job.id if job else None,
+        "job_status": job.status if job else None,
     }
 
     vector_counts = {"total": 0, "ready": 0, "pending": 0}
@@ -168,52 +193,17 @@ async def platform_overview(
     }
 
 
-@router.post("/installation/cancel")
-async def cancel_installation(
-    response: Response,
-    service: InstallationService = Depends(_service),
-    _: User = Depends(administrator),
-) -> Installation:
-    response.headers["Cache-Control"] = "no-store"
-    try:
-        return await service.cancel()
-    except InstallationNotCancellable as error:
-        raise HTTPException(409, "Installation cannot be cancelled") from error
-
-
-@router.post("/installation/{action}", status_code=202)
-async def start_installation(
-    action: Literal["install", "upgrade"],
-    _: User = Depends(administrator),
-    service: InstallationService = Depends(_service),
-    version: str | None = Query(
-        None, pattern=r"^[0-9]+\.[0-9]+\.[0-9]+$", max_length=32
-    ),
-    idempotency_header: str | None = Header(
-        default=None,
-        alias="Idempotency-Key",
-        pattern=r"^[A-Za-z0-9._:-]{1,128}$",
-    ),
-    idempotency_query: str | None = Query(
-        default=None,
-        alias="idempotency_key",
-        pattern=r"^[A-Za-z0-9._:-]{1,128}$",
-    ),
-    request_id: str | None = Query(
-        default=None,
-        pattern=r"^[A-Za-z0-9._:-]{1,128}$",
-    ),
-) -> Installation:
-    idempotency_key = idempotency_header or idempotency_query or request_id
-    pinned = pinned_engine_version()
-    if version is not None and version != pinned:
-        raise HTTPException(422, "引擎版本由平台锁定，仅支持同步当前受支持版本。")
-    try:
-        return await service.start(action, pinned, idempotency_key)
-    except InstallationBusy as error:
-        raise HTTPException(409, "Installation already in progress") from error
-    except OSError as error:
-        raise HTTPException(503, "Cannot save installation state") from error
+@router.post("/installation/install", include_in_schema=False)
+@router.post("/installation/upgrade", include_in_schema=False)
+@router.post("/installation/cancel", include_in_schema=False)
+async def retired_installation_write(
+    _: User = Depends(_retired_admin),
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=410,
+        content={"detail": ENGINE_RETIRED_DETAIL},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 def _shared_scope(_: User = Depends(administrator)) -> SharedEngine:
@@ -286,6 +276,7 @@ async def engine_status(
     response.headers["Cache-Control"] = "no-store"
     local = await installation_status(DATA_ROOT, local_only=True)
     environment = await asyncio.to_thread(environment_status, DATA_ROOT)
+    job = service.job_snapshot()
     pinned = pinned_engine_version()
     try:
         context = await asyncio.to_thread(
@@ -309,8 +300,8 @@ async def engine_status(
         "environment": environment,
         "maintenance": project_service.engine.runtime.is_switch_maintenance_active(),
         "context": context,
-        "candidate_hint": "PyPI 可安装列表不等于已验证列表",
-        "job_id": service.current.id if service.current else None,
+        "candidate_hint": "引擎版本随平台版本交付，不提供后台选版或在线切换",
+        "job_id": job.id if job else None,
         "engine": {
             "id": capabilities.engine_id,
             "display_name": capabilities.display_name,

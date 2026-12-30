@@ -509,12 +509,12 @@
           "显式项目不可用时停止，禁止改读默认项目的同名笔记。",
         ],
         [
-          "安装引擎",
-          "进入 /admin/engine",
-          "管理员确认全局影响",
-          "提交安装并接收任务 ID",
-          "查询 installation/job",
-          "重复提交返回 409 后接回任务。刷新恢复查询，断网不会自动重装。",
+          "只读查看引擎状态",
+          "管理员进入 /admin，/admin/engine 重定向到平台概览",
+          "查看当前/锁定版本、来源与任务 ID",
+          "只读轮询 installation/job 与 admin/overview",
+          "查看进度、失败原因与恢复提示",
+          "后台不提供选版、同步、重试或取消；旧写接口 401/403/410，刷新恢复查询，断网只重新获取状态。",
         ],
         [
           "切换账号",
@@ -563,7 +563,7 @@
           result(own && active) +
           "　　平台汇总 · " +
           result(admin) +
-          "　　提交安装 · " +
+          "　　引擎只读状态 · " +
           result(admin);
       }
       document.querySelector(".lab").onchange = simulate;

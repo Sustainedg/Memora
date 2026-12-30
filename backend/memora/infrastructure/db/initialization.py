@@ -21,6 +21,7 @@ from memora.infrastructure.deployment import (
     read_pending,
 )
 from memora.infrastructure.project_storage import (
+    RuntimeEnvironments,
     SharedEngineStorage,
     UserStorage,
     ensure_initial_project_directory,
@@ -53,7 +54,7 @@ async def shared_database(root: Path, url: str | None) -> dict[str, str]:
         command_timeout=10,
     )
     try:
-        journal = root / "engine-provision.json"
+        journal = RuntimeEnvironments.for_root(root).provision_journal
         target = parsed.render_as_string(hide_password=True)
         if await asyncio.to_thread(journal.exists):
             record = json.loads(await asyncio.to_thread(journal.read_text, "utf8"))

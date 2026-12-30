@@ -165,7 +165,9 @@ export type EngineEnvironmentStatus = {
   installed: boolean;
   warning: string | null;
   pinned_version: string;
+  pointer_version: string | null;
   sync_required: boolean;
+  version_incompatible: boolean;
 };
 
 export type EngineContext = {

@@ -14,6 +14,7 @@
 
 - `backend/memora/infrastructure/runtime/environments.py` 定义唯一锁定版本 `PINNED_ENGINE_VERSION`（当前 `1.1.0`）及 `pinned_engine_version()`；`packages.py` 重导出该常量，`Dockerfile` 的 `ARG BASIC_MEMORY_VERSION` 由一致性单测强制与之一致。
 - `POST /api/installation/{install|upgrade}` 的 `version` 参数变为可选：显式传入非锁定版本返回 422（`detail="引擎版本由平台锁定，仅支持同步当前受支持版本。"`），未传时自动同步锁定版本；`execute_switch` 内部同样拒绝非锁定目标（错误码 `version_locked`）。
+  - **已被 ADR-0018（S2）取代**：上述 Web 写入口已退役，固定返回 401/403/410 且无副作用；受控目标校验仍在启动自动同步与 `engine_switch` 内部保留。
 - `GET /api/installation` 与 `GET /api/installation/local` 不再访问 PyPI：返回 `latest_version=pinned`、`versions=[pinned]`、`update_available = bool(current and current != pinned)`，离线毫秒级响应。底层 `packages.releases()` 作为 CI 工具保留，并继续有直接单测。
 - `GET /api/admin/engine/status` 增量返回 `pinned_version`、`sync_required`、`auto_sync_enabled`；`GET /api/admin/overview` 的 `basic_memory` 同步包含 `pinned_version`、`sync_required`、`environment` 与 `maintenance`。
 - BM 仍运行在独立 venv 中，绝不写入 `pyproject.toml`：`basic-memory` 与平台 `mcp` 依赖冲突，且 ADR-0011 的单 wheel 原地升级无法携带跨平台二进制依赖。
@@ -39,6 +40,7 @@
 - `MEMORA_ENGINE_INSTALL_TIMEOUT`（默认 7200 秒，设为 0 表示仅受空闲超时约束）保留为总时长安全兜底；建空 venv 使用 180 秒超时。Windows/Linux 在超时或 `CancelledError` 时都杀掉并回收子进程。
 - pip 参数增加 `--timeout 60 --retries 5`；子进程环境默认注入 `<DATA_ROOT>/pip-cache`（由 `project_storage.RuntimeEnvironments.pip_cache_dir`/`ensure_pip_cache_dir()` 唯一构造）、`MEMORA_ENGINE_PIP_INDEX_URL` 与 `MEMORA_UPDATE_PROXY`（映射为 `HTTPS_PROXY`/`HTTP_PROXY`），绝不覆盖显式 `PIP_CACHE_DIR`、`PIP_INDEX_URL`、`HTTPS_PROXY`/`HTTP_PROXY`，也不修改父进程 `os.environ` 或写入日志/事件。
 - 新增管理员接口 `POST /api/installation/cancel`：仅管理员（401/403），仅 `queued`/`candidate_install` 阶段且未进入维护窗口可取消，否则 409；取消写入 `status="failed"`、`error="cancelled"`、`failed_stage` 记录当前阶段，清理未激活候选环境并释放安装锁，可立即重新提交。
+  - **已被 ADR-0018（S2）取代**：该后台取消接口已退役（管理员 410、其他 401/403，无副作用）；任务取消能力仅作内部维护与关停保护保留。
 
 ### 5. 用户机裁剪重型预检
 
@@ -49,6 +51,7 @@
 
 - 移除侧边栏「引擎管理」入口；`/admin/engine` 重定向 `/admin` 以保留旧书签；`Page` 类型移除 `"versions"`；登录、初始化、路由守卫均指向 `/admin` 或 `admin`。
 - 「平台概览」承接引擎状态：当前版本、平台锁定版本、环境来源（内置引擎/受管环境/兼容环境）、指针/维护告警、就绪态完全只读；待同步/失败/中断/回滚态提供不传版本的「立即同步引擎」/「重试同步」按钮；运行中展示进度并在候选安装阶段提供二次确认取消；任务进入终态后自动刷新概览。
+  - **已被 ADR-0018（S2）取代**：平台概览改为完全只读，只展示状态、任务 ID、进度、失败/维护原因与恢复提示；同步/重试/取消按钮、旧选版页和前端写状态已移除。
 - `SharedMaintenance` 迁至「共享引擎设置」（`Settings.vue`，条件 `shared && user?.is_admin`）；共享模式保存向量模型后跳转 `engineSettings`。`engineStatus.ts` 补充 `bundled`、`idle_timeout`、`cancelled`、`version_locked` 与更新后的 `timeout` 文案。
 
 ## 后果

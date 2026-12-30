@@ -39,7 +39,12 @@ const shownVersion = computed(() => {
   if (current.status === "rolled_back") {
     return current.previous_version || current.version || current.target || "";
   }
-  return current.version || current.target || "最新稳定版";
+  return current.version || current.target || "版本未记录";
+});
+const displayGuidance = computed(() => {
+  const guidance = job.value?.recovery.guidance;
+  if (!guidance) return "";
+  return guidance.replaceAll("请重新提交", "请联系部署维护人员处理");
 });
 const latestStage = computed(() => {
   const current = job.value;
@@ -51,7 +56,7 @@ const latestStage = computed(() => {
 <template>
   <div class="alert" v-if="pollingError" role="alert">
     暂时无法获取任务状态，正在重连；网络错误不代表任务失败或成功。
-    <button @click="poll">立即重试</button>
+    <button @click="poll">重新获取状态</button>
   </div>
   <section
     class="job"
@@ -101,30 +106,35 @@ const latestStage = computed(() => {
       <template v-if="job.failed_stage"
         >失败阶段：{{ stageLabel(job.failed_stage) }}。</template
       >
-      {{
-        job.error === "cancelled"
-          ? "可随时重新提交。"
-          : "排除问题后可重新提交。"
-      }}
+      请联系部署维护人员处理后续同步。
     </p>
     <p v-if="job.status === 'rolled_back'" role="status">
       业务复验未通过，已停止新引擎并按恢复点自动恢复旧版本、配置、数据库和项目文件。
-      {{ job.recovery.guidance }}
+      {{ displayGuidance }}
+      如仍无法继续，请联系部署维护人员。
     </p>
     <p v-if="job.status === 'maintenance_blocked'" role="alert">
       <strong>维护阻断</strong>：切换失败且无法完整恢复。
-      {{ job.recovery.guidance }}
+      {{ displayGuidance }}
+      请保留恢复现场并联系部署维护人员。
     </p>
     <p v-if="job.status === 'interrupted'" role="status">
       平台服务已重启，任务在「{{
         stageLabel(job.interrupted_stage || job.failed_stage)
-      }}」 阶段中断，未自动重放安装、切换或迁移。{{ job.recovery.guidance }}
+      }}」 阶段中断，未自动重放安装、切换或迁移。{{ displayGuidance
+      }}<template v-if="!displayGuidance.includes('联系部署维护人员')">
+        请联系部署维护人员处理。</template
+      >
     </p>
     <p class="recovery-line">
       恢复点状态：{{
         recoveryStatusLabels[job.recovery.status] || job.recovery.status
       }}
-      <span v-if="job.maintenance">· 维护阻断中</span>
+      <span v-if="job.status === 'maintenance_blocked'">· 维护阻断中</span>
+      <span v-else-if="job.maintenance && job.status === 'running'"
+        >· 维护窗口中（写入已暂停）</span
+      >
+      <span v-else-if="job.maintenance">· 维护受限（状态待核实）</span>
     </p>
     <details v-if="job.events.length">
       <summary>最近的任务事件 · 共 {{ job.event_count }} 条</summary>

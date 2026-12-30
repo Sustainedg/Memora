@@ -51,6 +51,7 @@ from memora.infrastructure.runtime.preflight import (
     FixtureProvider,
     IsolatedEngine,
     PreflightIsolationError,
+    assert_config_no_references,
     assert_no_references,
     copy_sandbox_tree,
     remove_sandbox,
@@ -69,7 +70,13 @@ _MAX_CAPABILITIES = 32
 _VERSION_PATTERN = r"^[0-9A-Za-z][0-9A-Za-z.+!_-]{0,31}$"
 _OS_PATTERN = r"^[0-9A-Za-z][0-9A-Za-z ._()+-]{0,63}$"
 _CAPABILITY_PATTERN = r"^[a-z][a-z0-9_]{0,31}$"
-_WORKER = Path(__file__).resolve().parents[1] / "worker.py"
+_WORKER = (
+    Path(__file__).resolve().parents[1]
+    / "infrastructure"
+    / "engines"
+    / "basic_memory"
+    / "worker.py"
+)
 _PREFLIGHT_FEATURE_MODEL = "preflight-embed-384"
 _PREFLIGHT_RERANK_MODEL = "cohere/preflight-rerank"
 _PREFLIGHT_RERANK_API_KEY = "preflight-synthetic-rerank-key"
@@ -519,14 +526,21 @@ def _expected_entries(plan: _SandboxPlan, engine: _EnginePlan) -> dict[str, Path
     return entries
 
 
-async def _verify_config(plan: _SandboxPlan, engine: _EnginePlan) -> dict[str, object]:
+async def _verify_config(
+    plan: _SandboxPlan,
+    engine: _EnginePlan,
+    profile: FeatureProfile | None = None,
+) -> dict[str, object]:
     config = await _read_config(engine)
-    await asyncio.to_thread(_verify_config_data, plan, engine, config)
+    await asyncio.to_thread(_verify_config_data, plan, engine, config, profile)
     return config
 
 
 def _verify_config_data(
-    plan: _SandboxPlan, engine: _EnginePlan, config: dict[str, object]
+    plan: _SandboxPlan,
+    engine: _EnginePlan,
+    config: dict[str, object],
+    profile: FeatureProfile | None = None,
 ) -> None:
     entries = config.get("projects")
     if not isinstance(entries, dict) or not entries:
@@ -579,6 +593,50 @@ def _verify_config_data(
         url = config.get("database_url")
         if not isinstance(url, str) or url != engine.database_url:
             raise _CapabilityError("config_database_url_mismatch")
+    expected_api_base = f"{plan.fixture.url}/v1"
+    if config.get("semantic_embedding_api_base") != expected_api_base:
+        raise _CapabilityError("config_embedding_api_base_mismatch")
+    if config.get("semantic_embedding_cache_dir") != str(plan.sandbox.cache_dir):
+        raise _CapabilityError("config_cache_dir_mismatch")
+    raw_reranker_enabled = config.get("reranker_enabled", False)
+    if raw_reranker_enabled is None:
+        reranker_enabled = False
+    elif isinstance(raw_reranker_enabled, bool):
+        reranker_enabled = raw_reranker_enabled
+    else:
+        raise _CapabilityError("config_reranker_invalid")
+    if profile is not None and reranker_enabled != profile.reranker_enabled:
+        raise _CapabilityError("config_reranker_mismatch")
+    if reranker_enabled:
+        provider = config.get("reranker_provider")
+        model = config.get("reranker_model")
+        api_key = config.get("reranker_api_key")
+        timeout = config.get("reranker_timeout")
+        candidates = config.get("reranker_candidates")
+        if not isinstance(provider, str) or not provider:
+            raise _CapabilityError("config_reranker_invalid")
+        if not isinstance(model, str) or not model:
+            raise _CapabilityError("config_reranker_invalid")
+        if config.get("reranker_api_base") != expected_api_base:
+            raise _CapabilityError("config_reranker_api_base_mismatch")
+        if not isinstance(api_key, str) or not api_key:
+            raise _CapabilityError("config_reranker_invalid")
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or timeout <= 0
+        ):
+            raise _CapabilityError("config_reranker_invalid")
+        if (
+            isinstance(candidates, bool)
+            or not isinstance(candidates, int)
+            or candidates <= 0
+        ):
+            raise _CapabilityError("config_reranker_invalid")
+    else:
+        reranker_base = config.get("reranker_api_base")
+        if reranker_base is not None and reranker_base != expected_api_base:
+            raise _CapabilityError("config_reranker_api_base_mismatch")
 
 
 async def _start_engine(engine: _EnginePlan, python: Path, plan: _SandboxPlan) -> str:
@@ -790,10 +848,13 @@ def _current_python(plan: _SandboxPlan) -> Path:
     return python
 
 
-async def _check_config(plan: _SandboxPlan) -> dict[str, object]:
+async def _check_config(
+    plan: _SandboxPlan,
+    profile: FeatureProfile | None = None,
+) -> dict[str, object]:
     result: dict[str, object] = {}
     for engine in plan.engines:
-        await _verify_config(plan, engine)
+        await _verify_config(plan, engine, profile)
         result[engine.key] = {"projects": len(engine.projects), "valid": True}
     return result
 
@@ -960,6 +1021,7 @@ async def _reindex_project(
     process = await asyncio.create_subprocess_exec(
         str(python),
         str(_WORKER),
+        str(engine.storage.users_dir),
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.PIPE,
@@ -1669,6 +1731,7 @@ class EnginePreflightService:
                     await asyncio.to_thread(
                         _candidate_sqlite_paths, root, source_plan, database
                     ),
+                    await asyncio.to_thread(_candidate_config_paths, root, source_plan),
                 )
             else:
                 engines, users, owner_ids = _build_plans(
@@ -1724,9 +1787,6 @@ class EnginePreflightService:
             target = await asyncio.to_thread(candidate_plan.root.resolve)
             if source == target or source in target.parents or target in source.parents:
                 raise PreflightIsolationError("Source and candidate sandboxes overlap")
-        for engine in candidate_plan.engines:
-            await _verify_config(candidate_plan, engine)
-            sandbox_environment(engine.storage, candidate_plan.sandbox)
         forbidden: list[str] = []
         if source_plan is not None:
             forbidden.append(str(source_plan.root))
@@ -1740,7 +1800,17 @@ class EnginePreflightService:
                     for _, url in self._known_pg_urls(source_plan)
                     if make_url(url).database
                 )
-        await asyncio.to_thread(assert_no_references, candidate_plan.root, forbidden)
+        config_paths = await asyncio.to_thread(_engine_config_files, candidate_plan)
+        for engine in candidate_plan.engines:
+            config = await _verify_config(candidate_plan, engine, self._profile)
+            await asyncio.to_thread(assert_config_no_references, config, forbidden)
+            sandbox_environment(engine.storage, candidate_plan.sandbox)
+        await asyncio.to_thread(
+            assert_no_references,
+            candidate_plan.root,
+            forbidden,
+            exclude=config_paths,
+        )
         if not await asyncio.to_thread(candidate.python.is_file):
             raise PreflightIsolationError("Candidate interpreter is missing")
         # Every candidate config path must stay inside the new root.
@@ -1761,7 +1831,7 @@ class EnginePreflightService:
         cross_version: bool,
     ) -> list[CapabilityResult]:
         run = _CapabilityRun()
-        ok = await run.check("config_read", lambda: _check_config(plan))
+        ok = await run.check("config_read", lambda: _check_config(plan, self._profile))
         if not ok:
             for name in (
                 "engine_start",
@@ -2154,6 +2224,22 @@ def _candidate_sqlite_paths(
             continue
         paths.append(root / relative)
     return paths
+
+
+def _candidate_config_paths(root: Path, source_plan: _SandboxPlan) -> list[Path]:
+    source_root = source_plan.root.resolve()
+    paths: list[Path] = []
+    for engine in source_plan.engines:
+        try:
+            relative = engine.storage.config_file.resolve().relative_to(source_root)
+        except ValueError:
+            continue
+        paths.append(root / relative)
+    return paths
+
+
+def _engine_config_files(plan: _SandboxPlan) -> set[Path]:
+    return {engine.storage.config_file.resolve() for engine in plan.engines}
 
 
 async def _check_engine_start(plan: _SandboxPlan, python: Path) -> dict[str, object]:

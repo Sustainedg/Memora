@@ -74,7 +74,6 @@ def main(prog: str = "memora") -> None:
             return
         configure(root)
     if (root / "deployment.json").exists():
-        (root / "engine-provision.json").unlink(missing_ok=True)
         (root / "setup.code").unlink(missing_ok=True)
         (root / "setup-state.json").unlink(missing_ok=True)
     if args.command == "db":

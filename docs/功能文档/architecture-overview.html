@@ -510,6 +510,8 @@
         <p class="hint">
           Memora 是控制台，真正的记忆引擎是上游 Basic Memory。前后端之间只有一条
           HTTP 通道，后端与引擎之间只有一条本机回环通道，中间夹着平台自己的授权层。
+          日常业务链路把 Basic Memory 收口在 <code>application/ports/engine.py</code>
+          的 <code>KnowledgeEngine</code> 门面之后，应用层与路由层只依赖端口，不直接依赖引擎实现。
         </p>
         <div class="panel">
           <div class="stack">
@@ -550,9 +552,9 @@
                 <span class="lv lv-app">用例</span><b>应用编排层 · <code>backend/memora/application/</code></b>
               </div>
               <ul>
-                <li>13 个用例模块：账号、项目、Agent、笔记、搜索、索引、安装、升级、概览</li>
+                <li>15 个用例模块 + <code>ports/</code> 端口包：账号、项目、Agent、笔记、搜索、索引、安装、引擎切换 / 恢复、平台升级、概览</li>
                 <li>负责事务边界、进程调用、重试与状态机，不碰 HTTP 对象</li>
-                <li>被静态规则禁止 <code>import fastapi</code>，也禁止反向依赖 <code>api/</code></li>
+                <li>通过 <code>application/ports/engine.py</code> 的 <code>KnowledgeEngine</code> 访问知识引擎；被静态规则禁止 <code>import fastapi</code>，也禁止反向依赖 <code>api/</code></li>
               </ul>
             </div>
             <div class="layer">
@@ -560,7 +562,7 @@
                 <span class="lv lv-dom">规则</span><b>领域规则层 · <code>backend/memora/domain/</code></b>
               </div>
               <ul>
-                <li>只有 2 个文件：<code>projects.py</code>（项目名校验）、<code>agents.py</code>（访问模式枚举）</li>
+                <li>只有 3 个文件：<code>projects.py</code>（项目名校验）、<code>agents.py</code>（访问模式枚举）、<code>engine.py</code>（引擎能力、值对象与统一错误）</li>
                 <li>纯函数，零依赖：不许出现 <code>fastapi</code>、<code>sqlalchemy</code>、<code>httpx</code>、<code>pathlib</code></li>
                 <li>换掉数据库或 Web 框架时，这一层不需要任何改动</li>
               </ul>
@@ -571,10 +573,20 @@
               </div>
               <ul>
                 <li><code>db/</code> 平台自有数据库（与 Basic Memory 的库完全分开）</li>
-                <li><code>notes/</code> 受限于项目目录的 Markdown 读写与只读视图</li>
                 <li>
-                  <code>runtime/</code> 引擎包环境、项目注册协议、平台版本发布；根目录另有
-                  <code>config.py</code>、<code>environment.py</code>、<code>index_jobs.py</code>、<code>project_storage.py</code>
+                  <code>engines/</code> 引擎实现：<code>factory.py</code> 装配 <code>KnowledgeEngine</code>，
+                  <code>fake.py</code> 测试替身 <code>FakeEngine</code>，<code>basic_memory/</code>
+                  集中 BM 运行时、配置、项目登记、搜索、索引、代理与版本方言 <code>dialect.py</code>
+                </li>
+                <li>
+                  <code>notes/</code> 受限于项目目录的 Markdown 读写、<code>local_views.py</code>
+                  纯本地只读视图；<code>adapter.py</code>、<code>views.py</code> 为过渡转发壳
+                </li>
+                <li>
+                  <code>runtime/</code> 候选环境、预检沙箱、恢复点与切换、平台版本发布；
+                  <code>registry.py</code> 为过渡转发壳。根目录另有
+                  <code>environment.py</code>、<code>deployment.py</code>、<code>index_jobs.py</code>、
+                  <code>project_storage.py</code>；<code>config.py</code> 为过渡转发壳
                 </li>
               </ul>
             </div>
@@ -583,8 +595,22 @@
                 <span class="lv lv-inf">外部</span><b>上游 Basic Memory 引擎进程</b>
               </div>
               <ul>
-                <li>独立进程、只监听 <code>127.0.0.1</code>，入口 <code>memora/runtime_server.py</code></li>
-                <li>平台通过 <code>infrastructure/runtime/registry.py</code> 用协议注册项目、查询笔记与图谱</li>
+                <li>
+                  独立进程、只监听 <code>127.0.0.1</code>；实现集中在
+                  <code>infrastructure/engines/basic_memory/</code>，子进程入口为
+                  <code>basic_memory/runtime_server.py</code>，顶层 <code>runtime_server.py</code> /
+                  <code>worker.py</code> 仅保留薄入口
+                </li>
+                <li>
+                  路由层与用例层只经 <code>application/ports/engine.py</code> 的
+                  <code>EngineRuntimePort</code>、<code>ProjectRegistryPort</code>、
+                  <code>SearchEnginePort</code>、<code>IndexingPort</code>、<code>EngineConfigPort</code>
+                  和可选 <code>EngineProxyPort</code> 调用引擎
+                </li>
+                <li>
+                  C1/C2 升级切换、恢复点与平台自升级尚未收进 <code>upgrades</code> 槽位，仍经
+                  <code>manager.py</code> 薄转发层共享 <code>BasicMemoryRuntime</code> 的进程与锁状态
+                </li>
                 <li>Agent 不得直连引擎，浏览器不得直连引擎</li>
               </ul>
             </div>
@@ -610,13 +636,13 @@
               </tr>
               <tr>
                 <td><b>引擎进程</b></td>
-                <td>平台 <code>manager.ensure_api_server()</code> 拉起</td>
+                <td>平台通过 <code>KnowledgeEngine.runtime</code>（<code>BasicMemoryRuntime.ensure_ready()</code>）拉起；<code>manager.py</code> 仅作兼容转发</td>
                 <td>跑上游 Basic Memory，负责索引、语义检索、图谱计算</td>
                 <td>只听回环地址；被平台停止/重启，不与浏览器直接通信</td>
               </tr>
               <tr>
                 <td><b>一次性 worker</b></td>
-                <td>平台用工作区独立解释器执行 <code>memora/worker.py</code></td>
+                <td>平台用工作区独立解释器执行 <code>infrastructure/engines/basic_memory/worker.py</code>（顶层 <code>memora/worker.py</code> 为薄入口）</td>
                 <td>执行 <code>bm reindex</code>，或探测嵌入模型维度与连通性</td>
                 <td>退出即销毁；维度不符时以退出码 <code>42</code> 报告</td>
               </tr>
@@ -746,8 +772,8 @@
                 <td>管理台外壳与平台概览</td>
               </tr>
               <tr>
-                <td><code>admin/Engine.vue</code></td>
-                <td>引擎版本、安装 / 升级</td>
+                <td><code>admin/Platform.vue</code>、<code>InstallProgress.vue</code></td>
+                <td>只读引擎状态、任务 ID 与进度（无选版/提交/取消）</td>
               </tr>
               <tr>
                 <td><code>admin/SharedMaintenance.vue</code></td>
@@ -789,7 +815,7 @@
               <tr>
                 <td><b>测试</b></td>
                 <td><code>frontend/tests/*.test.ts</code></td>
-                <td>9 个 vitest 用例，覆盖路由、搜索、Agent、成员、任务轮询等</td>
+                <td>11 个 vitest 用例文件，覆盖路由、搜索、Agent、成员、任务轮询等</td>
               </tr>
             </tbody>
           </table>
@@ -851,7 +877,7 @@
                 <td><b>授权中枢</b>：<code>project_access()</code>、<code>active_project()</code>、<code>project_root()</code></td>
               </tr>
               <tr>
-                <td rowspan="7"><span class="lv lv-app">application</span></td>
+                <td rowspan="8"><span class="lv lv-app">application</span></td>
                 <td><code>accounts.py</code></td>
                 <td>账号创建、Argon2 密码哈希、登录</td>
               </tr>
@@ -869,7 +895,7 @@
               </tr>
               <tr>
                 <td><code>search.py</code></td>
-                <td>按调用者身份策略筛选可检索项目</td>
+                <td>按调用者身份策略筛选可检索项目，再经 <code>SearchEnginePort</code> 检索</td>
               </tr>
               <tr>
                 <td><code>indexing.py</code> · <code>embedding.py</code></td>
@@ -880,7 +906,11 @@
                 <td>全平台唯一安装任务；新平台的首次安装</td>
               </tr>
               <tr>
-                <td rowspan="4"><span class="lv lv-app">application</span></td>
+                <td><code>engine_preflight.py</code> · <code>engine_switch.py</code> · <code>engine_recovery.py</code></td>
+                <td>候选环境能力预检、受控切换状态机、恢复点生成 / 核验 / 恢复（C1/C2，尚未收口到 <code>EngineUpgradePort</code>）</td>
+              </tr>
+              <tr>
+                <td rowspan="3"><span class="lv lv-app">application</span></td>
                 <td><code>updates.py</code></td>
                 <td>平台自升级：检测、安装、回滚、原地重启</td>
               </tr>
@@ -889,15 +919,11 @@
                 <td>知识首页的只读汇总模型</td>
               </tr>
               <tr>
-                <td><code>workspace_settings.py</code></td>
-                <td>工作区配置的默认值与校验规则</td>
+                <td><code>ports/engine.py</code> · <code>__init__.py</code></td>
+                <td>知识引擎分面端口协议与 <code>KnowledgeEngine</code> 门面；用例层包声明</td>
               </tr>
               <tr>
-                <td><code>__init__.py</code></td>
-                <td>用例层包声明：「应用用例与编排」</td>
-              </tr>
-              <tr>
-                <td rowspan="3"><span class="lv lv-dom">domain</span></td>
+                <td rowspan="4"><span class="lv lv-dom">domain</span></td>
                 <td><code>projects.py</code></td>
                 <td>项目名正则 <code>^[\w][\w .-]{0,63}$</code> 与校验函数</td>
               </tr>
@@ -906,30 +932,38 @@
                 <td><code>IndexMode</code> / <code>SearchMode</code>、<code>ActorContext</code>、<code>AgentAction</code> 与冲突异常</td>
               </tr>
               <tr>
+                <td><code>engine.py</code></td>
+                <td>引擎能力声明 <code>EngineCapabilities</code>、纯值对象与统一 <code>EngineError</code>；禁止导入 <code>pathlib</code> 或框架</td>
+              </tr>
+              <tr>
                 <td><code>__init__.py</code></td>
                 <td>规则层包声明，导入边界由此被静态测试锁死</td>
               </tr>
               <tr>
-                <td rowspan="4"><span class="lv lv-inf">infra</span></td>
+                <td rowspan="5"><span class="lv lv-inf">infra</span></td>
                 <td><code>infrastructure/db/</code></td>
                 <td><code>models.py</code> 平台元数据模型、<code>session.py</code> 连接与生命周期、<code>migrations.py</code> 版本迁移、<code>initialization.py</code> 只建空库并恢复中断发布</td>
               </tr>
               <tr>
+                <td><code>infrastructure/engines/</code></td>
+                <td><code>factory.py</code> 装配 <code>KnowledgeEngine</code>、<code>fake.py</code> 纯内存替身；<code>basic_memory/</code> 集中 BM 运行时、配置、登记、搜索、索引、代理、worker/server 与 <code>dialect.py</code></td>
+              </tr>
+              <tr>
                 <td><code>infrastructure/notes/</code></td>
-                <td><code>filesystem.py</code> 受限 Markdown 存储、<code>adapter.py</code> 上游读取适配、<code>views.py</code> 项目作用域只读视图</td>
+                <td><code>filesystem.py</code> 受限 Markdown 存储、<code>local_views.py</code> 纯本地只读视图；<code>adapter.py</code>、<code>views.py</code> 为过渡兼容壳</td>
               </tr>
               <tr>
                 <td><code>infrastructure/runtime/</code></td>
-                <td><code>layout.py</code> 部署级引擎选择、<code>packages.py</code> 包元数据、<code>registry.py</code> 项目注册协议、<code>releases.py</code> 平台版本发布</td>
+                <td><code>layout.py</code> 部署级指针 <code>engine-runtime.json</code>、<code>packages.py</code> 包元数据、<code>environments.py</code> 候选环境、<code>preflight.py</code> 沙箱、<code>releases.py</code> 平台版本发布；<code>registry.py</code> 为过渡转发壳</td>
               </tr>
               <tr>
                 <td><code>infrastructure/</code> 根</td>
-                <td><code>config.py</code> 配置读写、<code>environment.py</code> 环境变量、<code>deployment.py</code> 数据目录、<code>index_jobs.py</code> 任务快照、<code>project_storage.py</code> 目录规则</td>
+                <td><code>config.py</code> 过渡转发壳、<code>environment.py</code> 环境变量、<code>deployment.py</code> 数据目录、<code>index_jobs.py</code> 任务快照、<code>project_storage.py</code> 目录规则</td>
               </tr>
               <tr>
-                <td rowspan="6"><span class="lv lv-inf">顶层</span></td>
+                <td rowspan="5"><span class="lv lv-inf">顶层</span></td>
                 <td><code>app.py</code></td>
-                <td>应用装配：12 个路由注册、生命周期恢复、422 统一错误、<code>RequestValidationError</code> 脱敏</td>
+                <td>应用装配：13 个路由注册、生命周期恢复、422 统一错误、<code>RequestValidationError</code> 脱敏</td>
               </tr>
               <tr>
                 <td><code>auth.py</code></td>
@@ -941,15 +975,11 @@
               </tr>
               <tr>
                 <td><code>manager.py</code></td>
-                <td>引擎进程与互斥：安装 / 索引任务抢占、拉起与重启引擎、数据库供应</td>
+                <td>兼容转发层：委托唯一的 <code>BasicMemoryRuntime</code> 持有进程表与锁，不再自行维护全局状态</td>
               </tr>
               <tr>
                 <td><code>worker.py</code> · <code>runtime_server.py</code></td>
-                <td>一次性索引 / 嵌入探测；上游引擎进程入口</td>
-              </tr>
-              <tr>
-                <td><code>workspace.py</code></td>
-                <td>项目作用域工作区视图的兼容导出</td>
+                <td>薄入口，分别转发到 <code>infrastructure/engines/basic_memory/worker.py</code> 与 <code>runtime_server.py</code></td>
               </tr>
             </tbody>
           </table>
@@ -966,7 +996,7 @@
         <small>03 · 交互链路</small>
         <h2>模块之间怎么交互</h2>
         <p class="hint">
-          下面四条链路覆盖了日常使用的全部路径。每一步都标出了承担该步的模块，
+          下面五条链路覆盖了日常使用与两类升级路径。每一步都标出了承担该步的模块，
           括号内是它所属的层。
         </p>
 
@@ -1012,8 +1042,9 @@
                 <strong>用例层取数</strong>
                 <small
                   ><code>application/agent_memory.py</code>（用例）→
-                  <code>infrastructure/notes/filesystem.py</code>（适配）在项目根内读文件，
-                  或 <code>views.py</code> 走上游引擎</small
+                  <code>infrastructure/notes/filesystem.py</code>（适配）在项目根内读文件；
+                  目录列表与本地预览走 <code>infrastructure/notes/local_views.py</code>（纯本地，
+                  引擎离线也可用），<code>views.py</code> 仅保留为兼容转发壳</small
                 >
               </div>
             </div>
@@ -1070,8 +1101,10 @@
               <div class="body">
                 <strong>适配层查上游引擎</strong>
                 <small
-                  ><code>infrastructure/notes/adapter.py</code>（适配）通过
-                  <code>runtime/registry.py</code> 调用 127.0.0.1 上的引擎进程</small
+                  ><code>application/search.py</code> 只把已授权的 <code>AuthorizedSearchProject</code>
+                  交给 <code>KnowledgeEngine.search</code>（<code>SearchEnginePort</code>）→
+                  <code>infrastructure/engines/basic_memory/search_client.py</code> 调用
+                  127.0.0.1 引擎；适配器对每条命中二次校验归属，不匹配即整次拒绝</small
                 >
               </div>
             </div>
@@ -1151,57 +1184,79 @@
 
         <div class="panel" style="margin-top: 14px">
           <div class="pad" style="padding-bottom: 4px">
-            <h3>链路 D　安装 / 升级记忆引擎</h3>
+            <h3>链路 D　安装 / 升级记忆引擎（受控切换）</h3>
           </div>
           <div class="chain">
             <div class="step">
               <span class="no">1</span>
               <div class="body">
-                <strong>管理员提交任务</strong>
+                <strong>部署进程启动时创建任务</strong>
                 <small
-                  ><code>admin/Engine.vue</code>（前端）→ <code>installation.ts</code> 轮询 →
-                  <code>api/admin.py</code>（api）的 <code>POST /installation/{action}</code>，
-                  返回 <code>202</code> + 任务 ID</small
+                  ><code>cli.py → app.py:lifespan</code> 调用
+                  <code>InstallationService.ensure_pinned_engine</code>（仅部署进程自动同步/一次性
+                  <code>MEMORA_ENGINE_RETRY_JOB_ID</code>）；后台旧
+                  <code>POST /api/installation/{install|upgrade|cancel}</code> 固定返回 410（未登录 401、成员 403、管理员 410，无副作用并从 OpenAPI 隐藏）；
+                  <code>Platform.vue</code> 只读展示任务 ID 与进度</small
                 >
               </div>
             </div>
             <div class="step">
               <span class="no b">2</span>
               <div class="body">
-                <strong>抢占任务槽</strong>
+                <strong>抢占部署级互斥锁</strong>
                 <small
-                  ><code>application/installations.py</code>（用例）通过
-                  <code>manager.claim_install()</code> 抢占全平台唯一安装槽；并发提交返回
-                  <code>409</code></small
+                  ><code>application/installations.py</code>（用例）调用
+                  <code>manager.claim_install()</code>（转发到唯一的
+                  <code>BasicMemoryRuntime</code>），与预检、索引维护、平台升级共用部署级互斥；
+                  任务状态原子写入 <code>installation.json</code></small
                 >
               </div>
             </div>
             <div class="step">
               <span class="no p">3</span>
-              <strong>受控执行安装</strong>
-              <small
-                ><code>manager.install_or_upgrade()</code> 在工作区<b>独立解释器</b>内操作，
-                <code>infrastructure/runtime/packages.py</code> 只回流安全事件</small
-              >
+              <div class="body">
+                <strong>候选安装与能力预检</strong>
+                <small
+                  >在工作区<b>独立解释器</b>内安装到
+                  <code>basic-memory-environments/&lt;UUID&gt;/</code>，由
+                  <code>application/engine_preflight.py</code> 在沙箱内核验能力与兼容性并写入
+                  <code>engine-compatibility.json</code>；此阶段仍保持已运行引擎和本地笔记读写</small
+                >
+              </div>
             </div>
             <div class="step">
               <span class="no">4</span>
               <div class="body">
-                <strong>重启引擎进程</strong>
+                <strong>生成并核验恢复点，再短窗切换</strong>
                 <small
-                  ><code>manager.ensure_api_server()</code> 拉起或重启
-                  <code>basic_memory.api.app:app</code>（<code>runtime_server.py</code>），
-                  Windows 下隐藏控制台窗口</small
+                  ><code>application/engine_recovery.py</code> 生成并核验恢复点后才允许有迁移风险的切换；
+                  停旧进程后 <code>application/engine_switch.py</code> 只激活预检通过的确切
+                  <code>environment_id</code>，原子替换 <code>engine-runtime.json</code>；
+                  PostgreSQL 无可本地核验快照时禁止有迁移风险的切换；切换窗口内以维护状态阻止与快照不一致的写入</small
                 >
               </div>
             </div>
             <div class="step">
               <span class="no">5</span>
               <div class="body">
-                <strong>前端进度条</strong>
+                <strong>业务复验：完成或自动恢复</strong>
                 <small
-                  ><code>InstallProgress.vue</code>（前端）按 <code>GET /api/installation/job</code>
-                  推进阶段提示</small
+                  >复验通过为 <code>completed</code>；失败按恢复点恢复旧指针、解释器、配置、SQLite、
+                  被改写文件与项目映射并验证旧版可用（<code>rolled_back</code>）；无法完整恢复则进入
+                  <code>maintenance_blocked</code> 并给出不含路径或密钥的恢复指引。没有手动引擎回滚接口；
+                  进程重启把残留 <code>running</code> 标记为中断，不自动重放安装或切换</small
+                >
+              </div>
+            </div>
+            <div class="step">
+              <span class="no">6</span>
+              <div class="body">
+                <strong>进度与状态查询</strong>
+                <small
+                  ><code>InstallProgress.vue</code> 按 <code>GET /api/installation/job</code>
+                  推进阶段提示（最近 12 条安全事件）；管理员可通过
+                  <code>GET /api/admin/engine/status</code> 与 <code>/compatibility</code>
+                  查看当前引擎与兼容性记录</small
                 >
               </div>
             </div>
@@ -1210,7 +1265,7 @@
 
         <div class="panel" style="margin-top: 14px">
           <div class="pad" style="padding-bottom: 4px">
-            <h3>链路 E　平台自身升级（与引擎升级是两回事）</h3>
+            <h3>链路 E　平台自身升级 / 回滚（与引擎升级是两回事）</h3>
           </div>
           <div class="chain">
             <div class="step">
@@ -1229,17 +1284,19 @@
               <div class="body">
                 <strong>下载并校验</strong>
                 <small
-                  ><code>infrastructure/runtime/releases.py</code>（适配）下载 wheel，
-                  校验 <b>sha256</b>，解压时做<b>路径穿越安全检查</b></small
+                  ><code>infrastructure/runtime/releases.py</code>（适配）从 GitHub Releases 下载 wheel，
+                  校验 <b>sha256</b>，解压到 <code>releases/&lt;version&gt;/</code> 时做
+                  <b>路径穿越安全检查</b></small
                 >
               </div>
             </div>
             <div class="step">
               <span class="no p">3</span>
               <div class="body">
-                <strong>在隔离解释器中导入</strong>
+                <strong>隔离导入验证与数据库升级</strong>
                 <small
-                  >新版本在独立解释器内导入并做自检，避免新代码污染当前进程</small
+                  >新版本在独立解释器内导入并做自检，再执行 <code>db upgrade</code>，
+                  避免新代码污染当前进程</small
                 >
               </div>
             </div>
@@ -1249,7 +1306,19 @@
                 <strong>切换指针并重启</strong>
                 <small
                   >写 <code>releases/current.json</code> 指针（保留 3 个旧版本），
-                  <code>POST /api/admin/update/restart</code> 原地重启</small
+                  <code>schedule_restart</code> 安排原地重启；任务状态写入 <code>update.json</code>，
+                  重启把残留 running 标记为 <code>interrupted</code>，不自动重放安装或回滚</small
+                >
+              </div>
+            </div>
+            <div class="step">
+              <span class="no">5</span>
+              <div class="body">
+                <strong>显式回滚</strong>
+                <small
+                  >管理员调用 <code>POST /api/admin/update/rollback?version=</code>，
+                  校验目标版本已安装后只切换 <code>current.json</code> 指针并重启；
+                  <b>不回退数据库 schema</b>，与引擎升级共用平台升级互斥槽</small
                 >
               </div>
             </div>
@@ -1258,7 +1327,10 @@
 
         <div class="callout" style="margin-top: 14px">
           <b>注意</b>：链路 D 与链路 E 的方向相反 —— D 是平台去装<b>引擎</b>，
-          E 是用<b>平台</b>去替换自己。两者各自有独立的任务槽与状态机，互不占用。
+          E 是用<b>平台</b>去替换自己。它们<b>不是</b>独立任务槽：引擎安装/切换、预检、索引维护与
+          平台升级共同竞争 <code>BasicMemoryRuntime</code> 持有的<b>部署级互斥锁</b>
+          （<code>claim_install</code> / <code>claim_index</code> /
+          <code>claim_platform_update</code>），任一占用时其余提交返回 <code>409</code>。
         </div>
       </section>
 
@@ -1325,7 +1397,7 @@
                 <td><code>Notes.vue</code></td>
                 <td><code>api/notes.py</code><br /><code>GET …/history</code></td>
                 <td><code>application/agent_memory.py</code></td>
-                <td>上游引擎历史接口</td>
+                <td>项目目录内的 Markdown / 版本历史存储</td>
               </tr>
               <tr>
                 <td><b>跨项目搜索</b></td>
@@ -1338,8 +1410,8 @@
                 <td><b>知识图谱</b></td>
                 <td><code>Graph.vue</code></td>
                 <td><code>api/workspace.py</code><br /><code>/api/workspace/graph</code></td>
-                <td><code>application/overview.py</code>、<code>notes/views.py</code></td>
-                <td>引擎进程</td>
+                <td><code>application/overview.py</code>、<code>infrastructure/notes/local_views.py</code></td>
+                <td>本地 Markdown（离线可用，不依赖引擎进程）</td>
               </tr>
               <tr>
                 <td><b>概览 / 仪表盘</b></td>
@@ -1381,7 +1453,7 @@
                 <td><code>vectorJob.ts</code>、<code>admin/SharedMaintenance.vue</code></td>
                 <td><code>api/workspace.py</code>、<code>api/admin.py</code><br /><code>…/vector-job</code></td>
                 <td><code>application/indexing.py</code>、<code>application/embedding.py</code></td>
-                <td>引擎进程 + <code>worker.py</code></td>
+                <td>引擎进程 + <code>infrastructure/engines/basic_memory/worker.py</code></td>
               </tr>
               <tr>
                 <td><b>嵌入模型配置与连通性测试</b></td>
@@ -1391,31 +1463,31 @@
                 <td>引擎配置文件（密钥只回显「是否已配置」）</td>
               </tr>
               <tr>
-                <td><b>引擎安装 / 升级</b></td>
-                <td><code>admin/Engine.vue</code>、<code>installation.ts</code></td>
-                <td><code>api/admin.py</code><br /><code>/api/installation…</code></td>
-                <td><code>application/installations.py</code></td>
-                <td>引擎进程</td>
+                <td><b>引擎同步 / 切换（后台只读）</b></td>
+                <td><code>admin/Platform.vue</code>、<code>InstallProgress.vue</code>、<code>installation.ts</code>（只读轮询）</td>
+                <td><code>api/admin.py</code><br /><code>GET /api/installation…</code>、<code>GET /api/admin/engine/status</code>；旧 <code>POST /api/installation/{install|upgrade|cancel}</code> 410</td>
+                <td><code>application/installations.py</code>、<code>engine_preflight.py</code>、<code>engine_switch.py</code>、<code>engine_recovery.py</code></td>
+                <td>候选环境 + 兼容性记录 + 恢复点 + <code>engine-runtime.json</code> 指针</td>
               </tr>
               <tr>
                 <td><b>平台自身升级 / 回滚</b></td>
                 <td><code>admin/Update.vue</code>、<code>updates.ts</code></td>
-                <td><code>api/updates.py</code><br /><code>/api/admin/update…</code></td>
+                <td><code>api/updates.py</code><br /><code>/api/admin/update…</code>（含 <code>/rollback</code>、<code>/restart</code>）</td>
                 <td><code>application/updates.py</code></td>
-                <td><code>releases/current.json</code> 指针</td>
+                <td><code>releases/current.json</code> 指针（保留 3 个旧版本；回滚不回退 schema）+ <code>update.json</code></td>
               </tr>
               <tr>
                 <td><b>引擎重启</b></td>
                 <td><code>admin/Platform.vue</code></td>
                 <td><code>api/workspace.py</code>、<code>api/admin.py</code><br /><code>…/restart</code></td>
-                <td><code>manager.restart_workspace()</code></td>
+                <td><code>manager.restart_workspace()</code>（转发到 <code>BasicMemoryRuntime</code>）</td>
                 <td>引擎进程</td>
               </tr>
               <tr>
                 <td><b>工作区偏好</b></td>
                 <td><code>Settings.vue</code>、<code>workspace/SettingsCenter.vue</code></td>
-                <td><code>api/settings.py</code><br /><code>PUT /api/setup/settings</code></td>
-                <td><code>application/workspace_settings.py</code></td>
+                <td><code>api/settings.py</code><br /><code>PUT /api/setup/config</code>（或 <code>/api/admin/engine/setup/config</code>）</td>
+                <td><code>EngineConfigPort.validate_settings()</code> / <code>save_settings()</code></td>
                 <td>引擎配置文件</td>
               </tr>
             </tbody>
@@ -1566,20 +1638,49 @@
             <dl>
               <dt>规则</dt>
               <dd>
-                全平台只允许一个平台进程；安装任务、索引任务、引擎重启各自独占一个槽位
+                全平台只允许一个平台进程；引擎安装/预检/切换、索引维护与平台升级共用
+                <b>部署级互斥</b>，任一占用时其余提交返回 <code>409 Conflict</code>
               </dd>
               <dt>落地</dt>
               <dd>
-                <code>manager.py</code> 的 <code>claim_install()</code> /
-                <code>claim_index()</code> 抢占任务，
-                <code>index_maintenance()</code> 是异步互斥上下文管理器；
-                并发提交返回 <code>409 Conflict</code>（ADR-0009 / ADR-0010）；
+                进程表、回环端口与全部锁的唯一状态持有者是
+                <code>BasicMemoryRuntime</code>（<code>EngineRuntimePort</code>）：
+                <code>claim_install()</code> / <code>claim_index()</code> /
+                <code>claim_platform_update()</code> 以及 <code>index_maintenance()</code>；
+                过渡期的 <code>manager.py</code> 只做兼容转发，不另存全局状态
+                （ADR-0002 / ADR-0009 / ADR-0010 / ADR-0015）；
                 引擎进程只监听 <code>127.0.0.1</code>，不对外暴露
               </dd>
               <dt>约束</dt>
               <dd>
-                因为所有授权与任务状态都存在平台库、内存中互斥，因此<b>不能</b>把平台进程水平扩容成多副本
+                因为所有授权与任务状态都存在平台库、内存中互斥，因此<b>不能</b>把平台进程水平扩容成多副本；
+                重启对中断任务只标记 <code>interrupted</code>，不自动重放
               </dd>
+            </dl>
+          </div>
+
+          <div class="rule o">
+            <h3>⑨ 知识引擎边界约束<em>编译期 · 防腐层与端口</em></h3>
+            <dl>
+              <dt>规则</dt>
+              <dd>
+                日常业务只通过 <code>application/ports/engine.py</code> 的
+                <code>KnowledgeEngine</code> 分面端口访问知识引擎；<code>domain</code> /
+                <code>application</code> / <code>api</code> 不得直接导入 BM 实现、全局
+                <code>manager</code>、旧适配壳、<code>httpx</code>、<code>sqlite3</code> 或
+                <code>basic_memory</code>
+              </dd>
+              <dt>落地</dt>
+              <dd>
+                <code>infrastructure/engines/basic_memory/</code> 集中 BM 适配并以
+                <code>dialect.py</code> 吸收上游协议与 Schema 差异；
+                <code>infrastructure/engines/factory.py</code> 是唯一组装入口，
+                <code>fake.py</code> 提供契约替身；<code>tests/test_architecture.py</code>
+                用 AST 守卫边界，仅对尚未收口的 C1/C2、平台升级与首启 PostgreSQL 保留最小显式豁免
+                （ADR-0015）
+              </dd>
+              <dt>违反</dt>
+              <dd>静态测试失败；豁免清单必须附带理由与违规反例测试，不得静默扩大</dd>
             </dl>
           </div>
 
@@ -1607,7 +1708,8 @@
         <div class="callout warn" style="margin-top: 16px">
           <b>约束的来源</b>：①②⑤⑦⑧ 有对应的 ADR
           （<code>docs/decisions/</code> 下的 0001 / 0003 / 0004 / 0005 / 0008 / 0009 / 0010 / 0011），
-          ③④⑥ 有对应的 ESLint 规则与静态测试。改动授权口径前请先改 ADR，再改代码。
+          ⑨ 对应 ADR-0015，③④⑥ 有对应的 ESLint 规则与静态测试。
+          改动授权口径前请先改 ADR，再改代码。
         </div>
       </section>
 
@@ -1650,6 +1752,19 @@
               ④ 补一条越权用例：越权必须是 <code>404</code> 而非 <code>403</code>
             </p>
           </article>
+          <article>
+            <small>场景 D</small>
+            <b>新增或替换知识引擎实现</b>
+            <p>
+              ① 在 <code>infrastructure/engines/&lt;name&gt;/</code> 实现
+              <code>application/ports/engine.py</code> 的 5 个必选端口（可选代理端口）<br />
+              ② 在 <code>infrastructure/engines/factory.py</code> 的
+              <code>build_engine</code> 注册唯一组装入口，不引入插件注册表<br />
+              ③ 用 <code>FakeEngine</code> 通过契约测试，并补隔离与架构边界用例<br />
+              ④ <code>application/</code>、<code>api/</code> 不感知具体引擎；升级/切换能力待
+              <code>upgrades</code> 槽位收口为 <code>EngineUpgradePort</code>
+            </p>
+          </article>
         </div>
 
         <div class="panel" style="margin-top: 14px">
@@ -1680,6 +1795,11 @@
                   <td>有 I/O 副作用，能被替换成假实现</td>
                 </tr>
                 <tr>
+                  <td>对知识引擎的进程、注册、搜索、索引、配置访问</td>
+                  <td><code>infrastructure/engines/basic_memory/</code></td>
+                  <td>实现 <code>KnowledgeEngine</code> 端口；<code>application/</code> 只拿到端口</td>
+                </tr>
+                <tr>
                   <td>一个 HTTP 细节（状态码、路径、请求体形状）</td>
                   <td><code>api/</code></td>
                   <td>只在这个路由里有意义，换个客户端就没用了</td>
@@ -1695,10 +1815,11 @@
         </div>
 
         <div class="callout warn" style="margin-top: 14px">
-          <b>最常见的三个错误</b>：① 在 <code>api/</code> 里直接写 SQL 或调引擎；
-          ② 在 <code>application/</code> 里 <code>import fastapi</code> 或
-          <code>from memora.api import …</code>；③ 在组件里写
-          <code>fetch()</code> 或 <code>v-html</code>。
+          <b>最常见的三个错误</b>：① 在 <code>api/</code> 里直接写 SQL 或绕过端口调引擎；
+          ② 在 <code>application/</code> 里 <code>import fastapi</code>、
+          <code>from memora.api import …</code> 或直接导入
+          <code>infrastructure.engines.basic_memory</code> / <code>manager</code>；
+          ③ 在组件里写 <code>fetch()</code> 或 <code>v-html</code>。
           三者都会被静态检查直接拦下。
         </div>
       </section>

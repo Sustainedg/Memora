@@ -14,7 +14,7 @@ export const stages = {
 export const jobErrors: Record<string, string> = {
   dimension_mismatch: "模型输出维度与设置不符，请核对维度。",
   timeout: "操作超时，请检查网络和模型响应速度。",
-  runtime_missing: "请联系管理员安装引擎。",
+  runtime_missing: "请联系部署维护人员检查或同步引擎。",
   storage: "请检查存储空间和目录权限。",
   check_failed: "请核对模型地址、密钥和模型名称。",
   configure_failed: "请检查配置文件权限和引擎状态。",

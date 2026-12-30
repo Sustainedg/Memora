@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import unittest
@@ -337,6 +338,57 @@ class PointerResolutionTests(unittest.TestCase):
         self.assertEqual(status["status"], "missing")
         self.assertTrue(status["sync_required"])
 
+    def test_bundled_pointer_follows_new_image_without_rewriting_pointer(self):
+        # Old image wrote a bundled pointer for 1.0.0; the new image bundles the
+        # pinned 1.1.0. The pointer stays untouched and active resolves 1.1.0.
+        fake_environment(self.bundled, "1.1.0")
+        self._write_pointer(environments.new_bundled_pointer("1.0.0"))
+        with self._env(str(self.bundled)):
+            selection = environments.active_environment(self.root)
+            status = environments.environment_status(self.root)
+            pointer = environments.read_pointer(self.root)
+        self.assertTrue(selection.bundled)
+        self.assertEqual(selection.version, "1.1.0")
+        self.assertEqual(status["status"], "bundled")
+        self.assertEqual(status["version"], "1.1.0")
+        self.assertFalse(status["sync_required"])
+        assert pointer is not None
+        self.assertEqual(pointer.version, "1.0.0")
+        self.assertEqual(status["pointer_version"], "1.0.0")
+
+    def test_higher_bundled_pointer_with_lower_or_missing_image_is_incompatible(self):
+        for has_image in (True, False):
+            with self.subTest(has_image=has_image):
+                if has_image:
+                    fake_environment(self.bundled, "1.1.0")
+                else:
+                    if self.bundled.exists():
+                        shutil.rmtree(self.bundled)
+                self._write_pointer(environments.new_bundled_pointer("1.2.0"))
+                with self._env(str(self.bundled)):
+                    selection = environments.active_environment(self.root)
+                    status = environments.environment_status(self.root)
+                self.assertFalse(selection.bundled)
+                self.assertFalse(selection.python.is_file())
+                self.assertEqual(status["status"], "missing")
+                self.assertEqual(status["pointer_version"], "1.2.0")
+                self.assertIsNone(status["version"])
+                self.assertTrue(status["version_incompatible"])
+                self.assertFalse(status["sync_required"])
+                self.assertIn("高于平台锁定版本", str(status["warning"]))
+                pointer = environments.read_pointer(self.root)
+                assert pointer is not None
+                self.assertEqual(pointer.version, "1.2.0")
+
+    def test_missing_bundled_pointer_at_or_below_pin_remains_recoverable(self):
+        self._write_pointer(environments.new_bundled_pointer("1.0.0"))
+        with self._env(str(self.bundled)):
+            status = environments.environment_status(self.root)
+        self.assertEqual(status["status"], "missing")
+        self.assertEqual(status["pointer_version"], "1.0.0")
+        self.assertFalse(status["version_incompatible"])
+        self.assertTrue(status["sync_required"])
+
     def test_bundled_pointer_with_missing_environment_reports_missing(self):
         self._write_pointer(environments.new_bundled_pointer("1.1.0"))
         with self._env(str(self.bundled)):
@@ -363,6 +415,17 @@ class PointerResolutionTests(unittest.TestCase):
         self.assertFalse(status["bundled"])
         self.assertEqual(status["pinned_version"], "1.1.0")
         self.assertFalse(status["sync_required"])
+
+    def test_higher_active_version_reports_incompatible_without_sync(self):
+        environment_id = str(uuid4())
+        fake_environment(self.layout.environment_root(environment_id), "2.0.0")
+        self._write_pointer(environments.new_pointer(environment_id, "2.0.0"))
+        status = environments.environment_status(self.root)
+        self.assertEqual(status["status"], "active")
+        self.assertEqual(status["version"], "2.0.0")
+        self.assertTrue(status["version_incompatible"])
+        self.assertFalse(status["sync_required"])
+        self.assertIn("高于平台锁定版本", str(status["warning"]))
 
     def test_bundled_pointer_can_be_written_atomically(self):
         fake_environment(self.bundled, "1.1.0")

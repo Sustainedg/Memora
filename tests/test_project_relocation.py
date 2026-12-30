@@ -43,6 +43,7 @@ from memora.infrastructure.db.models import (
 from memora.infrastructure.notes.views import registry_key
 from memora.infrastructure.project_storage import (
     directory_manifest,
+    manifest_root_identity,
     project_directory_state,
     rename_project_directory,
 )
@@ -838,7 +839,7 @@ class InterruptionRecoveryTests(RelocationBase):
                 new=AsyncMock(return_value="external-b"),
             ),
             patch.object(
-                self.service,
+                self.service.engine.runtime,
                 "_runtime_ensure",
                 AsyncMock(return_value={"running": True, "url": "http://engine"}),
             ),
@@ -855,6 +856,8 @@ class InterruptionRecoveryTests(RelocationBase):
             registry_key(moved.root_path),
             await self.config_paths(await self.workspace()),
         )
+        self.assertEqual((await self.project(moved.id)).memory_project_id, "external-b")
+        self.assertFalse((await self.workspace()).sync_pending)
 
     async def test_unsupported_atomic_rename_rolls_back_safely(self):
         from memora.application.projects import ProjectRenameUnsupported
@@ -1183,7 +1186,7 @@ class InterruptionRecoveryTests(RelocationBase):
                 new=AsyncMock(return_value="external-new"),
             ),
             patch.object(
-                self.service,
+                self.service.engine.runtime,
                 "_runtime_ensure",
                 AsyncMock(return_value={"running": True, "url": "http://engine"}),
             ),
@@ -1197,6 +1200,19 @@ class InterruptionRecoveryTests(RelocationBase):
             )
         self.assertEqual(retry.name, "提交后目标")
         self.assertEqual((await self.task(request_id)).stage, "completed")
+        registered = await self.project(project.id)
+        self.assertEqual(registered.memory_project_id, "external-new")
+        self.assertFalse((await self.workspace()).sync_pending)
+        async with self.sessions() as session:
+            rows = (
+                await session.scalars(
+                    select(Project).where(
+                        Project.workspace_id == self.workspace_id,
+                        Project.directory_name == "提交后目标",
+                    )
+                )
+            ).all()
+        self.assertEqual(len(rows), 1)
 
     async def test_committed_retry_with_new_target_write_blocks(self):
         project = await self.create("提交后写入")
@@ -2145,7 +2161,59 @@ class ReassociationTests(ReassociationBase):
         candidate = (await self.candidates(project))[0]
         await asyncio.to_thread(shutil.rmtree, target)
         await asyncio.to_thread(target.mkdir)
-        (target / "笔记.md").write_text("合成笔记", encoding="utf-8")
+        # Keep the replacement observably different even on filesystems that
+        # immediately reuse the removed directory's inode.
+        (target / "笔记.md").write_text("替换后的笔记", encoding="utf-8")
+        with self.assertRaises(ProjectRenameBlocked):
+            await self.reassociate(project.id, candidate["candidate_id"])
+        current = await self.project(project.id)
+        self.assertEqual(current.revision, 0)
+        self.assertEqual(current.directory_name, project.directory_name)
+        self.assertFalse(path_exists(project.root_path))
+        async with self.sessions() as session:
+            stored = await session.get(
+                ProjectReassociationCandidate, candidate["candidate_id"]
+            )
+            self.assertIsNone(stored.consumed_at)
+
+    async def test_replaced_candidate_identity_only_is_rejected(self):
+        project = await self.create("身份替换项目")
+        self.write_note(project)
+        await self.service.refresh_ownership_evidence(project.workspace_id, project.id)
+        target = await self.external_rename(project, "身份替换")
+        candidate = (await self.candidates(project))[0]
+        keep = target.with_name("保留原目录")
+        await asyncio.to_thread(target.rename, keep)
+        await asyncio.to_thread(shutil.copytree, keep, target)
+        before = await asyncio.to_thread(directory_manifest, keep)
+        after = await asyncio.to_thread(directory_manifest, target)
+        self.assertNotEqual(
+            manifest_root_identity(before), manifest_root_identity(after)
+        )
+        self.assertEqual(json.loads(before)["files"], json.loads(after)["files"])
+        with self.assertRaises(ProjectRenameBlocked):
+            await self.reassociate(project.id, candidate["candidate_id"])
+        current = await self.project(project.id)
+        self.assertEqual(current.revision, 0)
+        self.assertEqual(current.directory_name, project.directory_name)
+        self.assertFalse(path_exists(project.root_path))
+        async with self.sessions() as session:
+            stored = await session.get(
+                ProjectReassociationCandidate, candidate["candidate_id"]
+            )
+            self.assertIsNone(stored.consumed_at)
+
+    async def test_replaced_candidate_content_only_is_rejected(self):
+        project = await self.create("内容替换项目")
+        self.write_note(project)
+        await self.service.refresh_ownership_evidence(project.workspace_id, project.id)
+        target = await self.external_rename(project, "内容替换")
+        candidate = (await self.candidates(project))[0]
+        before = await asyncio.to_thread(directory_manifest, target)
+        (target / "笔记.md").write_text("替换后的正文", encoding="utf-8")
+        after = await asyncio.to_thread(directory_manifest, target)
+        self.assertEqual(manifest_root_identity(before), manifest_root_identity(after))
+        self.assertNotEqual(json.loads(before)["files"], json.loads(after)["files"])
         with self.assertRaises(ProjectRenameBlocked):
             await self.reassociate(project.id, candidate["candidate_id"])
         current = await self.project(project.id)

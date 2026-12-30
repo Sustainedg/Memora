@@ -10,12 +10,16 @@ the automatic rollback after a failed business verification.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
+import logging
 import os
 import shutil
 import sqlite3
+import time
 import uuid
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -25,6 +29,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select, update
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from memora.domain.projects import validate_directory_name
@@ -36,12 +41,15 @@ from memora.infrastructure.project_storage import (
     UserStorage,
 )
 from memora.infrastructure.runtime.environments import (
+    RuntimePointer,
     RuntimeSelectionInvalid,
     active_environment,
     environment_version,
     read_pointer,
 )
 from memora.infrastructure.runtime.layout import shared_engine
+
+logger = logging.getLogger(__name__)
 
 RECOVERY_DIRECTORY = "engine-recovery"
 RECOVERY_METADATA = "recovery.json"
@@ -527,7 +535,7 @@ def _create_sync(
     if deployment is not None:
         try:
             driver = make_url(deployment.database_url).drivername
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, ArgumentError):
             driver = None
         if driver in {"postgresql", "postgresql+asyncpg"}:
             # A deployment-level PostgreSQL engine has no local verifiable file
@@ -896,9 +904,63 @@ def _restore_tree(
         raise RecoveryRestoreFailed("recovery_restore_incomplete")
 
 
+_SIDECAR_WAIT_SECONDS = 2.0
+_SIDECAR_BACKOFF_INITIAL = 0.05
+_SIDECAR_BACKOFF_MAX = 0.25
+
+
+def _unlink_sidecar(
+    side_path: Path,
+    *,
+    guard: Callable[[], None] | None = None,
+) -> None:
+    """Remove a SQLite sidecar file, retrying only Windows sharing conflicts."""
+    started = time.monotonic()
+    deadline = started + _SIDECAR_WAIT_SECONDS
+    delay = _SIDECAR_BACKOFF_INITIAL
+    attempt = 0
+    while True:
+        if _is_link(side_path):
+            raise RecoveryRestoreFailed("recovery_target_invalid")
+        if guard is not None:
+            guard()
+        attempt += 1
+        try:
+            side_path.unlink()
+            if attempt > 1:
+                logger.info(
+                    "SQLite 辅助文件 %s 在短暂占用后已释放（attempts=%d wait_ms=%d）",
+                    side_path.name,
+                    attempt,
+                    int((time.monotonic() - started) * 1000),
+                )
+            return
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            winerror = getattr(error, "winerror", None)
+            transient = os.name == "nt" and winerror == 32
+            if not transient or time.monotonic() >= deadline:
+                if transient:
+                    logger.warning(
+                        "SQLite 辅助文件 %s 仍被占用（winerror=%s attempts=%d wait_ms=%d）",
+                        side_path.name,
+                        winerror,
+                        attempt,
+                        int((time.monotonic() - started) * 1000),
+                    )
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 1.5, _SIDECAR_BACKOFF_MAX)
+
+
 def _restore_storages(
     point: RecoveryPoint,
     storages_by_key: dict[str, UserStorage | SharedEngineStorage],
+    guard: Callable[[], None] | None = None,
 ) -> None:
     for storage in point.metadata.storages:
         target_storage = storages_by_key[storage.key]
@@ -914,9 +976,7 @@ def _restore_storages(
         for side in ("memory.db-wal", "memory.db-shm", "memory.db-journal"):
             side_path = config_dir / side
             if side_path.exists() or _is_link(side_path):
-                if _is_link(side_path):
-                    raise RecoveryRestoreFailed("recovery_target_invalid")
-                side_path.unlink()
+                _unlink_sidecar(side_path, guard=guard)
         _restore_tree(
             source_tree,
             config_dir,
@@ -1003,7 +1063,9 @@ async def _restore_mappings(
         await session.commit()
 
 
-def _restore_pointer(point: RecoveryPoint) -> None:
+def _restore_pointer(
+    point: RecoveryPoint, guard: Callable[[], None] | None = None
+) -> None:
     pointer_path = point.layout().pointer_file
     if pointer_path.exists() and (_is_link(pointer_path) or not pointer_path.is_file()):
         raise RecoveryRestoreFailed("recovery_target_invalid")
@@ -1011,6 +1073,8 @@ def _restore_pointer(point: RecoveryPoint) -> None:
         source = point.directory / RECOVERY_POINTER
         if _is_link(source) or not source.is_file():
             raise RecoveryRestoreFailed("recovery_point_invalid")
+        if guard is not None:
+            guard()
         payload = source.read_bytes()
         temporary = pointer_path.with_name(
             f"{pointer_path.name}.{uuid.uuid4().hex}.restore.tmp"
@@ -1024,8 +1088,11 @@ def _restore_pointer(point: RecoveryPoint) -> None:
                 pointer_path.chmod(0o600)
         finally:
             temporary.unlink(missing_ok=True)
-    elif pointer_path.exists():
-        pointer_path.unlink()
+    else:
+        if guard is not None:
+            guard()
+        if pointer_path.exists():
+            pointer_path.unlink()
     try:
         current = active_environment(point.root)
     except RuntimeSelectionInvalid as error:
@@ -1047,16 +1114,19 @@ async def restore_recovery_point(
     *,
     storages_by_key: dict[str, UserStorage | SharedEngineStorage],
     session_factory: async_sessionmaker[AsyncSession] | None = None,
+    guard: Callable[[], None] | None = None,
 ) -> dict[str, object]:
     """Restore pointer, configurations, databases, files and project mapping."""
     await verify_recovery_point(point)
     await asyncio.to_thread(
         _validate_restore_targets, point.root, point.metadata, storages_by_key
     )
-    await asyncio.to_thread(_restore_storages, point, storages_by_key)
+    if guard is not None:
+        await asyncio.to_thread(guard)
+    await asyncio.to_thread(_restore_storages, point, storages_by_key, guard)
     await asyncio.to_thread(_restore_projects, point)
     await _restore_mappings(point, session_factory)
-    await asyncio.to_thread(_restore_pointer, point)
+    await asyncio.to_thread(_restore_pointer, point, guard)
     await verify_recovery_point(point)
     return {
         "storages": len(point.metadata.storages),
@@ -1096,6 +1166,100 @@ def pointer_differs_from_recovery(point: RecoveryPoint) -> bool:
     return _sha256_bytes(payload) != point.metadata.source.pointer_sha256
 
 
+def _pointer_payload_is_candidate(
+    payload: bytes,
+    *,
+    candidate_environment_id: str | None,
+    candidate_version: str | None,
+    expected_sha256: str | None = None,
+) -> bool:
+    if expected_sha256 is not None:
+        return _sha256_bytes(payload) == expected_sha256
+    if candidate_environment_id is None or candidate_version is None:
+        return False
+    try:
+        pointer = RuntimePointer.model_validate_json(payload)
+    except (ValueError, ValidationError):
+        return False
+    return bool(
+        pointer.source == "managed"
+        and pointer.environment_id == candidate_environment_id
+        and pointer.version == candidate_version
+    )
+
+
+def pointer_attribution(
+    point: RecoveryPoint,
+    *,
+    candidate_environment_id: str | None,
+    candidate_version: str | None,
+    expected_sha256: str | None = None,
+) -> Literal["unchanged", "candidate", "foreign"]:
+    """Classify the current pointer before any restore overwrites it."""
+    try:
+        present, payload = _pointer_state(point.root)
+    except RecoveryUnavailable:
+        return "foreign"
+    source = point.metadata.source
+    if present == source.pointer_present:
+        if payload is None:
+            return "unchanged"
+        if source.pointer_sha256 and _sha256_bytes(payload) == source.pointer_sha256:
+            return "unchanged"
+    if (
+        present
+        and payload is not None
+        and _pointer_payload_is_candidate(
+            payload,
+            candidate_environment_id=candidate_environment_id,
+            candidate_version=candidate_version,
+            expected_sha256=expected_sha256,
+        )
+    ):
+        return "candidate"
+    return "foreign"
+
+
+def pointer_matches_candidate(
+    root: Path,
+    *,
+    candidate_environment_id: str | None,
+    candidate_version: str | None,
+    expected_sha256: str | None = None,
+) -> bool:
+    """Whether the current durable pointer names this switch's candidate."""
+    try:
+        present, payload = _pointer_state(root)
+    except RecoveryUnavailable:
+        return False
+    return bool(
+        present
+        and payload is not None
+        and _pointer_payload_is_candidate(
+            payload,
+            candidate_environment_id=candidate_environment_id,
+            candidate_version=candidate_version,
+            expected_sha256=expected_sha256,
+        )
+    )
+
+
+def pointer_matches_task(
+    root: Path,
+    *,
+    candidate_environment_id: str | None,
+    candidate_version: str | None,
+    expected_sha256: str | None = None,
+) -> bool:
+    """Whether the durable pointer is the exact artifact published by this task."""
+    return pointer_matches_candidate(
+        root,
+        candidate_environment_id=candidate_environment_id,
+        candidate_version=candidate_version,
+        expected_sha256=expected_sha256,
+    )
+
+
 def discard_recovery_point(point: RecoveryPoint) -> None:
     if _is_link(point.directory) or not point.directory.is_dir():
         return
@@ -1105,7 +1269,8 @@ def discard_recovery_point(point: RecoveryPoint) -> None:
         try:
             next(parent.iterdir())
         except StopIteration:
-            parent.rmdir()
+            with contextlib.suppress(OSError):
+                parent.rmdir()
         except OSError:
             pass
 

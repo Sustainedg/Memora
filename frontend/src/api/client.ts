@@ -52,20 +52,8 @@ export const storageUrl = "workspace/storage";
 export const engineStatusUrl = "admin/engine/status";
 export const engineCompatibilityUrl = "admin/engine/compatibility";
 export const installationJobUrl = "installation/job";
-export const installationCancelUrl = "installation/cancel";
 export const installationCatalogUrl = "installation";
 export const installationLocalUrl = "installation/local";
-export function installationSubmitUrl(
-  action: "install" | "upgrade",
-  version?: string,
-  idempotencyKey?: string,
-) {
-  const query: string[] = [];
-  if (version) query.push("version=" + encodeURIComponent(version));
-  if (idempotencyKey)
-    query.push("idempotency_key=" + encodeURIComponent(idempotencyKey));
-  return "installation/" + action + (query.length ? "?" + query.join("&") : "");
-}
 export const noteUrl = (id: string, path: string) =>
   projectsUrl +
   "/" +
