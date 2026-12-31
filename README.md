@@ -11,7 +11,7 @@
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115%2B-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 [![Vue](https://img.shields.io/badge/Vue-3-42b883?logo=vuedotjs&logoColor=white)](https://vuejs.org/)
-[![Release](https://img.shields.io/badge/release-0.0.3-8b5cf6)](https://github.com/Sustainedg/Memora/releases)
+[![Release](https://img.shields.io/badge/release-0.0.4-8b5cf6)](https://github.com/Sustainedg/Memora/releases)
 
 [🚀 三分钟上手](#-三分钟上手) · [🧩 核心概念](#-核心概念) · [❓ 常见问题](#-常见问题) · [📚 文档索引](#-文档索引)
 
@@ -645,7 +645,24 @@ python scripts/check.py             # 日常运行
 
 完整的新增、变更与修复清单见 [CHANGELOG.md](CHANGELOG.md)。当前线上一览：
 
-### v0.0.3 — 2026-12-25（当前版本）
+### v0.0.4 — 2026-12-31（当前版本）
+
+- **引擎随平台锁定交付、后台只读**：Basic Memory 锁定为 `1.1.0`，Docker 镜像内置只读引擎环境；
+  后台旧安装 / 升级 / 取消接口退役（`410`），「引擎管理」入口收口，平台概览与共享引擎设置只读展示
+  状态与恢复提示。引擎同步由部署进程启动时自动执行，失败后由部署人员通过一次性启动参数
+  `MEMORA_ENGINE_RETRY_JOB_ID` 受控重试。见 [ADR-0017](docs/decisions/0017-pinned-engine-delivery.md) 与
+  [ADR-0018](docs/decisions/0018-deployment-owned-engine-sync.md)。
+- **知识引擎防腐层（E0–E4）**：领域端口与 Basic Memory 适配集中到 `application/ports/engine.py` 与
+  `infrastructure/engines/basic_memory/`，检索结果二次校验授权归属；无新增数据库迁移与破坏性 API 变更。
+  见 [ADR-0015](docs/decisions/0015-knowledge-engine-interface.md)。
+- **项目服务拆分与目录缺失隔离**：`ProjectService` 拆分为归属证据、登记发布与同步重试服务；目录清单
+  遍历改用显式栈并复检；登记读回失败 / 非法条目不再放行发布或启动；外部同步导致目录缺失时返回 `409`
+  并隔离受影响项目，不自动重建。见 [ADR-0016](docs/decisions/0016-external-project-changes.md)。
+- **品牌与文档**：新增 Memora 主图标、字标与 favicon，文档目录重组为 `功能文档` / `任务计划` / `decisions`。
+- 仅发布平台 wheel（无桌面端）；升级方式为管理后台 → 平台升级 → 检查更新 → 升级。完整新增、变更、
+  修复及已验证 / 未验证范围见 [CHANGELOG.md](CHANGELOG.md)。
+
+### v0.0.3 — 2026-12-25
 
 - **引擎候选环境与兼容预检**：候选版本安装在独立 venv 中，不移动、不改动当前活动环境；
   预检在临时沙箱里验证双用户五项目的配置、登记、检索、重建等能力，跨版本由旧版本真实创建
@@ -655,8 +672,8 @@ python scripts/check.py             # 日常运行
   切换 → 业务复验 → 完成 / 自动恢复 / 维护阻断」；切换前生成并核验恢复点，业务复验失败会
   自动恢复旧版本、配置、数据库、项目文件和映射，无法完整恢复时进入维护阻断并给出恢复指引。
   PostgreSQL 部署暂不支持本地可验证数据库快照，有迁移风险的切换会被拒绝并保持原引擎。
-- **管理员引擎界面**：平台概览只读展示活动环境、指针/维护告警、当前任务 ID、阶段与恢复指引；
-  旧引擎选择/提交/取消页面与后台写接口已退役（旧写接口按权限返回 401/403/410 且无副作用）。
+- **管理员引擎管理界面**：展示活动环境、指针状态、候选版本、兼容预检记录、任务阶段、回滚与
+  维护阻断/恢复指引；严格区分 PyPI 可安装列表与已验证列表，未实测组合标注「跨版本未验证」或「未验证」。
 - **真实引擎验收**：完成 Basic Memory 1.0.0 → 1.1.0 的 isolated / shared 受控切换与失败回滚
   演练，并补齐真实 BM 1.1.0 在线重新关联与 blocked 隔离验收。
 
