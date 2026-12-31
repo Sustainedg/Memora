@@ -660,13 +660,14 @@ def main() -> None:
             _require(proc.returncode == 0, f"worker failed ({proc.returncode})")
             results.append(json.loads(proc.stdout.strip().splitlines()[-1]))
 
+    engine_label = ", ".join(args.modes) + " (real BM not run)"
     report: dict[str, Any] = {
         "os": f"{platform.system()} {platform.release()}",
-        "filesystem": _filesystem_hint(),
+        "filesystem": f"platform={platform.system()} (filesystem type not probed)",
         "python": platform.python_version(),
         "commit": _git_head(),
         "script_sha256": _script_sha256(),
-        "engine_adapter": "offline + online_idle_stub (real BM not run)",
+        "engine_adapter": engine_label,
         "note_bytes": NOTE_BYTES,
         "rounds": args.rounds,
         "results": results,

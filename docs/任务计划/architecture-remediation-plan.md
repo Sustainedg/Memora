@@ -1313,3 +1313,114 @@ P3 决定
 下一步
   等待 R4a.1 独立复审确认；通过后按 §7 R4b 仅优化 `directory_manifest` 冗余元数据调用，用本脚本同机同数据复测验证收益。
 ```
+
+### 交接记录 · 2026-12-31 · R4b `directory_manifest` 冗余遍历优化
+
+```text
+批次、日期、基线与范围
+  批次：R4a.1 已单独本地提交冻结（commit `6a4fe54`，3 文件，排除 `users/` 与 `graph-interaction-execution-plan.md`）；
+        本批完成 R4b，仅优化 `backend/memora/infrastructure/project_storage.py:directory_manifest` 及相应测试；
+        未修改归属复核时机、锁语义、完整内容哈希、目录身份校验或持久化格式；暂未提交、未进入 R5。
+  日期：2026-12-31
+  基线：HEAD `6a4fe54`
+  原始 JSON 证据（仓库外临时目录，仅记录文件名与 SHA-256 前 16 位）：
+    - `r4b-before.json`（`e27a68b6959cfb9f`）
+    - `r4b-after.json`
+    - `r4b-after-3000.json`
+
+本批改动
+  - backend/memora/infrastructure/project_storage.py：
+    将 `directory_manifest` 由 `os.walk` + 多次重复 `_is_link`/`exists`/`is_dir`/`is_file`/`stat` 改为
+    单次 `os.scandir` 递归遍历：
+    - 每条目仅调用一次 `entry.stat(follow_symlinks=False)`；
+    - 新增 `_stat_is_link` 校验 `stat.S_ISLNK` 与 Windows `FILE_ATTRIBUTE_REPARSE_POINT`（拒绝符号链接与联接点）；
+    - 打开文件后通过 `os.fstat(handle.fileno())` 确认普通文件且读取字节数与 `st_size` 一致，保留完整 SHA-256；
+    - 保留起止两次根身份 `os.stat(root, follow_symlinks=False)` + `samestat` 校验，以及完全一致的遍历与序列化顺序。
+  - scripts/benchmark_project_evidence.py：
+    按 R4a.1 非阻断建议修正 `engine_adapter` 反映实际 `--modes`，`filesystem` 明确标注未探测文件系统类型。
+  - tests/test_directory_manifest_r4b.py（5 项）：
+    覆盖 Unicode/空目录/空文件/大附件逐字节等价于冻结参考实现、同大小同 mtime 改内容检测、
+    扫描期间替换根目录拒绝、`os.scandir` 读失败抛出 `StorageConflict`、Windows 联接点拒绝。
+
+同机同脚本离线对照（中位数，ms；`offline` 模式，每组 5 样本，4,096 B/篇）
+  | 规模 | 热扫描 | `human_solo` | `human_same`（项目锁等） | `human_sibling` | `agent_solo` | `agent_same`（WS锁等） | `agent_sibling`（WS锁等） |
+  |---|---:|---:|---:|---:|---:|---:|---:|
+  | 100 | 215.57 → 136.87（-36.5%） | 327.02 → 165.49（-49.4%） | 527.71 → 376.04（-28.7%，259→179） | 479.86 → 356.62（-25.7%） | 502.09 → 171.95（-65.8%） | 725.88 → 401.11（-44.7%，265→165） | 624.12 → 431.33（-30.9%，285→175） |
+  | 1,000 | 1406.85 → 773.05（-45.1%） | 1453.23 → 780.72（-46.3%） | 3051.99 → 1912.43（-37.3%，1491→844） | 2144.26 → 1251.21（-41.6%） | 1623.70 → 1942.54*（+19.6%） | 3504.50 → 2357.22（-32.7%，1682→1073） | 5543.85 → 2191.92（-60.5%，1638→1031） |
+  | 3,000（复测） | 4050.78 → 2592.21（-36.0%） | 4162.38 → 2842.34（-31.7%） | 8438.39 → 5195.69（-38.4%，4335→2552） | 5125.01 → 3205.79（-37.4%） | 4211.32 → 2666.07（-36.7%） | 8727.83 → 5002.86（-42.7%，4348→2318） | 9412.35 → 5155.40（-45.2%，4270→2393） |
+  （注：R4b 首轮 1,000 篇 `agent_solo` 中位数上升 19.6%、范围 `1,431.24–4,314.39 ms`，原因未确认；
+    首轮 3,000 篇 `warm_scan` 为 `20,268.24 ms`、`human_solo` 为 `6,424.67 ms`，复测 `r4b-after-3000.json`
+    分别降至 `2,592.21 ms` 与 `2,842.34 ms`，两轮结果均保留。）
+
+验证
+  - `tests.test_directory_manifest_r4b`：优化前 5/5 通过（0.233s），优化后 5/5 通过（0.127s）。
+  - `git diff --check`：✅ 退出 0。
+  - 完整质量门禁 `.venv\Scripts\python.exe scripts/check.py`：✅ 退出 0：
+    前端 lint/格式/构建、Vitest 11 文件 80/80、Ruff 检查与格式（135 文件）、
+    后端 unittest 631 项，598 通过，33 跳过，0 失败，0 错误（814.453s）。
+
+未验证
+  - 本轮对照仅覆盖 `offline` 模式与 Windows 环境，未重跑 `online_idle_stub` 复测、真实 BM 或 Linux/macOS。
+
+下一步
+  等待 R4b 独立复审确认；通过后单独提交 R4b，再按 §8 执行 R5（`ProjectService` 职责拆分）。暂不提交、不进入 R5。
+```
+
+### 交接记录 · 2026-12-31 · R4b.1 安全复核恢复与显式栈补修（对应 R4b-review.md）
+
+```text
+批次、日期、基线与范围
+  批次：R4b.1 小范围补修（处理 R4b-review.md 的 2 项 P1 与 1 项 P2；未提交、未进入 R5）
+  日期：2026-12-31
+  基线：HEAD `6a4fe54`；当前 `project_storage.py` SHA-256 前 16 位：`4811be25f4c80adf`
+  原始 JSON 证据（仓库外临时目录，仅记录文件名与 SHA-256 前 16 位）：
+    - `r4b-before.json`（`e27a68b6959cfb9f`，优化前 `offline`）
+    - `r4b1-after-offline.json`（`69f964498c92566e`，R4b.1 `offline`）
+    - `r4b1-after-stub.json`（`1b06ace56469939e`，R4b.1 `online_idle_stub`）
+
+本批改动
+  - backend/memora/infrastructure/project_storage.py：
+    - P1-1（文件读取后改名/替换防护）：打开前以 `os.stat(file_path, follow_symlinks=False)` 校验普通文件，
+      读取并关闭后再次独立 `os.stat(file_path, follow_symlinks=False)`，核对非链接/联接点、普通文件、
+      `after_info.st_size == size` 及 `_same_file_identity(opened_info, after_info)`（`st_ino` 非零且 `samestat` 相等）；
+      任一不符或缺失立即抛出 `StorageConflict` / `StoragePathViolation`，不返回部分清单。
+    - P1-2（延迟进入子目录前复核）：每次从栈弹出待遍历目录时，先独立执行 `os.stat(directory_path, follow_symlinks=False)`
+      校验非符号链接/联接点且为普通目录，再调用 `os.scandir`。
+    - P2（深层目录栈溢出）：将递归 `walk` 改为显式栈（逆序压入升序排序的 `subdirs`），
+      保持深度优先前序与逐字节一致的序列化输出，不再受 Python 调用栈深度限制。
+  - tests/test_directory_manifest_r4b.py（增至 9 项）：
+    新增文件关闭后改名拒绝、同路径等长替换拒绝、父目录列举后子目录改为 Windows 联接点拒绝、
+    `sys.setrecursionlimit(64)` 下 72 层目录与冻结参考逐字节一致。
+
+同机同脚本 R4b.1 离线对照（`r4b-before.json` → `r4b1-after-offline.json`，中位数 ms，5 样本）
+  | 规模 | 热扫描 | `human_solo` | `human_same`（项目锁等） | `human_sibling` | `agent_solo` | `agent_same`（WS锁等） | `agent_sibling`（WS锁等） |
+  |---|---:|---:|---:|---:|---:|---:|---:|
+  | 100 | 215.57 → 133.86（-37.9%） | 327.02 → 186.24（-43.0%） | 527.71 → 332.47（-37.0%，259→154） | 479.86 → 253.38（-47.2%） | 502.09 → 172.38（-65.7%） | 725.88 → 383.43（-47.2%，265→159） | 624.12 → 374.87（-39.9%，285→167） |
+  | 1,000 | 1406.85 → 842.15（-40.1%） | 1453.23 → 891.67（-38.6%） | 3051.99 → 1808.45（-40.7%，1491→891） | 2144.26 → 1117.12（-47.9%） | 1623.70 → 978.24（-39.8%） | 3504.50 → 1900.85（-45.8%，1682→923） | 5543.85 → 1869.68（-66.3%，1638→889） |
+  | 3,000 | 4050.78 → 2785.74（-31.2%） | 4162.38 → 3082.76（-25.9%） | 8438.39 → 6312.57（-25.2%，4335→3061） | 5125.01 → 3861.96（-24.6%） | 4211.32 → 2789.11（-33.8%） | 8727.83 → 6838.96（-21.6%，4348→3406） | 9412.35 → 7695.38（-18.2%，4270→3444） |
+
+R4b.1 `online_idle_stub` 实测（`r4b1-after-stub.json`，中位数 ms，5 样本）
+  | 规模 | 热扫描 | `human_solo`（占比） | `human_same`（项目锁等） | `human_sibling` | `agent_solo`（占比） | `agent_same`（WS锁等） | `agent_sibling`（WS锁等） |
+  |---|---:|---:|---:|---:|---:|---:|---:|
+  | 100 | 115.21 | 280.33（75.3%） | 585.16（269.14） | 430.07 | 305.98（74.1%） | 697.10（314.40） | 588.16（283.91） |
+  | 1,000 | 1016.03 | 3122.19（95.7%） | 3479.59（1714.95） | 2288.61 | 1834.58（95.3%） | 3772.54（1901.99） | 3688.83（1803.41） |
+  | 3,000 | 2521.78 | 7057.11（98.4%） | 13145.38（6645.75） | 7570.95 | 5847.98（97.8%） | 10296.44（5157.46） | 10590.80（5249.59） |
+
+验证
+  - 复现（补修前）：`review_r4b.py` 4 通过 / 2 失败 / 1 报错；`review_r4b_evidence.py` 旧版通过、新版失败（将改名后的 `a.md` 写入 DB）。
+  - 复核（补修后）：
+    - `review_r4b.py --reference`：✅ 7/7 通过（exit 0）。
+    - `review_r4b.py`：✅ 7/7 通过（exit 0）。
+    - `review_r4b_evidence.py`：✅ 2/2 通过（exit 0，`approved=False`、`changed=False`、`recorded=[]`）。
+    - `tests.test_directory_manifest_r4b`：✅ 9/9 通过（0.248s）。
+    - Ruff 检查与格式（135 文件）及 `git diff --check`：✅ 全部通过。
+  - 完整质量门禁 `.venv\Scripts\python.exe scripts/check.py`：✅ 退出 0：
+    前端 lint/格式/构建、Vitest 11 文件 80/80、Ruff 检查与格式（135 文件）、
+    后端 unittest 635 项，602 通过，33 跳过，0 失败，0 错误（473.542s）。
+
+未验证
+  - 未运行真实 BM 进程在线保存性能；未在 Linux/macOS 文件系统测量。
+
+下一步
+  等待 R4b.1 独立复审确认；通过后单独提交 R4b/R4b.1，再按 §8 进入 R5a。暂不提交、不进入 R5。
+```

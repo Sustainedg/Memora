@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -767,49 +768,114 @@ def directory_root_identity(path: Path) -> tuple[int, int] | None:
     return info.st_dev, info.st_ino
 
 
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+
+def _stat_is_link(info: os.stat_result) -> bool:
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    if os.name == "nt":
+        return bool(
+            getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT
+        )
+    return False
+
+
+def _same_file_identity(first: os.stat_result, second: os.stat_result) -> bool:
+    if not first.st_ino or not second.st_ino:
+        return False
+    return os.path.samestat(first, second)
+
+
 def directory_manifest(path: Path) -> str:
     """Hash every regular file and record every directory without following links."""
     root = Path(path)
-    if _is_link(root) or not root.is_dir():
+    try:
+        identity = os.stat(root, follow_symlinks=False)
+    except OSError as error:
+        raise StoragePathViolation("项目目录无效") from error
+    if _stat_is_link(identity) or not stat.S_ISDIR(identity.st_mode):
         raise StoragePathViolation("项目目录无效")
-    identity = root.stat(follow_symlinks=False)
     files: list[dict[str, object]] = []
     directories: list[str] = []
-
-    def fail(error: OSError) -> None:
-        # An incomplete manifest must never be accepted as ownership proof.
-        raise StorageConflict("项目目录扫描失败") from error
-
-    for current, names, filenames in os.walk(root, followlinks=False, onerror=fail):
-        directory = Path(current)
-        if _is_link(directory) or not directory.is_dir():
+    # Use an explicit stack to avoid Python recursion limits while preserving
+    # os.walk depth-first pre-order and sorted directory/file ordering.
+    stack: list[tuple[Path, str]] = [(root, "")]
+    while stack:
+        directory_path, rel_dir = stack.pop()
+        try:
+            dir_info = os.stat(directory_path, follow_symlinks=False)
+        except OSError as error:
+            raise StorageConflict("项目目录扫描失败") from error
+        if _stat_is_link(dir_info) or not stat.S_ISDIR(dir_info.st_mode):
             raise StoragePathViolation("项目目录包含符号链接、联接点或文件")
-        relative = directory.relative_to(root).as_posix()
-        if relative != ".":
-            directories.append(relative)
-        for name in [*names, *filenames]:
-            entry = directory / name
-            if _is_link(entry):
+        try:
+            with os.scandir(directory_path) as iterator:
+                entries = list(iterator)
+        except OSError as error:
+            # An incomplete manifest must never be accepted as ownership proof.
+            raise StorageConflict("项目目录扫描失败") from error
+        subdirs: list[tuple[str, Path]] = []
+        regfiles: list[tuple[str, Path]] = []
+        for entry in entries:
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError as error:
+                raise StorageConflict("项目目录扫描失败") from error
+            if _stat_is_link(info):
                 raise StoragePathViolation("项目目录包含符号链接或联接点")
-            if entry.exists() and not (entry.is_dir() or entry.is_file()):
+            if stat.S_ISDIR(info.st_mode):
+                subdirs.append((entry.name, Path(entry.path)))
+            elif stat.S_ISREG(info.st_mode):
+                regfiles.append((entry.name, Path(entry.path)))
+            else:
                 raise StoragePathViolation("项目目录包含无法识别的条目")
-        names.sort()
-        for name in sorted(filenames):
-            file = directory / name
-            if _is_link(file) or not file.is_file():
+        regfiles.sort(key=lambda item: item[0])
+        for name, file_path in regfiles:
+            try:
+                before_info = os.stat(file_path, follow_symlinks=False)
+            except OSError as error:
+                raise StorageConflict("项目目录扫描失败") from error
+            if _stat_is_link(before_info) or not stat.S_ISREG(before_info.st_mode):
                 raise StoragePathViolation("项目目录包含符号链接或非普通文件")
             digest = hashlib.sha256()
-            with file.open("rb") as handle:
+            size = 0
+            with file_path.open("rb") as handle:
+                opened_info = os.fstat(handle.fileno())
+                if not stat.S_ISREG(opened_info.st_mode):
+                    raise StoragePathViolation("项目目录包含符号链接或非普通文件")
                 for chunk in iter(lambda: handle.read(1024 * 1024), b""):
                     digest.update(chunk)
+                    size += len(chunk)
+                if size != opened_info.st_size:
+                    raise StorageConflict("扫描时文件大小发生变化")
+            # Re-check the path after close so renames or replacements made
+            # during/after reading never enter a trusted manifest.
+            try:
+                after_info = os.stat(file_path, follow_symlinks=False)
+            except OSError as error:
+                raise StorageConflict("扫描时文件已变更或移除") from error
+            if _stat_is_link(after_info) or not stat.S_ISREG(after_info.st_mode):
+                raise StoragePathViolation("项目目录包含符号链接或非普通文件")
+            if after_info.st_size != size or not _same_file_identity(
+                opened_info, after_info
+            ):
+                raise StorageConflict("扫描时文件已被替换或修改")
+            rel_path = f"{rel_dir}/{name}" if rel_dir else name
             files.append(
                 {
-                    "path": file.relative_to(root).as_posix(),
+                    "path": rel_path,
                     "sha256": digest.hexdigest(),
-                    "size": file.stat().st_size,
+                    "size": size,
                 }
             )
-    if not os.path.samestat(identity, root.stat(follow_symlinks=False)):
+        subdirs.sort(key=lambda item: item[0])
+        for name, subdir_path in reversed(subdirs):
+            child_rel = f"{rel_dir}/{name}" if rel_dir else name
+            directories.append(child_rel)
+            stack.append((subdir_path, child_rel))
+
+    if not os.path.samestat(identity, os.stat(root, follow_symlinks=False)):
         raise StorageConflict("扫描时项目目录已被替换")
     return json.dumps(
         {
