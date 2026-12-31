@@ -18,7 +18,10 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from memora.application.ports.engine import ProjectRegistrationSpec
+from memora.application.ports.engine import (
+    KnowledgeEngine,
+    ProjectRegistrationSpec,
+)
 from memora.domain.engine import (
     EngineDeploymentMode,
     EngineError,
@@ -154,7 +157,7 @@ class ProjectService:
         session_factory: async_sessionmaker[AsyncSession],
         data_root: Path,
         *,
-        engine: object | None = None,
+        engine: KnowledgeEngine | None = None,
     ) -> None:
         self._sessions = session_factory
         self._data_root = data_root
@@ -162,7 +165,7 @@ class ProjectService:
             from memora.infrastructure.engines.factory import default_engine
 
             engine = default_engine(data_root)
-        self._engine = engine
+        self._engine: KnowledgeEngine = engine
         self._instance = asyncio.Lock()
         self._owner: asyncio.Task[object] | None = None
         self._locks: dict[str, asyncio.Lock] = {}
@@ -172,17 +175,21 @@ class ProjectService:
         )
 
     @property
-    def engine(self) -> object:
+    def engine(self) -> KnowledgeEngine:
         return self._engine
 
-    def _scope(self, workspace: Workspace | None = None, *, shared: bool = False):
+    def _scope(
+        self, workspace: Workspace | None = None, *, shared: bool = False
+    ) -> EngineScope:
         if shared:
             return self.engine.shared_scope()
         if workspace is None:
             raise ValueError("Workspace is required for an engine scope")
         return self.engine.scope_for_workspace(workspace)
 
-    def _scope_for_storage(self, storage: object, *, shared: bool = False):
+    def _scope_for_storage(
+        self, storage: object, *, shared: bool = False
+    ) -> EngineScope:
         if shared or isinstance(storage, SharedEngineStorage):
             return self.engine.shared_scope()
         owner = getattr(storage, "owner_id", None)

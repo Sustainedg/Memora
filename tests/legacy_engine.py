@@ -17,6 +17,7 @@ from pathlib import Path
 from memora.application.ports.engine import (
     AuthorizedSearchProject,
     EngineProjectBinding,
+    KnowledgeEngine,
     ProjectRegistrationSpec,
 )
 from memora.domain.engine import (
@@ -440,20 +441,22 @@ class _CompatProxy:
         raise EngineUnavailableError("Proxy is unavailable in tests")
 
 
-class CompatEngine:
+class CompatEngine(KnowledgeEngine):
     """Test-only engine assembly that routes ports through legacy helpers."""
 
     def __init__(self, root: Path, runtime_ensure=None) -> None:
         from memora.infrastructure.engines.factory import build_engine
 
-        self.capabilities = build_engine(root).capabilities
-        self.runtime = _CompatRuntime(root, runtime_ensure)
-        self.registry = _CompatRegistry(root, self.runtime)
-        self.search = _CompatSearch()
-        self.indexing = _CompatIndexing(root)
-        self.config = _CompatConfig(root)
-        self.proxy = _CompatProxy()
-        self.upgrades = None
+        runtime = _CompatRuntime(root, runtime_ensure)
+        super().__init__(
+            capabilities=build_engine(root).capabilities,
+            runtime=runtime,
+            registry=_CompatRegistry(root, runtime),
+            search=_CompatSearch(),
+            indexing=_CompatIndexing(root),
+            config=_CompatConfig(root),
+            proxy=_CompatProxy(),
+        )
 
     def scope_for_workspace(self, workspace: object) -> EngineScope:
         return EngineScope(

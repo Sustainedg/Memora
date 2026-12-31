@@ -1256,8 +1256,9 @@ class FakeProjectServiceIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 )
             )
             await session.commit()
-        self.engine = FakeEngine()
+        self.engine = FakeEngine().as_knowledge_engine()
         self.service = ProjectService(self.sessions, self.root, engine=self.engine)
+        self.assertIs(self.service.engine, self.engine)
         patcher = patch("memora.application.projects.shared_engine", return_value=False)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -1625,6 +1626,55 @@ class EngineBoundaryRegressionTests(unittest.IsolatedAsyncioTestCase):
             isolated_fake.scope_for_workspace(workspace).mode,
             EngineDeploymentMode.ISOLATED,
         )
+
+
+class ProjectServiceEngineContractTests(unittest.TestCase):
+    def test_engine_type_hints_are_tightened_to_knowledge_engine(self) -> None:
+        from inspect import getattr_static
+        from typing import get_type_hints
+
+        from memora.application.ports.engine import KnowledgeEngine
+        from memora.application.projects import ProjectService
+
+        init_hints = get_type_hints(ProjectService.__init__)
+        self.assertEqual(init_hints["engine"], KnowledgeEngine | None)
+        descriptor = getattr_static(ProjectService, "engine")
+        if not isinstance(descriptor, property) or descriptor.fget is None:
+            self.fail("ProjectService.engine must be a readable property")
+        engine_hints = get_type_hints(descriptor.fget)
+        self.assertIs(engine_hints["return"], KnowledgeEngine)
+        self.assertIs(get_type_hints(ProjectService._scope)["return"], EngineScope)
+        self.assertIs(
+            get_type_hints(ProjectService._scope_for_storage)["return"], EngineScope
+        )
+
+    def test_default_engine_assembly_and_explicit_injection(self) -> None:
+        from unittest.mock import patch
+
+        from memora.application.ports.engine import KnowledgeEngine
+        from memora.application.projects import ProjectService
+        from sqlalchemy.ext.asyncio import async_sessionmaker
+
+        sessions = async_sessionmaker()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            sentinel = FakeEngine().as_knowledge_engine()
+            with patch(
+                "memora.infrastructure.engines.factory.default_engine",
+                return_value=sentinel,
+            ) as factory:
+                assembled = ProjectService(sessions, root)
+            factory.assert_called_once_with(root)
+            self.assertIs(assembled.engine, sentinel)
+            self.assertIsInstance(assembled.engine, KnowledgeEngine)
+
+            custom = FakeEngine().as_knowledge_engine()
+            injected = ProjectService(sessions, root, engine=custom)
+            self.assertIs(injected.engine, custom)
+            self.assertIsInstance(injected.engine, KnowledgeEngine)
+            self.assertIsNot(assembled._instance, injected._instance)
+            self.assertIsNot(assembled._locks, injected._locks)
+            self.assertIsNot(assembled._project_locks, injected._project_locks)
 
 
 if __name__ == "__main__":

@@ -1424,3 +1424,69 @@ R4b.1 `online_idle_stub` 实测（`r4b1-after-stub.json`，中位数 ms，5 样�
 下一步
   等待 R4b.1 独立复审确认；通过后单独提交 R4b/R4b.1，再按 §8 进入 R5a。暂不提交、不进入 R5。
 ```
+
+### 交接记录 · 2026-12-31 · R5a `ProjectService` 引擎类型与依赖收紧（含测试契约补修）
+
+```text
+批次、日期、基线与范围
+  批次：R5a（收紧 `ProjectService` 的 `engine` 类型与依赖注解，并补齐测试替身 `KnowledgeEngine` 契约适配；
+        未拆分业务逻辑，未进入 R5c/R5d）
+  日期：2026-12-31
+  基线：HEAD `0f82919`（R4b/R4b.1 已本地提交，排除 `users/` 与 `graph-interaction-execution-plan.md`，未推送）
+  本批提交范围（4 文件）：
+    - backend/memora/application/projects.py
+    - tests/test_engine_contract.py
+    - tests/legacy_engine.py
+    - docs/任务计划/architecture-remediation-plan.md（本交接记录）
+
+本批结论
+  完成：生产代码通过独立复审并应用 `R5a-test-contract.patch` 补齐测试替身契约，`review_r5a.py` 5/5 通过，
+  定向测试与完整质量门禁通过，满足单独提交 R5a 并进入 R5c 的条件。
+
+实际入口与盘点
+  - 全仓 30 处 `ProjectService(...)` 直接构造盘点（`backend/`、`tests/`、`scripts/`、`compat/`）：
+    - 生产默认装配（1 处）：`backend/memora/api/dependencies.py:31` 传入 `default_engine(DATA_ROOT)`；
+    - 省略 `engine` 参数（2 处）：`tests/test_config_publication.py:357`、`tests/test_engine_contract.py` 装配测试（走 `None` → `default_engine(data_root)`）；
+    - 显式注入已适配引擎（1 处）：`tests/test_engine_contract.py` 装配测试 `FakeEngine().as_knowledge_engine()`；
+    - `FakeProjectServiceIntegrationTests` 集成夹具（1 处）：`tests/test_engine_contract.py:1259` 改为通过 `FakeEngine().as_knowledge_engine()` 注入；
+    - `CompatEngine` 测试替身（25 处：`tests/test_concurrency.py` 7 处、`tests/test_project_relocation.py` 18 处）：
+      `tests/legacy_engine.py:444` 改为继承 `KnowledgeEngine` 并通过 `super().__init__(...)` 装配原有测试端口，保留既有作用域实现与测试 patch 点。
+  - `backend/memora/application/projects.py` 改动：
+    - 引入 `KnowledgeEngine`（来自 `memora.application.ports.engine`）；
+    - `ProjectService.__init__(..., engine: KnowledgeEngine | None = None)` 保留 `None` 默认装配语义；
+    - `self._engine: KnowledgeEngine = engine`；
+    - `@property def engine(self) -> KnowledgeEngine`；
+    - `_scope(...) -> EngineScope` 与 `_scope_for_storage(...) -> EngineScope`。
+  - `tests/test_engine_contract.py` 新增/更新 `ProjectServiceEngineContractTests`（2 项）：
+    - `test_engine_type_hints_are_tightened_to_knowledge_engine`：使用 `inspect.getattr_static` 读取 `property.fget` 并校验 `__init__`、`engine`、`_scope`、`_scope_for_storage` 的类型注解；
+    - `test_default_engine_assembly_and_explicit_injection`：使用未绑定数据库的 `async_sessionmaker()`（移除局部类型忽略），校验默认装配、显式注入及 `_instance`、`_locks`、`_project_locks` 实例隔离。
+
+性能
+  本批仅调整类型注解与测试替身继承装配，不涉及运行时路径变化，未重跑基准。
+
+数据与恢复
+  未修改存储结构、锁顺序、事务边界、恢复流程或持久化格式。
+
+验证
+  环境：Windows（本机工作树），Python 3.13.12（`.venv`），Node.js v24.24.0，pnpm 11.25.0；运行前清理 `MEMORA_*`、`BMP_*`、`BASIC_MEMORY_*` 环境变量。
+  - 独立复核脚本 `review_r5a.py`：补丁前 2 通过 / 3 失败（exit 1）→ 补丁后 ✅ 5/5 通过（0.872s，exit 0）。
+  - 五组定向测试：`tests.test_engine_contract`、`tests.test_architecture`、`tests.test_project_relocation`、
+    `tests.test_concurrency`、`tests.test_config_publication`
+    → ✅ 总计 152 项，151 通过，1 跳过（`test_engine_start_safe_rejects_symlinked_registered_path`，Windows 创建符号链接权限限制），0 失败，0 错误（171.652s，exit 0）。
+  - 代码检查：`ruff check backend compat tests scripts`、`ruff format --check backend compat tests scripts`
+    （135 文件一致）、`git diff --check` → ✅ 全部通过。
+  - 完整质量门禁 `.venv\Scripts\python.exe scripts/check.py` → ✅ 退出码 0：
+    前端 lint / format:check / build 通过，Vitest 11 文件 80/80；
+    后端 unittest 总计 637 项，604 通过，33 跳过，0 失败，0 错误（454.699s）。
+    33 项跳过按实际原因分类：22 项显式 opt-in 真实 Basic Memory 运行时测试、3 项显式 opt-in PostgreSQL 测试、8 项 Windows 符号链接创建权限限制。
+
+未验证
+  - 本轮未重跑真实 BM、PostgreSQL、Docker、Linux/macOS 或远端 CI。
+  - 独立复审已用外部 mypy 2.5.0 对照验证本轮生产代码减少 48 条诊断且补丁后本轮新增诊断为 0；仓库历史静态类型问题不在本轮范围。
+
+回退
+  可成套撤回 R5a 单独提交（4 文件）；不涉及数据恢复。
+
+下一步
+  单独本地提交 R5a 四个文件（不推送，排除 `users/` 与 `graph-interaction-execution-plan.md`），随后按 §8 进入 R5c（在 `application/project_services/ownership.py` 先分离归属证据纯逻辑，再分离证据刷新、检查点确认、待验复核与根身份核验）。
+```
