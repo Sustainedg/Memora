@@ -51,9 +51,7 @@ async def publish_before_start(storage: object) -> bool:
             logger.warning("共享引擎存在待恢复的已绑定迁移任务，暂缓普通启动")
             return False
         # The shared engine serves every owner.
-        published = await projects._publish_all(
-            await projects.maintenance_workspaces(),
-            shared=True,
+        published = await projects.publish_shared_for_startup(
             include_project_ids=include,
         )
         # A published map that still registers a now-missing directory must not
@@ -70,9 +68,8 @@ async def publish_before_start(storage: object) -> bool:
                     workspace.id,
                 )
                 return False
-            published = await projects._publish_all(
-                [workspace],
-                shared=False,
+            published = await projects.publish_workspace_for_startup(
+                workspace,
                 include_project_ids=include,
             )
             return published and await projects.engine_start_safe(storage, workspace)

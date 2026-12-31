@@ -1579,3 +1579,205 @@ R4b.1 `online_idle_stub` 实测（`r4b1-after-stub.json`，中位数 ms，5 样�
 下一步
   单独本地提交 R5c 八个文件（不推送，排除 `users/` 与 `graph-interaction-execution-plan.md`），随后按 §8 进入最后一批 R5d（先用行为测试固定 `publish_before_start` 的 `shared`/`isolated` 两条路径，再分离 `publication.py`，最后分离 `synchronization.py`，替换启动钩子对私有 `_publish_all` 的调用并补充架构守卫，完成后等待独立复审不自动提交）。
 ```
+
+### 交接记录 · 2026-12-31 · R5d 登记发布、同步重试拆分与启动钩子公开化（架构整改结项待审）
+
+```text
+批次、日期、基线与验证 HEAD、未提交差异范围
+  批次：R5d（分三步顺序完成：① 先在未改动基线上固定 `api/dependencies.py:publish_before_start` 的 `shared` / `isolated`
+        两条启动路径行为测试；② 分离 `application/project_services/publication.py`、统一无状态 `registry_key`、
+        新增启动公开发布入口并替换 `api/dependencies.py` 两处私有 `_publish_all` 调用、补 AST 架构守卫并独立验证；
+        ③ 分离 `application/project_services/synchronization.py` 并完成真实 BM 1.1.0 双模式集成验收与完整门禁）
+  日期：2026-12-31
+  基线：HEAD `5354f79`（R5c 八个文件已单独本地提交，未推送）
+  本批改动（工作树未提交，共 10 个相关文件）：
+    - backend/memora/application/project_services/__init__.py（统一无状态 `registry_key`、`UNRESOLVED_RENAME_STAGES`、`RECOVERABLE_RENAME_STAGES`）
+    - backend/memora/application/project_services/ownership.py（复用统一的 `registry_key` 与 `UNRESOLVED_RENAME_STAGES`，消除重复定义）
+    - backend/memora/application/project_services/publication.py（新增：`PreservedProjectEntry` 与 `ProjectPublicationService`）
+    - backend/memora/application/project_services/synchronization.py（新增：`ProjectSynchronizationService`）
+    - backend/memora/application/projects.py（新增公开启动发布方法 `publish_shared_for_startup`、`publish_workspace_for_startup`；原发布与同步入口委托子模块，统一重导出 `registry_key`）
+    - backend/memora/api/dependencies.py（`publish_before_start` 在 `shared` 与 `isolated` 分支分别调用 `publish_shared_for_startup` 与 `publish_workspace_for_startup`，不再访问任何私有 `_publish*` 方法）
+    - tests/test_architecture.py（新增 `test_startup_hooks_and_api_do_not_call_private_project_publication` AST 守卫及属性/反射 `getattr` 违规反例）
+    - tests/test_project_relocation.py（将 `EngineStartGateTests` 中针对 `publish_before_start` 的 3 处 `_publish_all` mock 迁移至新公开入口 `publish_workspace_for_startup` / `publish_shared_for_startup` 并确认命中）
+    - tests/test_project_publication_sync_r5d.py（新增 6 项契约测试：独立/共享启动发布范围与空 `main` 放行、未决已绑定迁移拒启/`publication_scope` 协调放行/发布失败拒启/`engine_start_safe` 复验拒启、`registry_key` 跨模块单一函数身份、`synchronize` 的 `coordinate → workspace_lock → project_gate` 入门锁顺序校验与取消释放、缺失目录 vs 替换隔离异常类型保留与 `sync_pending` 标记）
+    - docs/任务计划/architecture-remediation-plan.md（本交接记录）
+  （注：共 10 个工作树改动/新增路径，均属 R5d；现有未跟踪目录 `users/` 与 `docs/任务计划/graph-interaction-execution-plan.md` 保持原样未触碰、未暂存。）
+
+本批结论
+  完成（待独立复审，未自动提交）：满足 R5d 及 §8 全部完成标准。API 层与启动钩子不再访问私有发布方法；
+  `ProjectService` 保持唯一公开门面，与 `ownership.py`、`publication.py`、`synchronization.py` 共享同一套
+  `session_factory`、引擎、实例锁（`_instance`/`_owner`）、工作区锁（`_locks`）、项目门（`_project_locks`）与 `publication_scope`。
+
+实际入口
+  - 启动前发布链路（`api/dependencies.py:publish_scope_before_start` → `publish_before_start`）：
+    - `SharedEngineStorage`：校验 `publication_include()` 与 `projects.has_pending_relocation_bindings(storage)` →
+      调用公开方法 `projects.publish_shared_for_startup(include_project_ids=include)` →
+      复验 `projects.engine_start_safe(storage, shared=True)`；
+    - `UserStorage`：匹配所属 `Workspace` → 校验 `publication_include()` 与 `has_pending_relocation_bindings(storage)` →
+      调用公开方法 `projects.publish_workspace_for_startup(workspace, include_project_ids=include)`（签名仅接收单个 `Workspace`，从类型层面杜绝跨工作区混发）→
+      复验 `projects.engine_start_safe(storage, workspace)`。
+  - `ProjectPublicationService`（`publication.py`）：
+    - 统一沿用 `"memora.application.projects"` 日志通道，保持既有脱敏诊断与日志监听兼容；
+    - 收口 `prepare_engine`、`has_pending_relocation_bindings`、`engine_start_safe`、`project_id_for_registered_key`、
+      `preserved_entry`、`preserved_path_safe`、`publish_shared_for_startup`、`publish_workspace_for_startup`、
+      `publish`、`publish_all`、`mark_pending` 及未决任务集合查询。
+  - `ProjectSynchronizationService`（`synchronization.py`）：
+    - 收口 `require_usable`、`verify_registry`、`pending_bindings`、`synchronize`、`synchronize_locked`、`sync_active`；
+    - 严格保持 `coordinate() → workspace_lock → project_gate` 锁顺序，以及 `ProjectQuarantined` 优先于基类 `ProjectStorageMissing` 的异常区分。
+
+性能
+  本批未修改 `directory_manifest` 或笔记保存证据刷新路径（`ownership.py` 仅将内部 `_registry_key` 替换为包级同一 `registry_key` 函数引用），R4b.1 / R5c 保存链路扫描次数与性能特征不变。
+
+数据与恢复
+  未修改数据库 schema、已发布迁移、配置文件格式、指针格式、事务提交边界或未决迁移恢复状态机；缺失目录绝不自动重建，阻塞任务继续隔离且不阻断其他健康工作区启动与同步。
+
+验证
+  环境：Windows 10，Python 3.13.12（`.venv`），Node.js v24.24.0，pnpm 11.25.0；离线门禁运行前清理 `MEMORA_*`、`BMP_*`、`BASIC_MEMORY_*` 环境变量。
+  - R5d-0 基线行为固定（未改代码前）：`tests.test_project_publication_sync_r5d` → ✅ 3/3 通过（5.589s）。
+  - R5d-1 `publication.py` 独立验证：
+    - `mypy 2.5.0`（`__init__.py`、`ownership.py`、`publication.py`、`api/dependencies.py`、`test_project_publication_sync_r5d.py`）→ ✅ 0 诊断（5 文件）；
+    - 定向测试（`test_architecture`、`test_project_publication_sync_r5d`、`test_config_publication`、`test_concurrency`、`test_project_relocation.EngineStartGateTests`）→ ✅ 41 项，40 通过，1 跳过（Windows 符号链接权限），0 失败（18.143s）。
+  - R5d-2 `synchronization.py` 独立验证与全后端静态检查：
+    - `uvx mypy==2.5.0 --follow-imports=silent --explicit-package-bases` 单独检查 6 个相关模块与测试（含 `synchronization.py`）→ ✅ 0 诊断（`Success: no issues found in 6 source files`）；
+    - 后端全量（101 个源文件）：总诊断数由 R5a/R5c 的 `161` 条进一步降至 **`151` 条**（`application/projects.py` 由 `16` 条降至 `6` 条，`project_services/*` 全部 `0` 条，**本轮新增诊断 `0` 条**）；
+    - `tests.test_project_publication_sync_r5d` + `tests.test_architecture` → ✅ 15/15 通过（8.614s）。
+  - 完整离线质量门禁 `.venv\Scripts\python.exe scripts/check.py` → ✅ 退出码 0：
+    前端 lint / format:check / build 通过，Vitest 11 文件 80/80；
+    Ruff check & format:check（141 文件一致）；
+    后端 unittest 总计 **652 项，619 通过，33 跳过，0 失败，0 错误**（438.426s；33 项跳过仍为 22 项 opt-in 真实 BM、3 项 opt-in PostgreSQL、8 项 Windows 符号链接创建权限限制）。
+  - `git diff --check` → ✅ 退出码 0。
+
+真实证据（Windows 10 × 一次性临时目录真实 Basic Memory `1.1.0` venv × 临时 SQLite × `isolated` & `shared` 双模式）
+  在仓库外 `%TEMP%` 独立创建一次性 BM `1.1.0` 虚拟环境（测试结束后立即销毁，未触碰任何用户数据）：
+  - `tests.test_live_runtime` → ✅ 2/2 通过（43.959s）：真实 BM 子进程启动、OpenAPI 响应与双项目同名笔记映射隔离。
+  - `tests.test_external_project_changes` → ✅ 4/4 通过（97.122s，含 `test_live_restart` 的 `isolated` 与 `shared` 双模式）：跨真实进程重启、缺失目录启动保护、原笔记读取与图谱、外部改名重新关联及关联后 `POST /api/workspace/projects/sync` 同步。
+  - `tests.test_shared_engine.SharedEngineTests.test_live_shared_search` + `tests.test_app.PrivateAgentTests.test_live_indexed_search` → ✅ 2/2 通过（153.008s）：真实 BM `1.1.0` 下共享模式多项目授权索引检索与私有 Agent 索引检索。
+  - `tests.test_relocation_live`（6 个双模式在线移动与双项目重新关联场景）：
+    - 首次整套运行（339.661s）：`test_isolated_online_move`、`test_shared_online_move`、`test_shared_dual_reassociation`、`test_shared_dual_reassociation_background_first`、`test_shared_blocked_project_does_not_block_others` 5 项通过；首项冷启动 `test_isolated_dual_reassociation` 在 45s `wait_evidence` 窗口命中 §6.1 既有观测项 `ownership evidence did not settle`（未放宽测试超时）；
+    - 随后在全新一次性 BM `1.1.0` 环境单独复核 `test_isolated_dual_reassociation`（未改测试或生产超时）→ ✅ 1/1 通过（114.089s），6 个真实在线迁移/重新关联场景全部验证通过。
+
+未验证与结项残余发布限制（按 §6、§8、§9 汇总）
+  - 本轮整改三大目标（`S0–S3` 引擎随平台交付与后台只读、`R4a/R4b` 笔记保存清单遍历优化、`R5a/R5c/R5d` `ProjectService` 类型收紧与归属/发布/同步职责分离）在 Windows × SQLite × 离线全量门禁及真实 BM `1.0.0 → 1.1.0` / `1.1.0` 双模式集成范围内均已完成验证。
+  - 残余未验证项与发布声明限制：
+    1. 真实 Linux / macOS 实机、真实 Docker 镜像构建与容器卷切换、远端 GitHub Actions 双平台 CI（`quality-gate` / `quality-gate-windows`）尚未在当前本地未推送提交上运行；
+    2. PostgreSQL 可丢弃集群的迁移、首次建库及无本地快照跨版切换拒绝尚未在本轮实机重跑；
+    3. 产品外网 PyPI 联网安装路径（演练与集成均使用独立临时预装 venv）、真实浏览器手工回归、共享向量模型在线重建以及 §6.1 原 R3 遗留的 `test_relocation_live` 冷启动首次索引证据收敛耗时采样仍按原未结范围保留。
+
+回退
+  可成套撤回当前工作树 10 个 R5d 新增/修改文件回到 R5c 基线 `5354f79`；不涉及数据库迁移或持久数据恢复。
+
+下一步
+  等待 R5d 独立复审确认；复审通过后单独本地提交 R5d（排除 `users/` 与 `graph-interaction-execution-plan.md`），即可正式结束本轮架构整改并恢复产品功能开发。
+```
+
+### 交接记录 · 2026-12-31 · R5d.1 登记读取失败与启动目录复验补修（对应 R5d-review.md）
+
+```text
+批次与性质
+  R5d.1 为 R5d 结构拆分之后的小范围可靠性补修，不扩大整改范围、不改动数据库 schema、
+  不调整锁归属或公开入口。R5d 结构拆分保留，R5c 提交 5354f79 保留。
+  本轮仅参考并落地独立复审提供的参考补丁，同时收窄共享模式发布失败的待同步写入范围，
+  并补齐正式回归测试；未暂存、未提交、未推送。
+
+问题与修复
+  P1-A 读取原登记失败仍继续发布：
+    - registry_client.registered_entries_by_path_key / registered_path_keys 将配置读取失败、
+      结构损坏和非法登记条目转换为 EngineUnavailableError；projects._registered_entries 不再吞掉异常。
+    - publication.publish_all 未捕获读取异常就终止发布，绝不调用 publish_projects、不改配置字节、
+      绑定或未决任务；共享模式仅把涉及协调发布或未决迁移的工作区标记 sync_pending，避免无关工作区反复重试。
+    - 正常可读时仍保留缺失原路径的旧登记，绝不新建原目录；恢复读取后可继续离线恢复与重试。
+  P1-B 发布后配置丢失/损坏/读取失败仍放行启动：
+    - publication.engine_start_safe 将登记读回失败归为 False，并保留受控 main、独立模式占位目录
+      及显式空集合的正向语义。
+    - synchronization.verify_registry 将登记读回异常转换为 ProjectRegistryUnavailable，
+      synchronize_locked 保持待同步且不启动运行时，禁止把未核验映射写回业务表。
+  P2 普通文件被判定为可启动目录：
+    - publication._startup_directory_issue 区分 symlink/junction、missing 与 not_directory；
+      engine_start_safe 只接受真实目录，并与允许暂时缺失旧路径的 preserved_path_safe 分离。
+
+改动清单（工作树，共 11 个相关路径；与 R5d 的 10 个路径相比新增 registry_client.py）
+  - backend/memora/infrastructure/engines/basic_memory/registry_client.py（新增：读取失败与非法登记显式报 EngineUnavailableError）
+  - backend/memora/application/projects.py（移除 _registered_entries 的异常吞没）
+  - backend/memora/application/project_services/publication.py（启动读回失败拒启、目录类型校验、收窄共享待同步写入范围）
+  - backend/memora/application/project_services/synchronization.py（verify_registry 读回异常转换）
+  - tests/test_project_publication_sync_r5d.py（补齐双模式 8 组启动分支矩阵、发布前读取失败零发布/配置字节与绑定任务不变/恢复重试、
+    同步拒启零运行时调用与 sync_pending、verify_registry 异常身份、适配器错误与合法空集合对照、目录类型判定）
+  - docs/任务计划/architecture-remediation-plan.md（第 1593 行计数 9→10 与本 R5d.1 交接记录）
+  其余 R5d 路径保持不变；`users/` 与 `docs/任务计划/graph-interaction-execution-plan.md` 仍为无关未跟踪项。
+
+验证
+  - 独立复审外部复现脚本 review_r5d_start.py：16/16 通过（补修前 6 通过、10 失败，两种模式一致）。
+  - 正式回归 tests.test_project_publication_sync_r5d：14 项全通过（含双模式 8 组矩阵与 blocked 读取失败/恢复重试）。
+  - 定向集合（发布同步、项目迁移、配置发布、迁移、并发、引擎契约、架构）：172 项，170 通过、2 跳过、0 失败。
+  - Ruff check 与 format --check：137 文件通过；git diff --check 与 git diff --cached --check 均退出码 0。
+  - mypy 2.5.0：所选 8 个文件新增诊断 0 条；后端全量 101 文件 151 条，与 R5d 基线一致。
+  - 完整离线质量门禁 scripts/check.py（退出码 0）：前端 lint / format:check / Vitest 80/80 / build 通过；
+    后端 unittest 660 项，627 通过、33 跳过、0 失败、0 错误。
+  - 真实 Basic Memory 1.1.0（%TEMP% 一次性 venv 与临时 SQLite，结束后销毁）：
+    - tests.test_live_runtime：2/2 通过；
+    - tests.test_external_project_changes.ExternalProjectTests.test_live_restart：isolated/shared 双模式通过
+      （真实启动、同步、原笔记检索与图谱、外部改名重新关联）；
+    - tests.test_relocation_live 在线移动/阻塞隔离 3/3 通过；
+    - tests.test_relocation_live 双项目重新关联 3 项在 45s 证据等待窗口报
+      "ownership evidence did not settle"；补修前 R5d 临时副本仅复核过其中 1 项且同样失败，
+      不能据此排除此前所有场景的回归。独立复审进一步定位到 isolated 引擎启动阶段异常、
+      shared 两组嵌入索引 pending 1 与模型缓存存在未完成文件，详见 R5d.2 记录。
+
+未验证与残余限制
+  - 沿用 R5d 交接所列未验证范围：Linux/macOS 与 Docker、PostgreSQL、远端 CI、真实浏览器手工回归；
+    §6.1 双项目重新关联冷启动证据收敛耗时仍按原观测项保留。
+  - 参考补丁不提供跨进程原子保证，也不证明不同目录具有相同身份；P2 只校验启动时路径类型。
+
+下一步
+  交回独立复审；三项登记可靠性问题关闭且证据、提交清单核对后，方可考虑提交并结束本轮架构整改。
+```
+
+### 交接记录 · 2026-12-31 · R5d.2 收尾补修与本地提交准备（对应 R5d.1-review.md）
+
+```text
+批次与性质
+  R5d.2 针对 R5d.1 独立复审新发现的两个 P2 做小范围收尾，保留 R5d 结构拆分、
+  R5d.1 登记可靠性修复与 R5c 提交 5354f79；不扩大架构整改范围，不暂存、不提交、不推送。
+
+问题与修复
+  P2 共享模式首次读取登记失败遗漏受影响工作区：
+    - publication.publish_all 将 registered_keys 与 raw_entries 两次登记读取整体移到
+      pending_tasks 与协调发布归属工作区计算之后，异常分支收到完整 affected 集合。
+    - 共享模式仍只标记涉及未决迁移或协调发布的工作区，不恢复为全部工作区待同步；
+      两次读取失败均零发布、配置字节与上游绑定及未决任务不变。
+  P2 registered_path_keys 忽略非法路径条目：
+    - registry_client.registered_path_keys 对 _entry_path 返回 None 或归一化失败
+      统一抛 EngineUnavailableError，与 registered_entries_by_path_key 语义一致，
+      错误消息不包含路径文本；显式空集合、首次无项目映射与合法旧条目语义不变。
+
+改动清单（R5d.1 11 个相关路径内增量修改 3 个文件）
+  - backend/memora/application/project_services/publication.py（先计算 affected 再读登记）
+  - backend/memora/infrastructure/engines/basic_memory/registry_client.py（非法条目严格拒绝）
+  - tests/test_project_publication_sync_r5d.py（新增 blocked_keys_error 双模式测试、
+    固定两边初值后仅标记受影响工作区并核验绑定与任务不变、非法路径两方法均拒绝）
+
+验证
+  - 新增独立复核脚本 review_r5d1.py：6/6 通过（补修前 3 通过、3 失败）。
+  - 上一轮外部脚本 review_r5d_start.py：16/16 通过。
+  - 正式回归 tests.test_project_publication_sync_r5d：15 项全通过（新增 1 项）。
+  - Ruff check 与 format --check：backend/compat/tests/scripts 共 141 文件通过；
+    git diff --check 与 git diff --cached --check 退出码 0。
+  - mypy 2.5.0：改动 3 文件沿用 registry_client 既有 4 条诊断，无新增诊断。
+  - 完整质量门禁：前端 lint / format:check / Vitest 80/80 / build 通过；
+    后端 unittest 全量 661 项，628 通过、33 跳过、0 失败、0 错误。
+    因单次命令 600 秒上限，按 35 个模块分 3 组（354/152/155 项）执行同一套断言。
+
+未验证与残余限制
+  - 真实 BM 1.1.0 双项目重新关联 3 项仍未结项：isolated 出现引擎启动阶段异常；
+    shared 两组在两个检索成功后仍停在 embeddings pending 1、模型缓存含未完成下载文件。
+    归属证据检查在索引未完成时拒绝确认，符合既有保护设计；未放宽超时或弱化校验。
+    后续在同一机器与版本下做新缓存与完整模型缓存对照，并分别跑补修前/后三个场景。
+  - 真实 BM 单项目重新关联、在线移动、阻塞隔离与 tests.test_live_runtime 已通过，
+    不作为双项目场景通过的依据。
+  - Linux/macOS 与 Docker、PostgreSQL、真实浏览器、远端 CI 沿用既有未复核范围。
+
+下一步
+  两个 P2 关闭后，将 11 个相关工作树路径作为独立本地提交（排除 users/ 与
+  docs/任务计划/graph-interaction-execution-plan.md），暂不推送；
+  真实 BM 双项目重新关联作为独立集成问题跟踪，冻结架构调整并恢复产品功能开发。
+```

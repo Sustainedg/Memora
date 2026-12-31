@@ -3217,14 +3217,20 @@ class EngineStartGateTests(ReassociationBase):
 
         with (
             patch.object(dependency_module, "projects", new=self.service),
-            patch.object(self.service, "_publish_all", new=AsyncMock()) as publish_all,
+            patch.object(
+                self.service, "publish_workspace_for_startup", new=AsyncMock()
+            ) as publish_workspace,
+            patch.object(
+                self.service, "publish_shared_for_startup", new=AsyncMock()
+            ) as publish_shared,
         ):
             # Both user and shared uncoordinated starts defer BEFORE rewriting config.
             self.assertFalse(await dependency_module.publish_before_start(user_storage))
             self.assertFalse(
                 await dependency_module.publish_before_start(shared_storage)
             )
-            publish_all.assert_not_awaited()
+            publish_workspace.assert_not_awaited()
+            publish_shared.assert_not_awaited()
 
         # Config still holds the exact pre-check entries (no premature pruning).
         self.assertEqual(await self.config_paths(workspace), before_paths)
@@ -3337,10 +3343,12 @@ class EngineStartGateTests(ReassociationBase):
         self.assertTrue(await self.service.has_pending_relocation_bindings(storage))
         with (
             patch.object(dependency_module, "projects", new=self.service),
-            patch.object(self.service, "_publish_all", new=AsyncMock()) as publish_all,
+            patch.object(
+                self.service, "publish_shared_for_startup", new=AsyncMock()
+            ) as publish_shared,
         ):
             self.assertFalse(await dependency_module.publish_before_start(storage))
-            publish_all.assert_not_awaited()
+            publish_shared.assert_not_awaited()
 
         # A blocked bound task is isolated rather than a startup gate: the engine
         # may start and ordinary publication still proceeds, preserving its entry.
@@ -3355,11 +3363,13 @@ class EngineStartGateTests(ReassociationBase):
         with (
             patch.object(dependency_module, "projects", new=self.service),
             patch.object(
-                self.service, "_publish_all", new=AsyncMock(return_value=True)
-            ) as publish_all,
+                self.service,
+                "publish_shared_for_startup",
+                new=AsyncMock(return_value=True),
+            ) as publish_shared,
         ):
             self.assertTrue(await dependency_module.publish_before_start(storage))
-            publish_all.assert_awaited_once()
+            publish_shared.assert_awaited_once()
 
         # In shared mode another workspace's blocked task must not defer a healthy
         # workspace's ordinary sync, and the blocked project's own workspace still

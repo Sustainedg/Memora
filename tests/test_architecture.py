@@ -371,3 +371,41 @@ def helper():
                 "memora.application.projects",
             ],
         )
+
+    def test_startup_hooks_and_api_do_not_call_private_project_publication(self):
+        def private_publication_accesses(source: str) -> list[tuple[int, str]]:
+            found: list[tuple[int, str]] = []
+            for node in ast.walk(ast.parse(source)):
+                if (
+                    isinstance(node, ast.Attribute) and node.attr.startswith("_publish")
+                ) or (
+                    isinstance(node, ast.Call)
+                    and ast.unparse(node.func) == "getattr"
+                    and len(node.args) >= 2
+                    and isinstance(node.args[1], ast.Constant)
+                    and isinstance(node.args[1].value, str)
+                    and node.args[1].value.startswith("_publish")
+                ):
+                    found.append((node.lineno, ast.unparse(node)))
+            return sorted(found)
+
+        targets = [ROOT / "app.py", *sorted((ROOT / "api").rglob("*.py"))]
+        self.assertTrue(targets)
+        for path in targets:
+            with self.subTest(path=path.relative_to(ROOT)):
+                self.assertEqual(
+                    private_publication_accesses(path.read_text(encoding="utf-8")),
+                    [],
+                )
+
+        bad_startup_hook = """
+async def publish_before_start(storage):
+    ok = await projects._publish_all(workspaces, shared=True)
+    second = await service._publish(workspace)
+    fn = getattr(projects, "_publish_all")
+    return ok and second and bool(fn)
+"""
+        self.assertEqual(
+            [line for line, _ in private_publication_accesses(bad_startup_hook)],
+            [3, 4, 5],
+        )

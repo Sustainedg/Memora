@@ -157,20 +157,21 @@ class BasicMemoryRegistryClient:
     async def registered_path_keys(self, scope: EngineScope) -> set[str]:
         try:
             config = await self._config.read(self._storage(scope))
-        except (OSError, ValueError):
-            return set()
-        entries = config.get("projects")
+        except (OSError, ValueError) as error:
+            raise EngineUnavailableError("Project registry read failed") from error
+        # An initial publication may not have created a project map yet.
+        entries = config.get("projects", {})
         if not isinstance(entries, dict):
-            return set()
+            raise EngineUnavailableError("Invalid project registry")
         keys: set[str] = set()
         for value in entries.values():
             path = self._entry_path(value)
             if path is None:
-                continue
+                raise EngineUnavailableError("Invalid project registry entry")
             try:
                 keys.add(self.normalize_path_key(path))
-            except (OSError, RuntimeError):
-                continue
+            except (OSError, RuntimeError, ValueError) as error:
+                raise EngineUnavailableError("Invalid registered path") from error
         return keys
 
     async def registered_entries_by_path_key(
@@ -178,20 +179,20 @@ class BasicMemoryRegistryClient:
     ) -> dict[str, str]:
         try:
             config = await self._config.read(self._storage(scope))
-        except (OSError, ValueError):
-            return {}
+        except (OSError, ValueError) as error:
+            raise EngineUnavailableError("Project registry read failed") from error
         entries = config.get("projects") if isinstance(config, dict) else None
         if not isinstance(entries, dict):
-            return {}
+            raise EngineUnavailableError("Missing or invalid project registry")
         result: dict[str, str] = {}
         for value in entries.values():
             raw = value.get("path") if isinstance(value, dict) else value
             if not isinstance(raw, str) or not raw or not Path(raw).is_absolute():
-                continue
+                raise EngineUnavailableError("Invalid project registry entry")
             try:
                 result[self.normalize_path_key(raw)] = raw
-            except (OSError, RuntimeError):
-                continue
+            except (OSError, RuntimeError, ValueError) as error:
+                raise EngineUnavailableError("Invalid registered path") from error
         return result
 
     @staticmethod

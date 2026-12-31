@@ -1,14 +1,12 @@
 """Workspace-scoped Project lifecycle use cases."""
 
 import asyncio
-import contextlib
 import contextvars
 import json
 import logging
 import os
 from collections.abc import AsyncIterator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -17,14 +15,21 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from memora.application.ports.engine import (
-    KnowledgeEngine,
-    ProjectRegistrationSpec,
-)
+from memora.application.ports.engine import KnowledgeEngine
+from memora.application.project_services import registry_key as registry_key
 from memora.application.project_services.ownership import (
     ProjectOwnershipService,
     index_checkpoint_matches,
     manifest_files,
+)
+from memora.application.project_services.publication import (
+    PreservedProjectEntry as _PreservedProjectEntry,
+)
+from memora.application.project_services.publication import (
+    ProjectPublicationService,
+)
+from memora.application.project_services.synchronization import (
+    ProjectSynchronizationService,
 )
 from memora.domain.engine import (
     EngineDeploymentMode,
@@ -59,8 +64,6 @@ from memora.infrastructure.project_storage import (
     candidate_directory_manifest,
     create_project_directory,
     directory_manifest,
-    directory_root_identity,
-    manifest_root_identity,
     project_directory_occupied,
     project_directory_state,
     relocation_matches,
@@ -71,17 +74,11 @@ from memora.infrastructure.project_storage import (
 from memora.infrastructure.runtime.layout import (
     SharedEngine,
     shared_engine,
-    shared_name,
     user_storage,
     workspace_storage,
 )
 
 logger = logging.getLogger(__name__)
-
-
-def registry_key(raw: str) -> str:
-    """Normalize one engine path so registrations can be compared exactly."""
-    return os.path.normcase(str(Path(raw).resolve()))
 
 
 class ProjectNotFound(Exception):
@@ -130,17 +127,6 @@ class ProjectPathViolation(Exception):
 
 class ProjectRegistryUnavailable(Exception):
     """Basic Memory's project registry could not be synchronized."""
-
-
-@dataclass(frozen=True)
-class _PreservedProjectEntry:
-    """An existing engine entry kept while another project is coordinated."""
-
-    id: str
-    state: str
-    memory_project_name: str
-    root_path: str
-    is_default: bool
 
 
 def search_ids(project_ids: list[str]) -> set[str]:
@@ -205,6 +191,122 @@ class ProjectService:
             missing_error=ProjectStorageMissing,
             path_violation_error=ProjectPathViolation,
             quarantined_error=ProjectQuarantined,
+        )
+        self._publication = ProjectPublicationService(
+            session_factory=session_factory,
+            data_root=data_root,
+            engine=lambda: self.engine,
+            is_shared_engine=lambda: shared_engine(),
+            scope_for=lambda workspace, storage, shared: self._scope_for(
+                workspace, storage, shared=shared
+            ),
+            maintenance_workspaces=lambda: self.maintenance_workspaces(),
+            all_for_workspace=lambda workspace: self._all_for_workspace(workspace),
+            user_storage=lambda workspace: self.user_storage(workspace),
+            project_root=lambda workspace, project: self.project_root(
+                workspace, project
+            ),
+            config_read=lambda workspace, storage, shared: self._config_read(
+                workspace, storage, shared=shared
+            ),
+            config_update=lambda workspace, storage, values, shared: (
+                self._config_update(workspace, storage, values, shared=shared)
+            ),
+            config_initialize=lambda workspace, storage, main_root, settings, shared: (
+                self._config_initialize(
+                    workspace, storage, main_root, settings, shared=shared
+                )
+            ),
+            registered_path_keys=lambda workspace, storage, shared: (
+                self._registered_path_keys(workspace, storage, shared=shared)
+            ),
+            registered_entries=lambda workspace, storage, shared: (
+                self._registered_entries(workspace, storage, shared=shared)
+            ),
+            registry_unavailable_error=ProjectRegistryUnavailable,
+            missing_error=ProjectStorageMissing,
+            path_violation_error=ProjectPathViolation,
+            mark_pending_hook=lambda workspace_ids: self._mark_pending(workspace_ids),
+            publish_workspace_hook=lambda workspace, include: self._publish(
+                workspace, include_project_ids=include
+            ),
+            publish_all_hook=lambda workspaces, shared, reset, include: (
+                self._publish_all(
+                    workspaces,
+                    shared=shared,
+                    reset=reset,
+                    include_project_ids=include,
+                )
+            ),
+        )
+        self._synchronization = ProjectSynchronizationService(
+            session_factory=session_factory,
+            coordinate=lambda: self.coordinate(),
+            workspace_lock=lambda workspace_id: self.workspace_lock(workspace_id),
+            project_gate=lambda project_id: self.project_gate(project_id),
+            is_shared_engine=lambda: shared_engine(),
+            storage_for_workspace=lambda workspace: self.storage(workspace),
+            user_storage=lambda workspace: self.user_storage(workspace),
+            all_for_workspace=lambda workspace: self._all_for_workspace(workspace),
+            project_root=lambda workspace, project: self.project_root(
+                workspace, project
+            ),
+            resolve_memory_id=lambda workspace, project: self.resolve_memory_id(
+                workspace, project
+            ),
+            is_runtime_active=lambda workspace, storage: self._active(
+                workspace, storage
+            ),
+            ensure_runtime=lambda workspace, storage: self._ensure_runtime(
+                workspace, storage
+            ),
+            sync_upstream=lambda workspace: self._sync_upstream(workspace),
+            registry_rows=lambda workspace, storage, shared: self._registry_rows(
+                workspace,  # type: ignore[arg-type]
+                storage,
+                shared=shared,
+            ),
+            registered_entries=lambda workspace, storage, shared: (
+                self._registered_entries(
+                    workspace,  # type: ignore[arg-type]
+                    storage,
+                    shared=shared,
+                )
+            ),
+            unresolved_project_ids=lambda workspace_ids: self._unresolved_project_ids(
+                workspace_ids
+            ),
+            recoverable_unresolved_project_ids=lambda workspace_ids: (
+                self._recoverable_unresolved_project_ids(workspace_ids)
+            ),
+            pending_tasks=lambda workspace_ids: self._pending_tasks(workspace_ids),
+            publish_workspace=lambda workspace, include: self._publish(
+                workspace, include_project_ids=include
+            ),
+            engine_start_safe=lambda storage, workspace, shared: self.engine_start_safe(
+                storage, workspace, shared=shared
+            ),
+            mark_pending=lambda workspace_ids: self._mark_pending(workspace_ids),
+            move_intact=lambda workspace, task: self._move_intact(workspace, task),
+            block_move=lambda workspace, task_id: self._block_move(workspace, task_id),
+            update_binding=lambda workspace, task, url: self._update_binding(
+                workspace, task, url
+            ),
+            finish_committed_task=lambda workspace, task: self._finish_committed_task(
+                workspace, task
+            ),
+            recover_task_locked=lambda workspace, task_id: self._recover_task_locked(
+                workspace, task_id
+            ),
+            registry_unavailable_error=ProjectRegistryUnavailable,
+            missing_error=ProjectStorageMissing,
+            path_violation_error=ProjectPathViolation,
+            quarantined_error=ProjectQuarantined,
+            rename_blocked_error=ProjectRenameBlocked,
+            synchronize_hook=lambda workspace: self.synchronize(workspace),
+            synchronize_locked_hook=lambda workspace, relocation: (
+                self._synchronize_locked(workspace, relocation=relocation)
+            ),
         )
 
     @property
@@ -377,12 +479,9 @@ class ProjectService:
         shared: bool = False,
     ) -> dict[str, tuple[str, str]]:
         """Raw registered config entries keyed by normalized path."""
-        try:
-            entries = await self.engine.registry.registered_entries_by_path_key(
-                self._scope_for(workspace, storage, shared=shared)
-            )
-        except (OSError, ValueError):
-            return {}
+        entries = await self.engine.registry.registered_entries_by_path_key(
+            self._scope_for(workspace, storage, shared=shared)
+        )
         return {key: (key, raw) for key, raw in entries.items()}
 
     @asynccontextmanager
@@ -439,65 +538,7 @@ class ProjectService:
 
     async def prepare_engine(self) -> None:
         """Republish the authorized registry before any engine process starts."""
-        marker = SharedEngineStorage.for_root(self._data_root).active_marker
-        was_shared = await asyncio.to_thread(marker.is_file)
-        shared = shared_engine()
-        workspaces = await self.maintenance_workspaces()
-        if shared:
-            storage = SharedEngineStorage.for_root(self._data_root)
-            if not await self._config_read(None, storage, shared=True):
-                settings = await self.engine.config.provision_workspace_database(
-                    "shared"
-                )
-                settings.pop("database_name", None)
-                await self._config_initialize(
-                    None, storage, storage.main_root, settings, shared=True
-                )
-        else:
-            for workspace in workspaces:
-                storage = self.user_storage(workspace)
-                if "database_backend" not in await self._config_read(
-                    workspace, storage
-                ):
-                    settings = await self.engine.config.provision_workspace_database(
-                        workspace.owner_id
-                    )
-                    settings.pop("database_name", None)
-                    await self._config_update(workspace, storage, dict(settings))
-        if shared:
-            published = await self._publish_all(workspaces, shared=True, reset=True)
-            if not published:
-                raise ProjectRegistryUnavailable
-        else:
-            # Independent mode publishes one workspace at a time: each user's
-            # configuration must only ever contain that user's own projects,
-            # including during a mode switch back from the shared engine.
-            failed = False
-            for workspace in workspaces:
-                if not await self._publish(workspace):
-                    failed = True
-            if failed:
-                # Finish independent publications but never commit a partial
-                # mode switch or reset the previous bindings.
-                raise ProjectRegistryUnavailable
-        if shared != was_shared:
-            async with self._sessions() as session:
-                for workspace in workspaces:
-                    await session.execute(
-                        update(Project)
-                        .where(Project.workspace_id == workspace.id)
-                        .values(memory_project_id=None)
-                    )
-                    await session.execute(
-                        update(Workspace)
-                        .where(Workspace.id == workspace.id)
-                        .values(sync_pending=True)
-                    )
-                await session.commit()
-            if shared:
-                await asyncio.to_thread(marker.touch)
-            else:
-                await asyncio.to_thread(marker.unlink)
+        await self._publication.prepare_engine()
 
     def lock(self, workspace: Workspace | SharedEngine) -> asyncio.Lock:
         return self.workspace_lock(workspace.id)
@@ -2254,152 +2295,25 @@ class ProjectService:
 
     async def _unresolved_project_ids(self, workspace_ids: set[str]) -> set[str]:
         """Projects with a durable relocation task still awaiting resolution."""
-        if not workspace_ids or self._sessions is None:
-            return set()
-        async with self._sessions() as session:
-            rows = (
-                await session.execute(
-                    select(ProjectRenameTask.project_id).where(
-                        ProjectRenameTask.workspace_id.in_(workspace_ids),
-                        ProjectRenameTask.stage.in_(
-                            ("prepared", "directory_moved", "committed", "blocked")
-                        ),
-                    )
-                )
-            ).all()
-        return {row[0] for row in rows}
+        return await self._publication.unresolved_project_ids(workspace_ids)
 
     async def _recoverable_unresolved_project_ids(
         self, workspace_ids: set[str]
     ) -> set[str]:
-        """Projects whose relocation is still auto-recoverable (``blocked`` excluded).
-
-        A ``blocked`` task can only be cleared by manual intervention, so it must
-        not keep a workspace reported as unsynced nor leave the durable
-        ``sync_pending`` flag set forever. The blocked project still stays out of
-        publication through :meth:`_unresolved_project_ids` (see ADR-0014), so its
-        upstream entry and UUID are preserved without stalling healthy peers.
-        """
-        if not workspace_ids or self._sessions is None:
-            return set()
-        async with self._sessions() as session:
-            rows = (
-                await session.execute(
-                    select(ProjectRenameTask.project_id).where(
-                        ProjectRenameTask.workspace_id.in_(workspace_ids),
-                        ProjectRenameTask.stage.in_(
-                            ("prepared", "directory_moved", "committed")
-                        ),
-                    )
-                )
-            ).all()
-        return {row[0] for row in rows}
+        """Projects whose relocation is still auto-recoverable (``blocked`` excluded)."""
+        return await self._publication.recoverable_unresolved_project_ids(workspace_ids)
 
     async def _pending_tasks(self, workspace_ids: set[str]) -> list[ProjectRenameTask]:
         """All unresolved relocation tasks for the workspaces being published."""
-        if not workspace_ids or self._sessions is None:
-            return []
-        async with self._sessions() as session:
-            return list(
-                await session.scalars(
-                    select(ProjectRenameTask)
-                    .where(
-                        ProjectRenameTask.workspace_id.in_(workspace_ids),
-                        ProjectRenameTask.stage.in_(
-                            ("prepared", "directory_moved", "committed", "blocked")
-                        ),
-                    )
-                    .order_by(ProjectRenameTask.created_at, ProjectRenameTask.id)
-                )
-            )
+        return await self._publication.pending_tasks(workspace_ids)
 
     async def has_pending_relocation_bindings(self, storage: object) -> bool:
-        """Whether a still-recoverable task protects an upstream UUID at startup.
-
-        A ``blocked`` task can never be auto-recovered: it needs manual
-        intervention. Treating it as a startup gate would keep the shared engine
-        paused forever, so every unrelated project behind that engine would lose
-        indexing and registration. A blocked project's own upstream entry is still
-        preserved by ordinary publication, so excluding it here keeps its UUID
-        intact without stalling other projects (see ADR-0014).
-        """
-        if self._sessions is None:
-            return False
-        from memora.infrastructure.project_storage import (
-            SharedEngineStorage,
-            UserStorage,
-        )
-
-        if isinstance(storage, SharedEngineStorage):
-            workspace_ids = {ws.id for ws in await self.maintenance_workspaces()}
-        elif isinstance(storage, UserStorage):
-            workspace_ids = {
-                ws.id
-                for ws in await self.maintenance_workspaces()
-                if self.user_storage(ws) == storage
-            }
-        else:
-            return False
-        if not workspace_ids:
-            return False
-        async with self._sessions() as session:
-            found = await session.scalar(
-                select(ProjectRenameTask.id)
-                .where(
-                    ProjectRenameTask.workspace_id.in_(workspace_ids),
-                    ProjectRenameTask.stage.in_(
-                        ("prepared", "directory_moved", "committed")
-                    ),
-                    ProjectRenameTask.source_memory_project_id.is_not(None),
-                    ProjectRenameTask.source_memory_project_id != "",
-                )
-                .limit(1)
-            )
-        return found is not None
+        """Whether a still-recoverable task protects an upstream UUID at startup."""
+        return await self._publication.has_pending_relocation_bindings(storage)
 
     async def _project_id_for_registered_key(self, key: str) -> str | None:
         """Resolve a registered path key to its platform project ID for logging."""
-        if self._sessions is None:
-            return None
-        try:
-            async with self._sessions() as session:
-                for project_id, root_path in (
-                    await session.execute(select(Project.id, Project.root_path))
-                ).all():
-                    if not root_path:
-                        continue
-                    try:
-                        if registry_key(str(root_path)) == key:
-                            return str(project_id)
-                    except (OSError, RuntimeError, ValueError):
-                        continue
-                tasks = (
-                    await session.execute(
-                        select(
-                            ProjectRenameTask.project_id,
-                            ProjectRenameTask.source_directory,
-                            ProjectRenameTask.target_directory,
-                            Workspace,
-                        ).join(
-                            Workspace,
-                            Workspace.id == ProjectRenameTask.workspace_id,
-                        )
-                    )
-                ).all()
-                for project_id, source_dir, target_dir, workspace in tasks:
-                    storage = self.user_storage(workspace)
-                    for name in (source_dir, target_dir):
-                        if not name:
-                            continue
-                        try:
-                            candidate = str(storage.project_root(name))
-                            if registry_key(candidate) == key:
-                                return str(project_id)
-                        except (OSError, RuntimeError, ValueError):
-                            continue
-        except SQLAlchemyError:
-            return None
-        return None
+        return await self._publication.project_id_for_registered_key(key)
 
     async def engine_start_safe(
         self,
@@ -2408,50 +2322,10 @@ class ProjectService:
         *,
         shared: bool = False,
     ) -> bool:
-        """Whether an engine process may start without recreating a directory.
-
-        Basic Memory recreates a missing registered project directory on start,
-        which would clobber a project whose external rename is still awaiting
-        offline reassociation. Publication may keep the old entry to preserve
-        its upstream UUID, but the process must not spawn while any registered
-        project path is missing or a symlink. Recovery is an offline maintenance
-        flow (reassociate) -- the engine never legitimately starts over a gap.
-
-        The shared engine's own synthetic ``main_root`` is not a platform
-        project: Basic Memory creates and owns it, so a missing ``main`` entry
-        must not block the start.
-        """
-        main_root = getattr(storage, "main_root", None)
-        try:
-            main_key = registry_key(str(main_root)) if main_root is not None else None
-        except (OSError, RuntimeError):
-            main_key = None
-        entries = await self._registered_entries(workspace, storage, shared=shared)
-        for key, (_, raw_path) in entries.items():
-            if main_key is not None and key == main_key:
-                # Basic Memory's own empty main project; it is recreated by the
-                # engine itself and carries no platform data to lose.
-                continue
-            path = Path(raw_path)
-            try:
-                is_link, exists = await asyncio.to_thread(
-                    lambda p=path: (p.is_symlink(), p.exists())
-                )
-            except OSError:
-                return False
-            if is_link or not exists:
-                reason = "symlink" if is_link else "missing"
-                project_id = await self._project_id_for_registered_key(key)
-                if project_id:
-                    logger.warning(
-                        "项目 %s 登记目录不可用（%s），暂不启动引擎",
-                        project_id,
-                        reason,
-                    )
-                else:
-                    logger.warning("登记目录不可用（%s），暂不启动引擎", reason)
-                return False
-        return True
+        """Whether an engine process may start without recreating a directory."""
+        return await self._publication.engine_start_safe(
+            storage, workspace, shared=shared
+        )
 
     async def _preserved_entry(
         self,
@@ -2461,101 +2335,41 @@ class ProjectService:
         tasks: Sequence[ProjectRenameTask],
     ) -> tuple[str, _PreservedProjectEntry | None]:
         """Keep an omitted project's existing engine entry without retrusting it."""
-        storage = self.user_storage(workspace)
-        candidates: list[str] = []
-        if getattr(project, "root_path", None):
-            candidates.append(str(project.root_path))
-        directory_name = getattr(project, "directory_name", None)
-        if directory_name:
-            with contextlib.suppress(OSError, ValueError):
-                candidates.append(str(storage.project_root(directory_name)))
-        for task in tasks:
-            if task.workspace_id != workspace.id or task.project_id != project.id:
-                continue
-            for name in (task.source_directory, task.target_directory):
-                if not name:
-                    continue
-                try:
-                    candidates.append(str(storage.project_root(name)))
-                except (OSError, ValueError):
-                    continue
-        for candidate in candidates:
-            try:
-                found = raw_entries.get(registry_key(candidate))
-            except (OSError, RuntimeError):
-                continue
-            if found is None:
-                continue
-            name, raw_path = found
-            if not await self._preserved_path_safe(workspace, project, raw_path):
-                return "unsafe", None
-            return (
-                "safe",
-                _PreservedProjectEntry(
-                    id=project.id,
-                    state=project.state,
-                    memory_project_name=name,
-                    root_path=raw_path,
-                    is_default=project.is_default,
-                ),
-            )
-        return "none", None
+        return await self._publication.preserved_entry(
+            workspace, project, raw_entries, tasks
+        )
 
     async def _preserved_path_safe(
         self, workspace: Workspace, project: Project, raw_path: str
     ) -> bool:
         """An omitted entry may be kept only at its recorded path, never a replacement."""
-        storage = self.user_storage(workspace)
-        path = Path(raw_path)
-        try:
-            parent_matches = os.path.normcase(str(path.parent)) == os.path.normcase(
-                str(storage.project_root_dir)
-            )
-        except (OSError, ValueError):
-            return False
-        if not parent_matches:
-            return False
-        try:
-            is_link, exists = await asyncio.to_thread(
-                lambda: (path.is_symlink(), path.exists())
-            )
-        except OSError:
-            return False
-        if is_link:
-            return False
-        if not exists:
-            # The original directory is missing. Keeping the existing entry is
-            # what preserves the upstream UUID while recovery is pending.
-            return True
-        evidence = None
-        if self._sessions is not None:
-            async with self._sessions() as session:
-                evidence = await session.scalar(
-                    select(ProjectOwnershipEvidence).where(
-                        ProjectOwnershipEvidence.workspace_id == workspace.id,
-                        ProjectOwnershipEvidence.project_id == project.id,
-                    )
-                )
-        if evidence is None or evidence.quarantined_at is not None:
-            return False
-        expected = manifest_root_identity(evidence.manifest)
-        actual = await asyncio.to_thread(directory_root_identity, path)
-        return expected is not None and actual == expected
+        return await self._publication.preserved_path_safe(workspace, project, raw_path)
+
+    async def publish_shared_for_startup(
+        self, *, include_project_ids: set[str] | None = None
+    ) -> bool:
+        """Publish the authorized project map across all workspaces before shared start."""
+        return await self._publication.publish_shared_for_startup(
+            include_project_ids=include_project_ids
+        )
+
+    async def publish_workspace_for_startup(
+        self,
+        workspace: Workspace,
+        *,
+        include_project_ids: set[str] | None = None,
+    ) -> bool:
+        """Publish only the target workspace's authorized project map before start."""
+        return await self._publication.publish_workspace_for_startup(
+            workspace, include_project_ids=include_project_ids
+        )
 
     async def _publish(
         self, workspace: Workspace, *, include_project_ids: set[str] | None = None
     ) -> bool:
         """Publish one workspace's authorized projects. Failures stay retryable."""
-        if not shared_engine():
-            return await self._publish_all(
-                [workspace], shared=False, include_project_ids=include_project_ids
-            )
-        # The shared engine serves every owner, so its map is rebuilt from all
-        # workspaces instead of dropping the other users' projects.
-        return await self._publish_all(
-            await self.maintenance_workspaces(),
-            shared=True,
-            include_project_ids=include_project_ids,
+        return await self._publication.publish(
+            workspace, include_project_ids=include_project_ids
         )
 
     async def _publish_all(
@@ -2566,193 +2380,23 @@ class ProjectService:
         reset: bool = False,
         include_project_ids: set[str] | None = None,
     ) -> bool:
-        """Publish an authorized project map, skipping unusable directories.
-
-        Unresolved projects and unbound missing directories are left out of
-        the engine map. If a bound or registered directory is gone or escapes
-        its workspace, publication is refused and the workspace stays pending
-        instead of silently removing its binding. Missing directories are
-        never recreated.
-        """
-        if not shared and len(workspaces) != 1:
-            # One user's configuration must never receive another user's
-            # projects, so an independent publication is always per workspace.
-            logger.error("独立模式拒绝一次发布多个工作区的项目配置")
-            return False
-        storage = (
-            SharedEngineStorage.for_root(self._data_root)
-            if shared
-            else self.user_storage(workspaces[0])
+        """Publish an authorized project map, skipping unusable directories."""
+        return await self._publication.publish_all(
+            workspaces,
+            shared=shared,
+            reset=reset,
+            include_project_ids=include_project_ids,
         )
-        try:
-            records = [
-                (owner, item)
-                for owner in workspaces
-                for item in await self._all_for_workspace(owner)
-            ]
-            unresolved: set[str] = await self._unresolved_project_ids(
-                {owner.id for owner in workspaces}
-            )
-            include = include_project_ids or set()
-            publication_owner = None if shared or not workspaces else workspaces[0]
-            registered_keys = await self._registered_path_keys(
-                publication_owner, storage, shared=shared
-            )
-            disabled_agents: set[str] = set()
-            if self._sessions is not None:
-                async with self._sessions() as session:
-                    disabled_agents = set(
-                        (
-                            await session.scalars(
-                                select(Agent.id).where(
-                                    Agent.workspace_id.in_(
-                                        {owner.id for owner in workspaces}
-                                    ),
-                                    Agent.status != "active",
-                                )
-                            )
-                        ).all()
-                    )
-            usable: list[Project] = []
-            unusable: list[tuple[Workspace, Project]] = []
-            coordinated = bool(include)
-            pending_tasks = await self._pending_tasks(
-                {owner.id for owner in workspaces}
-            )
-            raw_entries = (
-                await self._registered_entries(
-                    publication_owner, storage, shared=shared
-                )
-                if coordinated or pending_tasks
-                else {}
-            )
-            preserved: list[_PreservedProjectEntry] = []
-            for owner, item in records:
-                if item.state in {"active", "provisioning"}:
-                    if item.id in unresolved - include:
-                        # An unresolved relocation task must not expose a new
-                        # directory, but an existing safe entry with an upstream
-                        # UUID must be preserved so Basic Memory does not drop
-                        # its original binding before recovery completes.
-                        has_binding = any(
-                            task.project_id == item.id and task.source_memory_project_id
-                            for task in pending_tasks
-                        )
-                        if include or has_binding:
-                            status, entry = await self._preserved_entry(
-                                owner, item, raw_entries, pending_tasks
-                            )
-                            if status == "safe" and entry is not None:
-                                preserved.append(entry)
-                                unusable.append((owner, item))
-                                continue
-                            if status == "unsafe":
-                                logger.error(
-                                    "项目 %s 的原登记路径存在替换目录，拒绝改动引擎配置",
-                                    item.id,
-                                )
-                                await self._mark_pending({owner.id})
-                                return False
-                        logger.warning(
-                            "项目 %s 存在未决迁移任务，暂不登记到引擎", item.id
-                        )
-                        unusable.append((owner, item))
-                        continue
-                    try:
-                        await self.project_root(owner, item)
-                    except (ProjectPathViolation, ProjectStorageMissing) as error:
-                        disabled_agent = (
-                            getattr(item, "owner_agent_id", None) in disabled_agents
-                        )
-                        bound = (
-                            bool(getattr(item, "memory_project_id", None))
-                            or (
-                                bool(item.root_path)
-                                and registry_key(item.root_path) in registered_keys
-                            )
-                        ) and not disabled_agent
-                        if bound:
-                            if coordinated:
-                                status, entry = await self._preserved_entry(
-                                    owner, item, raw_entries, pending_tasks
-                                )
-                                if status == "safe" and entry is not None:
-                                    preserved.append(entry)
-                                    unusable.append((owner, item))
-                                    continue
-                            logger.error(
-                                "项目 %s 的已绑定目录不可用，拒绝改动引擎配置：%s",
-                                item.id,
-                                error,
-                            )
-                            await self._mark_pending({owner.id})
-                            return False
-                        logger.warning(
-                            "项目 %s 的目录不可用，暂不登记到引擎：%s", item.id, error
-                        )
-                        unusable.append((owner, item))
-                        continue
-                usable.append(item)
-            scope = self._scope_for(publication_owner, storage, shared=shared)
-            specs = [
-                ProjectRegistrationSpec(
-                    project_id=str(item.id),
-                    engine_key=(
-                        shared_name(str(item.id))
-                        if shared
-                        else item.memory_project_name
-                    ),
-                    root_path=Path(item.root_path),
-                    is_default=bool(item.is_default),
-                    state=item.state,
-                )
-                for item in [*usable, *preserved]
-            ]
-            try:
-                await self.engine.registry.publish_projects(scope, specs, reset=reset)
-            except (OSError, ValueError, EngineError):
-                return False
-            if unusable:
-                # The remaining projects stay usable, but the durable flag keeps
-                # the workspace retryable instead of looking fully synchronized.
-                await self._mark_pending({owner.id for owner, _ in unusable})
-        except (OSError, ValueError, EngineError):
-            return False
-        return True
 
     async def _mark_pending(self, workspace_ids: set[str]) -> None:
         """Record that a workspace still needs its registry synchronized."""
-        if not workspace_ids:
-            return
-        async with self._sessions() as session:
-            await session.execute(
-                update(Workspace)
-                .where(Workspace.id.in_(workspace_ids))
-                .values(sync_pending=True)
-            )
-            await session.commit()
+        await self._publication.mark_pending(workspace_ids)
 
     async def _require_usable(
         self, workspace: Workspace, *, skip: set[str] | None = None
     ) -> None:
-        """Refuse a synchronization that can not succeed yet.
-
-        A registered directory that vanished is a recoverable state, not an
-        engine failure: the workspace stays pending and the caller reports the
-        missing directory explicitly.
-        """
-        for item in await self._all_for_workspace(workspace):
-            if item.state in {"active", "provisioning"} and (
-                not skip or item.id not in skip
-            ):
-                try:
-                    await self.project_root(workspace, item)
-                except ProjectQuarantined as error:
-                    await self._mark_pending({workspace.id})
-                    raise ProjectQuarantined from error
-                except (ProjectStorageMissing, ProjectPathViolation) as error:
-                    await self._mark_pending({workspace.id})
-                    raise ProjectStorageMissing from error
+        """Refuse a synchronization that cannot succeed yet."""
+        await self._synchronization.require_usable(workspace, skip=skip)
 
     async def _verify_registry(
         self,
@@ -2763,287 +2407,32 @@ class ProjectService:
         deferred: dict[str, str] | None = None,
         shared: bool = False,
     ) -> None:
-        """The engine registry must match the published projects exactly.
-
-        A duplicated root, a missing registration or a row that points at a
-        path the platform never published keeps the workspace pending instead
-        of clearing it on a partial mapping. A skipped project with a durable
-        relocation task may still be registered at its recorded source path
-        under its original UUID until its own recovery pass updates it.
-        """
-        if resolved is None:
-            workspace = None
-            storage = workspace_or_storage
-            resolved = (
-                storage_or_resolved if isinstance(storage_or_resolved, dict) else {}
-            )
-        else:
-            workspace = workspace_or_storage
-            storage = storage_or_resolved
-        rows = await self._registry_rows(workspace, storage, shared=shared)  # type: ignore[arg-type]
-        if rows is None:
-            raise ProjectRegistryUnavailable
-        published: set[str] = set(
-            await self._registered_entries(
-                workspace,
-                storage,
-                shared=shared,  # type: ignore[arg-type]
-            )
+        """The engine registry must match the published projects exactly."""
+        await self._synchronization.verify_registry(
+            workspace_or_storage,
+            storage_or_resolved,
+            resolved,
+            deferred=deferred,
+            shared=shared,
         )
-        deferred = deferred or {}
-        # The shared engine's own empty main is published without a platform
-        # project, so it may be registered but is never required. Nothing else
-        # outside the platform's own publication may appear.
-        allowed = set(published) | set(deferred)
-        seen: dict[str, str] = {}
-        internals: set[int] = set()
-        externals: set[str] = set()
-        for internal, external, raw in rows:
-            if not isinstance(raw, str) or type(internal) is not int or internal <= 0:
-                raise ProjectRegistryUnavailable
-            key = registry_key(raw)
-            external_text = str(external)
-            if (
-                key not in allowed
-                or (key not in published and deferred.get(key) != external_text)
-                or key in seen
-                or internal in internals
-                or external_text in externals
-            ):
-                # Root, internal ID and external ID must all be unique: a
-                # duplicated identity would route a request to another project.
-                raise ProjectRegistryUnavailable
-            seen[key] = external_text
-            internals.add(internal)
-            externals.add(external_text)
-        # Every authorized project must be registered exactly once, and the
-        # engine must not hold a row for a path the platform never published.
-        if not set(resolved).issubset(seen):
-            raise ProjectRegistryUnavailable
-        if not set(seen).issubset(allowed):
-            raise ProjectRegistryUnavailable
-        for key, external in resolved.items():
-            if seen.get(key) != external:
-                raise ProjectRegistryUnavailable
 
     async def _pending_bindings(self, workspace: Workspace) -> list[ProjectRenameTask]:
-        """Still-recoverable relocation tasks that may remove or reset bindings.
-
-        ``blocked`` tasks are deliberately excluded: they are never auto-recovered,
-        so letting one veto every other workspace's ordinary sync (or its own
-        workspace's publication of unrelated projects) would strand healthy
-        projects indefinitely. The blocked project itself stays isolated through
-        the unresolved-project skip set inside ``_synchronize_locked`` and keeps
-        its upstream entry preserved during publication.
-        """
-        query = (
-            select(ProjectRenameTask)
-            .where(
-                ProjectRenameTask.stage.in_(
-                    ("prepared", "directory_moved", "committed")
-                )
-            )
-            .order_by(ProjectRenameTask.created_at, ProjectRenameTask.id)
-        )
-        if not shared_engine():
-            query = query.where(ProjectRenameTask.workspace_id == workspace.id)
-        async with self._sessions() as session:
-            return list(await session.scalars(query))
+        """Still-recoverable relocation tasks that may remove or reset bindings."""
+        return await self._synchronization.pending_bindings(workspace)
 
     async def synchronize(self, workspace: Workspace) -> bool:
-        async with self.coordinate(), self.lock(workspace):
-            pending = await self._pending_bindings(workspace)
-            tasks = [task for task in pending if task.workspace_id == workspace.id]
-            if not tasks:
-                # Another owner's unfinished recovery is preserved through the
-                # coordinated publication whenever this workspace has its own
-                # task to finish. A bare general sync has no such include set, so
-                # it must not rewrite the shared map while someone else is
-                # mid-recovery -- defer just this pass instead of blocking their
-                # task. Without another task the workspace syncs normally.
-                if shared_engine() and any(
-                    task.workspace_id != workspace.id for task in pending
-                ):
-                    return False
-                return await self._synchronize_locked(workspace)
-            completed = True
-            for task in sorted(
-                tasks, key=lambda item: (item.project_id, item.created_at, item.id)
-            ):
-                # Retry every project independently under its own gate so one
-                # blocked task never hides another project's recovery.
-                async with self.project_gate(task.project_id):
-                    try:
-                        if task.stage == "committed":
-                            if not await self._finish_committed_task(workspace, task):
-                                completed = False
-                        else:
-                            await self._recover_task_locked(workspace, task.id)
-                    except ProjectRenameBlocked:
-                        completed = False
-            return completed and not await self._recoverable_unresolved_project_ids(
-                {workspace.id}
-            )
+        return await self._synchronization.synchronize(workspace)
 
     async def _synchronize_locked(
         self, workspace: Workspace, *, relocation: ProjectRenameTask | None = None
     ) -> bool:
-        pending = await self._unresolved_project_ids({workspace.id})
-        include = {relocation.project_id} if relocation else set()
-        skip = pending - include
-        # Only recoverable unresolved work keeps the workspace "unsynced". A
-        # blocked project is skipped for publication/isolation (``skip``) but is a
-        # terminal state that never clears on its own, so it must not leave the
-        # workspace pending forever or make this pass report failure.
-        still_pending = (
-            await self._recoverable_unresolved_project_ids({workspace.id}) - include
+        return await self._synchronization.synchronize_locked(
+            workspace, relocation=relocation
         )
-        if relocation:
-            # A missing directory for another project must not block independent
-            # recovery. Quarantine and path violations still refuse publication.
-            for item in await self._all_for_workspace(workspace):
-                if (
-                    item.state not in {"active", "provisioning"}
-                    or item.id in include
-                    or item.id in skip
-                ):
-                    continue
-                try:
-                    await self.project_root(workspace, item)
-                except ProjectQuarantined:
-                    continue
-                except ProjectStorageMissing:
-                    skip.add(item.id)
-                except ProjectPathViolation:
-                    continue
-        await self._require_usable(workspace, skip=skip)
-        if not await self._publish(workspace, include_project_ids=include):
-            raise ProjectRegistryUnavailable
-        storage = self.storage(workspace)
-        if not await self.engine_start_safe(storage, workspace, shared=shared_engine()):
-            # A registered directory is missing; starting the engine would make
-            # Basic Memory recreate it. Stay pending for offline recovery.
-            await self._mark_pending({workspace.id})
-            return False
-        runtime = await self._ensure_runtime(workspace, storage)
-        if not runtime.get("running"):
-            return False
-        try:
-            if relocation:
-                if not await self._move_intact(workspace, relocation):
-                    await self._block_move(workspace, relocation.id)
-                if relocation.source_memory_project_id:
-                    await self._update_binding(
-                        workspace, relocation, runtime.get("url")
-                    )
-            await self._sync_upstream(workspace)
-            records = await self._all_for_workspace(workspace)
-            ids = {}
-            resolved: dict[str, str] = {}
-            for item in records:
-                if item.id in skip:
-                    continue
-                if item.state in {"active", "provisioning"}:
-                    external = await self.resolve_memory_id(workspace, item)
-                    if not external or external in ids.values():
-                        raise ProjectRegistryUnavailable
-                    if (
-                        relocation
-                        and item.id == relocation.project_id
-                        and relocation.source_memory_project_id
-                        and external != relocation.source_memory_project_id
-                    ):
-                        raise ProjectRegistryUnavailable
-                    ids[item.id] = external
-                    root = await self.project_root(workspace, item)
-                    resolved[registry_key(str(root))] = external
-            deferred: dict[str, str] = {}
-            if skip:
-                for pending_task in await self._pending_tasks({workspace.id}):
-                    if (
-                        pending_task.project_id not in skip
-                        or not pending_task.source_memory_project_id
-                        or not pending_task.source_directory
-                    ):
-                        continue
-                    try:
-                        source = self.user_storage(workspace).project_root(
-                            pending_task.source_directory
-                        )
-                        key = registry_key(str(source))
-                    except (OSError, RuntimeError, ValueError):
-                        continue
-                    deferred[key] = str(pending_task.source_memory_project_id)
-            await self._verify_registry(
-                workspace,
-                storage,
-                resolved,
-                deferred=deferred,
-                shared=shared_engine(),
-            )
-        except ProjectQuarantined as error:
-            await self._mark_pending({workspace.id})
-            raise ProjectQuarantined from error
-        except (ProjectStorageMissing, ProjectPathViolation) as error:
-            # A vanished or escaping directory keeps the workspace pending
-            # with an explicit, retryable error instead of a generic failure.
-            await self._mark_pending({workspace.id})
-            raise ProjectStorageMissing from error
-        except (OSError, ValueError) as error:
-            raise ProjectRegistryUnavailable from error
-        async with self._sessions() as session:
-            for item in records:
-                if item.id in skip:
-                    # Another project's unresolved binding is preserved intact,
-                    # including its original upstream UUID.
-                    continue
-                values = (
-                    {"state": "active", "memory_project_id": ids[item.id]}
-                    if item.id in ids
-                    else {
-                        "state": "deleted",
-                        "is_default": False,
-                        "memory_project_id": None,
-                    }
-                )
-                await session.execute(
-                    update(Project)
-                    .where(Project.workspace_id == workspace.id, Project.id == item.id)
-                    .values(**values)
-                )
-            await session.execute(
-                update(Workspace)
-                .where(Workspace.id == workspace.id)
-                .values(sync_pending=bool(still_pending))
-            )
-            await session.commit()
-        return bool(include) or not still_pending
 
     async def sync_active(self) -> None:
         """Retry durable registry changes only for already started workspaces."""
-        async with self._sessions() as session:
-            pending = list(
-                await session.scalars(
-                    select(Workspace).where(Workspace.sync_pending.is_(True))
-                )
-            )
-        for workspace in pending:
-            if (
-                self._active(workspace, self.storage(workspace))
-                and not self.lock(workspace).locked()
-            ):
-                try:
-                    await self.synchronize(workspace)
-                except (
-                    ProjectRegistryUnavailable,
-                    ProjectPathViolation,
-                    ProjectStorageMissing,
-                    OSError,
-                    SQLAlchemyError,
-                ):
-                    # The durable flag remains set for the next pass. A missing
-                    # or escaping directory must never stop the background loop.
-                    continue
+        await self._synchronization.sync_active()
 
     async def recover(self) -> None:
         """Recover interrupted transitions, restoring idle engines after bound moves."""

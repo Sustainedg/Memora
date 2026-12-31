@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import unicodedata
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
@@ -15,6 +14,10 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from memora.application.project_services import (
+    UNRESOLVED_RENAME_STAGES,
+    registry_key,
+)
 from memora.infrastructure.db.models import (
     Project,
     ProjectOwnershipEvidence,
@@ -29,13 +32,6 @@ from memora.infrastructure.project_storage import (
     manifest_root_identity,
 )
 
-UNRESOLVED_RENAME_STAGES: tuple[str, ...] = (
-    "prepared",
-    "directory_moved",
-    "committed",
-    "blocked",
-)
-
 WorkspaceLockFn = Callable[[str], asyncio.Lock]
 ProjectGateFn = Callable[[str], AbstractAsyncContextManager[None]]
 ProjectRootFn = Callable[[Workspace, Project], Awaitable[Path]]
@@ -45,11 +41,6 @@ IndexStatusFn = Callable[[Workspace, str], Awaitable[dict[str, object] | None]]
 CheckpointMatchesFn = Callable[[dict[str, object], str], bool]
 FinalizeCheckpointFn = Callable[[str, str], Awaitable[bool]]
 DeferCheckpointFn = Callable[[str, str], Awaitable[None]]
-
-
-def _registry_key(raw: str) -> str:
-    """Normalize one engine path so registrations can be compared exactly."""
-    return os.path.normcase(str(Path(raw).resolve()))
 
 
 def manifest_files(manifest: str) -> dict[str, tuple[str, int]] | None:
@@ -245,8 +236,8 @@ class ProjectOwnershipService:
         rows = await self._registry_rows(workspace)
         if rows is None:
             return None
-        key = _registry_key(str(root))
-        matches = [external for _, external, path in rows if _registry_key(path) == key]
+        key = registry_key(str(root))
+        matches = [external for _, external, path in rows if registry_key(path) == key]
         if len(matches) != 1:
             return None
         external = matches[0]
