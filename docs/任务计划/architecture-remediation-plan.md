@@ -1490,3 +1490,92 @@ R4b.1 `online_idle_stub` 实测（`r4b1-after-stub.json`，中位数 ms，5 样�
 下一步
   单独本地提交 R5a 四个文件（不推送，排除 `users/` 与 `graph-interaction-execution-plan.md`），随后按 §8 进入 R5c（在 `application/project_services/ownership.py` 先分离归属证据纯逻辑，再分离证据刷新、检查点确认、待验复核与根身份核验）。
 ```
+
+### 交接记录 · 2026-12-31 · R5c 项目归属证据纯逻辑与服务职责分离
+
+```text
+批次、日期、基线与验证 HEAD、未提交差异范围
+  批次：R5c（分两步完成：先将 `_manifest_files`、`_index_checkpoint_matches` 纯逻辑拆入
+        `application/project_services/ownership.py` 并验证等价，再分离归属证据刷新、检查点确认、
+        离线待验复核与根身份核验；未搬迁登记、同步或启动发布逻辑，未进入 R5d）
+  日期：2026-12-31
+  基线：HEAD `38789f7`（R5a 四个文件已单独本地提交，未推送）
+  本批改动（工作树未提交）：
+    - backend/memora/application/project_services/__init__.py（新增）
+    - backend/memora/application/project_services/ownership.py（新增）
+    - backend/memora/application/projects.py（原公开/内部入口委托 `ownership.py`）
+    - scripts/benchmark_project_evidence.py（迁移 `directory_manifest` 探针 patch 到 `ownership` 调用点）
+    - tests/test_architecture.py（新增 `project_services` 禁止反向导入 `application.projects` 的 AST 守卫及反例）
+    - tests/test_project_relocation.py（迁移两处 `directory_root_identity` patch 到 `ownership` 并断言 `call_count >= 1`）
+    - `tests/test_project_ownership_r5c.py`（新增 7 项纯逻辑、扫描次数、离线待验保护、双窗口修订号漂移中止、共享锁获取顺序（含进入 `project_gate` 前校验 `workspace_lock` 已持有及反向锁顺序检出）与取消释放、异常身份与目录缺失不重建测试）
+    - docs/任务计划/architecture-remediation-plan.md（本交接记录）
+  排除项：现有未跟踪目录 `users/` 与 `docs/任务计划/graph-interaction-execution-plan.md` 保持原样未触碰、未暂存。
+
+本批结论
+  完成：生产拆分通过独立复审，应用 `R5c-lock-order.patch` 后 `review_r5c_lock.py` 正常顺序通过且故意反转锁顺序正确失败（exit 0）；
+  保留唯一 `ProjectService` 与同一套 `session_factory`、引擎、实例锁、工作区锁、项目门及异常类身份；无双向导入、无新增静态类型诊断，满足单独提交 R5c 并进入 R5d 的条件。
+
+实际入口
+  - 纯函数层（`memora.application.project_services.ownership`）：
+    - `manifest_files(manifest)`、`index_checkpoint_matches(status, manifest)`；
+    - `ProjectService._manifest_files` 与 `ProjectService._index_checkpoint_matches` 保留原签名并直接委托上述实现。
+  - 证据与根身份服务（`ProjectOwnershipService`）：
+    - 在 `ProjectService.__init__` 中装配单个 `self._ownership`，通过窄回调共享同一 `session_factory`、
+      `workspace_lock`（`self._locks`）、`project_gate`（`self._project_locks`）、`project_root`、
+      `_running_url`、`_registry_rows`、`_index_status`、`_index_checkpoint_matches` 及原异常类型
+      （`ProjectStorageMissing`、`ProjectPathViolation`、`ProjectQuarantined`）；
+    - `ProjectService` 公开与内部入口 `refresh_ownership_evidence`、`finalize_ownership_checkpoint`、
+      `finalize_pending_checkpoints`、`reconcile_ownership_evidence`、`_defer_first_index_checkpoint`、
+      `_bound_memory_id`、`_verify_root_identity` 全部保留原签名与异常身份，委托 `self._ownership` 执行。
+  - 迁移的测试/基准 patch 调用点：
+    - `tests/test_project_relocation.py` 第 2592、2651 行：`memora.application.projects.directory_root_identity`
+      迁至 `memora.application.project_services.ownership.directory_root_identity`，并新增 `call_count >= 1` 断言确认命中；
+    - `scripts/benchmark_project_evidence.py` 第 137、289、336 行：`directory_manifest` 探针迁至 `ownership` 模块（脚本 SHA-256 前 16 位：`a9597367d004d315`）。
+
+性能
+  同机串行运行 `scripts/benchmark_project_evidence.py`（5 样本取中位数，4,096 B/篇；原始 JSON 保存在仓库外，SHA-256 前 16 位：
+  `r5c-after-offline.json` `6209e7bdc40cae7c`、`r5c-after-stub.json` `2cc0662c8feff193`）：
+  - 扫描次数严格保持不变：`offline` 单写 `scans=1`、2x 并发 `scans=2`；`online_idle_stub` 单写 `scans=2`、2x 并发 `scans=4`。
+  - `offline` 中位数（ms，括号对比 R4b.1 `r4b1-after-offline.json`）：
+    - 100 篇：热扫描 `101.12`（R4b.1 `133.86`），`human_solo` `164.64`（`186.24`），`human_same` `347.42` / 项目锁等 `157.96`（`332.47` / `154`），`agent_solo` `182.52`（`172.38`），`agent_same` `390.13` / WS锁等 `171.95`（`383.43` / `159`）；
+    - 1,000 篇：热扫描 `891.96`（`842.15`），`human_solo` `967.77`（`891.67`），`human_same` `2490.50` / 项目锁等 `1270.12`（`1808.45` / `891`），`agent_solo` `1037.71`（`978.24`），`agent_same` `2014.77` / WS锁等 `999.40`（`1900.85` / `923`）；
+    - 3,000 篇：热扫描 `3466.74`（`2785.74`），`human_solo` `3135.06`（`3082.76`），`human_same` `5924.59` / 项目锁等 `2885.72`（`6312.57` / `3061`），`agent_solo` `3352.62`（`2789.11`），`agent_same` `5780.13` / WS锁等 `2942.86`（`6838.96` / `3406`），`agent_sibling` `6105.96` / WS锁等 `2870.43`（`7695.38` / `3444`）。
+  - `online_idle_stub` 中位数（ms，括号对比 R4b.1 `r4b1-after-stub.json`）：
+    - 100 篇：热扫描 `99.04`（`115.21`），`human_solo` `270.07`（`280.33`），`agent_solo` `286.39`（`305.98`）；
+    - 1,000 篇：热扫描 `996.91`（`1016.03`），`human_solo` `1822.91`（`3122.19`），`agent_solo` `1950.05`（`1834.58`）；
+    - 3,000 篇：热扫描 `2614.10`（`2521.78`），`human_solo` `5961.28`（`7057.11`），`human_same` `11350.21` / 项目锁等 `5605.06`（`13145.38` / `6645.75`），`agent_solo` `6126.54`（`5847.98`），`agent_same` `11134.51` / WS锁等 `5553.95`（`10296.44` / `5157.46`）。
+  - 结论：所测负载扫描次数不增加。千篇离线人类同项目双写首轮耗时上升，独立对照复测未复现同等幅度的差异（R5a `1,795.26 ms` → R5c `1,813.06 ms`，+1.0%；项目锁等待 `894.60 ms` → `886.82 ms`，-0.9%）。未观察到稳定的锁等待退化。
+
+数据与恢复
+  未修改数据库 schema、事务边界、锁获取顺序（`workspace_lock` → `project_gate`）、离线待验保护、目录替换隔离或持久化清单格式；外部缺失目录绝不被自动重建。
+
+验证
+  环境：Windows 10，Python 3.13.12（`.venv`），Node.js v24.24.0，pnpm 11.25.0；运行前清理 `MEMORA_*`、`BMP_*`、`BASIC_MEMORY_*` 环境变量。
+  - 锁顺序复核脚本 `review_r5c_lock.py`：补丁前未检出反向锁顺序（exit 1）→ 应用 `R5c-lock-order.patch` 后 ✅ 正常顺序 7/7 通过且反向锁顺序被正确检出（exit 0）。
+  - 第一小步纯函数等价验证：`tests.test_architecture`、`tests.test_project_ownership_r5c`、`tests.test_project_relocation.IndexCheckpointTests` → ✅ 16/16 通过（17.523s，exit 0）。
+  - 外部静态类型核查（`uvx mypy==2.5.0 --follow-imports=silent --explicit-package-bases`）：
+    - 新增模块 `ownership.py`、`__init__.py` 与 `tests/test_project_ownership_r5c.py`：✅ 0 诊断（`Success: no issues found in 3 source files`）；
+    - 后端全量（99 个源文件）：`161` 条诊断（与 R5a 基线 `161` 完全一致，其中 `projects.py` 仍为 `16` 条，本轮新增诊断 `0`）。
+  - 定向测试组一：`tests.test_project_relocation`、`tests.test_external_project_changes`、`tests.test_concurrency`、`tests.test_config_publication`、`tests.test_directory_manifest_r4b`、`tests.test_project_ownership_r5c`
+    → ✅ 总计 126 项，124 通过，2 跳过（1 项 Windows 符号链接权限限制、1 项 opt-in 真实 BM），0 失败，0 错误（197.365s，exit 0）。
+  - 定向测试组二：`tests.test_architecture`、`tests.test_engine_contract`、`tests.test_engine_isolation`、`tests.test_scoped_search`、`tests.test_app`、`tests.test_shared_engine`、`tests.test_index_jobs`
+    → ✅ 总计 109 项，107 通过，2 跳过（2 项 opt-in 真实 BM），0 失败，0 错误（107.861s，exit 0）。
+  - 基准自检测试：`tests.test_benchmark_project_evidence` → ✅ 3/3 通过。
+  - 完整质量门禁 `.venv\Scripts\python.exe scripts/check.py` → ✅ 退出码 0：
+    前端 lint / format:check / build 通过，Vitest 11 文件 80/80；
+    Ruff check & format:check（138 文件一致）；
+    后端 unittest 总计 645 项，612 通过，33 跳过（22 项 opt-in 真实 BM、3 项 opt-in PostgreSQL、8 项 Windows 符号链接权限限制），0 失败，0 错误（589.665s）。
+  - `git diff --check` → ✅ 退出码 0。
+
+真实证据
+  本批在临时数据目录与临时 SQLite 下完成全部离线/受控替身验证及性能复测；未启用真实 Basic Memory 子进程。
+
+未验证
+  - 未重跑真实 BM 在线进程（如 `tests.test_relocation_live`、`tests.test_live_runtime`）、PostgreSQL、Docker、Linux/macOS 或远端 CI。
+
+回退
+  可成套撤回工作树中上述 8 个 R5c 新增/修改文件回到 `38789f7`；不涉及数据库迁移或数据恢复。
+
+下一步
+  单独本地提交 R5c 八个文件（不推送，排除 `users/` 与 `graph-interaction-execution-plan.md`），随后按 §8 进入最后一批 R5d（先用行为测试固定 `publish_before_start` 的 `shared`/`isolated` 两条路径，再分离 `publication.py`，最后分离 `synchronization.py`，替换启动钩子对私有 `_publish_all` 的调用并补充架构守卫，完成后等待独立复审不自动提交）。
+```

@@ -337,3 +337,37 @@ def read():
         self.assertEqual(
             mutations("os.environ['KEY']='x'\nos.environ.update(data)"), [1, 2]
         )
+
+    def test_project_services_do_not_reverse_import_projects_facade(self):
+        project_services_dir = ROOT / "application" / "project_services"
+        files = sorted(project_services_dir.rglob("*.py"))
+        self.assertTrue(files, project_services_dir)
+
+        def facade_violations(source: str, package: str) -> list[str]:
+            return [
+                name
+                for name in imports(source, package)
+                if _matches_root(name, "memora.application.projects")
+            ]
+
+        for path in files:
+            package = ".".join(path.parent.relative_to(ROOT.parent).parts)
+            with self.subTest(path=path.relative_to(ROOT)):
+                self.assertEqual(
+                    facade_violations(path.read_text(encoding="utf-8"), package), []
+                )
+
+        bad_source = """
+from .. import projects as facade
+def helper():
+    from memora.application.projects import ProjectService
+    import memora.application.projects as pj
+"""
+        self.assertEqual(
+            facade_violations(bad_source, "memora.application.project_services"),
+            [
+                "memora.application.projects",
+                "memora.application.projects.ProjectService",
+                "memora.application.projects",
+            ],
+        )

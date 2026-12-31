@@ -6,7 +6,6 @@ import contextvars
 import json
 import logging
 import os
-import unicodedata
 from collections.abc import AsyncIterator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass
@@ -21,6 +20,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from memora.application.ports.engine import (
     KnowledgeEngine,
     ProjectRegistrationSpec,
+)
+from memora.application.project_services.ownership import (
+    ProjectOwnershipService,
+    index_checkpoint_matches,
+    manifest_files,
 )
 from memora.domain.engine import (
     EngineDeploymentMode,
@@ -172,6 +176,35 @@ class ProjectService:
         self._project_locks: dict[str, asyncio.Lock] = {}
         self._publication_scope: contextvars.ContextVar[frozenset[str]] = (
             contextvars.ContextVar("publication_scope", default=frozenset())
+        )
+        self._ownership = ProjectOwnershipService(
+            session_factory=session_factory,
+            workspace_lock=lambda workspace_id: self.workspace_lock(workspace_id),
+            project_gate=lambda project_id: self.project_gate(project_id),
+            project_root=lambda workspace, project: self.project_root(
+                workspace, project
+            ),
+            running_url=lambda workspace: self._running_url(
+                workspace, self.storage(workspace)
+            ),
+            registry_rows=lambda workspace: self._registry_rows(
+                workspace, self.storage(workspace)
+            ),
+            index_status=lambda workspace, external_id: self._index_status(
+                workspace, external_id
+            ),
+            checkpoint_matches=lambda status, manifest: self._index_checkpoint_matches(
+                status, manifest
+            ),
+            finalize_checkpoint=lambda workspace_id, project_id: (
+                self.finalize_ownership_checkpoint(workspace_id, project_id)
+            ),
+            defer_checkpoint=lambda workspace_id, project_id: (
+                self._defer_first_index_checkpoint(workspace_id, project_id)
+            ),
+            missing_error=ProjectStorageMissing,
+            path_violation_error=ProjectPathViolation,
+            quarantined_error=ProjectQuarantined,
         )
 
     @property
@@ -702,673 +735,49 @@ class ProjectService:
     @staticmethod
     def _manifest_files(manifest: str) -> dict[str, tuple[str, int]] | None:
         """Return indexed-relevant file proofs, or None when the manifest is invalid."""
-        try:
-            value = json.loads(manifest)
-            rows = value.get("files") if isinstance(value, dict) else None
-            if not isinstance(rows, list):
-                return None
-            files: dict[str, tuple[str, int]] = {}
-            for row in rows:
-                if not isinstance(row, dict):
-                    return None
-                path = row.get("path")
-                digest = row.get("sha256")
-                size = row.get("size")
-                if (
-                    not isinstance(path, str)
-                    or not isinstance(digest, str)
-                    or not isinstance(size, int)
-                    or isinstance(size, bool)
-                ):
-                    return None
-                normalized = unicodedata.normalize("NFC", path)
-                if normalized in files:
-                    return None
-                files[normalized] = (digest.lower(), size)
-            return files
-        except (TypeError, ValueError):
-            return None
+        return manifest_files(manifest)
 
     @classmethod
     def _index_checkpoint_matches(
         cls, status: dict[str, object], manifest: str
     ) -> bool:
         """Prove Basic Memory finished normalizing exactly this directory state."""
-        files = cls._manifest_files(manifest)
-        if files is None:
-            return False
-        phase = status.get("phase")
-        observed = status.get("observed_files")
-        total = status.get("total_files")
-        on_disk = status.get("files_on_disk")
-        if (
-            not isinstance(observed, dict)
-            or not isinstance(total, int)
-            or isinstance(total, bool)
-            or not isinstance(on_disk, int)
-            or isinstance(on_disk, bool)
-            or total != on_disk
-            or total != len(observed)
-        ):
-            return False
-        if phase == "never_indexed":
-            return total == 0 and not observed and not files
-        if phase != "idle" or not status.get("last_indexed_at"):
-            return False
-        stages = status.get("stages")
-        if not isinstance(stages, dict):
-            return False
-        for name in ("files", "relations", "embeddings"):
-            stage = stages.get(name)
-            if (
-                not isinstance(stage, dict)
-                or stage.get("phase") != "idle"
-                or stage.get("pending") != 0
-            ):
-                return False
-        observed_paths: set[str] = set()
-        for raw_path, proof in observed.items():
-            if not isinstance(raw_path, str) or not isinstance(proof, dict):
-                return False
-            normalized = unicodedata.normalize("NFC", raw_path)
-            observed_paths.add(normalized)
-            expected = files.get(normalized)
-            checksum = proof.get("checksum")
-            size = proof.get("size")
-            if (
-                expected is None
-                or not isinstance(checksum, str)
-                or not isinstance(size, int)
-                or isinstance(size, bool)
-                or expected != (checksum.lower(), size)
-            ):
-                return False
-        # The observed snapshot must be exactly the recorded file set. A file
-        # present in the manifest but never observed means the recorded evidence
-        # holds content the directory no longer contains, so it must not be
-        # adopted (unknown added/removed files require an explicit refresh).
-        return observed_paths == set(files)
+        return index_checkpoint_matches(status, manifest)
 
     async def _bound_memory_id(
         self, workspace: Workspace, project: Project, root: Path
     ) -> str | None:
-        rows = await self._registry_rows(workspace, self.storage(workspace))
-        if rows is None:
-            return None
-        key = registry_key(str(root))
-        matches = [external for _, external, path in rows if registry_key(path) == key]
-        if len(matches) != 1:
-            return None
-        external = matches[0]
-        try:
-            normalized = str(UUID(external))
-        except (TypeError, ValueError):
-            return None
-        if project.memory_project_id and project.memory_project_id != normalized:
-            return None
-        return normalized
+        return await self._ownership.bound_memory_id(workspace, project, root)
 
     async def refresh_ownership_evidence(
         self, workspace_id: str, project_id: str
     ) -> bool:
-        """Capture directory ownership only at a trusted, quiescent checkpoint.
-
-        A live Basic Memory engine may rewrite Markdown metadata during its first
-        index pass, so the new directory manifest is only published as evidence
-        after the engine reports a fully idle index over that exact snapshot.
-        Without a live engine there is no concurrent writer and the evidence is
-        captured immediately, preserving offline behavior.
-        """
-        try:
-            normalized_workspace = str(UUID(workspace_id))
-            normalized_id = str(UUID(project_id))
-        except (ValueError, TypeError):
-            return False
-        async with self._sessions() as session:
-            project = await session.scalar(
-                select(Project).where(
-                    Project.workspace_id == normalized_workspace,
-                    Project.id == normalized_id,
-                )
-            )
-            if project is None or project.state != "active":
-                return False
-            workspace = await session.scalar(
-                select(Workspace).where(Workspace.id == normalized_workspace)
-            )
-            if workspace is None:
-                return False
-            pending = await session.scalar(
-                select(ProjectRenameTask.id)
-                .where(
-                    ProjectRenameTask.workspace_id == normalized_workspace,
-                    ProjectRenameTask.project_id == normalized_id,
-                    ProjectRenameTask.stage.in_(
-                        ("prepared", "directory_moved", "committed", "blocked")
-                    ),
-                )
-                .limit(1)
-            )
-            if pending is not None:
-                return False
-        try:
-            root = await self.project_root(workspace, project)
-            manifest = await asyncio.to_thread(directory_manifest, root)
-        except (
-            ProjectPathViolation,
-            ProjectStorageMissing,
-            StorageConflict,
-            StoragePathViolation,
-            ValueError,
-            OSError,
-        ):
-            return False
-        async with self._sessions() as session:
-            current = await session.scalar(
-                select(Project).where(
-                    Project.workspace_id == normalized_workspace,
-                    Project.id == normalized_id,
-                    Project.state == "active",
-                )
-            )
-            if (
-                current is None
-                or current.revision != project.revision
-                or current.directory_name != project.directory_name
-                or current.root_path != project.root_path
-            ):
-                return False
-            unresolved = await session.scalar(
-                select(ProjectRenameTask.id)
-                .where(
-                    ProjectRenameTask.workspace_id == normalized_workspace,
-                    ProjectRenameTask.project_id == normalized_id,
-                    ProjectRenameTask.stage.in_(
-                        ("prepared", "directory_moved", "committed", "blocked")
-                    ),
-                )
-                .limit(1)
-            )
-            if unresolved is not None:
-                return False
-            evidence = await session.scalar(
-                select(ProjectOwnershipEvidence).where(
-                    ProjectOwnershipEvidence.workspace_id == normalized_workspace,
-                    ProjectOwnershipEvidence.project_id == normalized_id,
-                )
-            )
-            now = datetime.now(UTC)
-            if evidence is None:
-                session.add(
-                    ProjectOwnershipEvidence(
-                        workspace_id=normalized_workspace,
-                        project_id=normalized_id,
-                        directory_name=project.directory_name or "",
-                        manifest=manifest,
-                        updated_at=now,
-                    )
-                )
-                await session.commit()
-                return True
-            if evidence.quarantined_at is not None:
-                return False
-            previous_identity = manifest_root_identity(evidence.manifest)
-            current_identity = manifest_root_identity(manifest)
-            if (
-                previous_identity is not None
-                and current_identity is not None
-                and previous_identity != current_identity
-            ):
-                evidence.quarantined_at = now
-                evidence.quarantine_reason = "directory_replaced"
-                evidence.updated_at = now
-                await session.commit()
-                return False
-            needs_checkpoint = (
-                evidence.manifest != manifest
-                or evidence.pending_checkpoint_at is not None
-            )
-            if not needs_checkpoint:
-                evidence.directory_name = project.directory_name or ""
-                evidence.updated_at = now
-                await session.commit()
-                return True
-            old_manifest = evidence.manifest
-            old_pending = evidence.pending_checkpoint_at
-        runtime_url = self._running_url(workspace, self.storage(workspace))
-        # Offline is not proof that a deferred snapshot is quiescent: once a
-        # checkpoint has been deferred, only a live engine reporting a fully
-        # idle index over that exact snapshot may adopt it.
-        approved = runtime_url is None and old_pending is None
-        if runtime_url is not None:
-            external = await self._bound_memory_id(workspace, project, root)
-            if external is not None:
-                status = await self._index_status(workspace, external)
-                if status is not None and self._index_checkpoint_matches(
-                    status, manifest
-                ):
-                    try:
-                        after = await asyncio.to_thread(directory_manifest, root)
-                    except (
-                        ProjectStorageMissing,
-                        StorageConflict,
-                        StoragePathViolation,
-                        ValueError,
-                        OSError,
-                    ):
-                        after = None
-                    approved = after == manifest
-        async with self._sessions() as session:
-            current = await session.scalar(
-                select(Project).where(
-                    Project.workspace_id == normalized_workspace,
-                    Project.id == normalized_id,
-                    Project.state == "active",
-                )
-            )
-            if (
-                current is None
-                or current.revision != project.revision
-                or current.directory_name != project.directory_name
-                or current.root_path != project.root_path
-            ):
-                return False
-            unresolved = await session.scalar(
-                select(ProjectRenameTask.id)
-                .where(
-                    ProjectRenameTask.workspace_id == normalized_workspace,
-                    ProjectRenameTask.project_id == normalized_id,
-                    ProjectRenameTask.stage.in_(
-                        ("prepared", "directory_moved", "committed", "blocked")
-                    ),
-                )
-                .limit(1)
-            )
-            if unresolved is not None:
-                return False
-            evidence = await session.scalar(
-                select(ProjectOwnershipEvidence).where(
-                    ProjectOwnershipEvidence.workspace_id == normalized_workspace,
-                    ProjectOwnershipEvidence.project_id == normalized_id,
-                )
-            )
-            if (
-                evidence is None
-                or evidence.quarantined_at is not None
-                or evidence.manifest != old_manifest
-                or evidence.pending_checkpoint_at != old_pending
-            ):
-                return False
-            now = datetime.now(UTC)
-            previous_identity = manifest_root_identity(evidence.manifest)
-            current_identity = manifest_root_identity(manifest)
-            if (
-                previous_identity is not None
-                and current_identity is not None
-                and previous_identity != current_identity
-            ):
-                evidence.quarantined_at = now
-                evidence.quarantine_reason = "directory_replaced"
-                evidence.updated_at = now
-                await session.commit()
-                return False
-            if not approved:
-                if evidence.pending_checkpoint_at is None:
-                    evidence.pending_checkpoint_at = now
-                    evidence.updated_at = now
-                    await session.commit()
-                return False
-            evidence.directory_name = project.directory_name or ""
-            evidence.manifest = manifest
-            evidence.pending_checkpoint_at = None
-            evidence.updated_at = now
-            await session.commit()
-        return True
+        """Capture directory ownership only at a trusted, quiescent checkpoint."""
+        return await self._ownership.refresh_ownership_evidence(
+            workspace_id, project_id
+        )
 
     async def finalize_ownership_checkpoint(
         self, workspace_id: str, project_id: str
     ) -> bool:
         """Finalize a deferred evidence capture once Basic Memory is idle."""
-        try:
-            normalized_workspace = str(UUID(workspace_id))
-            normalized_id = str(UUID(project_id))
-        except (ValueError, TypeError):
-            return False
-        async with self._sessions() as session:
-            workspace = await session.scalar(
-                select(Workspace).where(Workspace.id == normalized_workspace)
-            )
-            project = await session.scalar(
-                select(Project).where(
-                    Project.workspace_id == normalized_workspace,
-                    Project.id == normalized_id,
-                    Project.state == "active",
-                )
-            )
-            evidence = await session.scalar(
-                select(ProjectOwnershipEvidence).where(
-                    ProjectOwnershipEvidence.workspace_id == normalized_workspace,
-                    ProjectOwnershipEvidence.project_id == normalized_id,
-                )
-            )
-        if (
-            workspace is None
-            or project is None
-            or evidence is None
-            or evidence.quarantined_at is not None
-            or evidence.pending_checkpoint_at is None
-        ):
-            return False
-        async with (
-            self.lock(workspace),
-            self.project_gate(normalized_id),
-        ):
-            async with self._sessions() as session:
-                current = await session.scalar(
-                    select(Project).where(
-                        Project.workspace_id == normalized_workspace,
-                        Project.id == normalized_id,
-                        Project.state == "active",
-                    )
-                )
-                unresolved = await session.scalar(
-                    select(ProjectRenameTask.id)
-                    .where(
-                        ProjectRenameTask.workspace_id == normalized_workspace,
-                        ProjectRenameTask.project_id == normalized_id,
-                        ProjectRenameTask.stage.in_(
-                            ("prepared", "directory_moved", "committed", "blocked")
-                        ),
-                    )
-                    .limit(1)
-                )
-                evidence = await session.scalar(
-                    select(ProjectOwnershipEvidence).where(
-                        ProjectOwnershipEvidence.workspace_id == normalized_workspace,
-                        ProjectOwnershipEvidence.project_id == normalized_id,
-                    )
-                )
-            if (
-                current is None
-                or unresolved is not None
-                or evidence is None
-                or evidence.quarantined_at is not None
-                or evidence.pending_checkpoint_at is None
-            ):
-                return False
-            try:
-                root = await self.project_root(workspace, current)
-                manifest = await asyncio.to_thread(directory_manifest, root)
-            except (
-                ProjectPathViolation,
-                ProjectStorageMissing,
-                StorageConflict,
-                StoragePathViolation,
-                ValueError,
-                OSError,
-            ):
-                return False
-            runtime_url = self._running_url(workspace, self.storage(workspace))
-            # Finalizing a deferred checkpoint always requires a live engine to
-            # prove the index is idle over this exact snapshot. Offline never
-            # approves: a stopped engine says nothing about what it will rewrite.
-            approved = False
-            if runtime_url is not None:
-                external = await self._bound_memory_id(workspace, current, root)
-                if external is not None:
-                    status = await self._index_status(workspace, external)
-                    if status is not None and self._index_checkpoint_matches(
-                        status, manifest
-                    ):
-                        try:
-                            after = await asyncio.to_thread(directory_manifest, root)
-                        except (
-                            ProjectStorageMissing,
-                            StorageConflict,
-                            StoragePathViolation,
-                            ValueError,
-                            OSError,
-                        ):
-                            after = None
-                        approved = after == manifest
-            if not approved:
-                return False
-            async with self._sessions() as session:
-                current = await session.scalar(
-                    select(Project).where(
-                        Project.workspace_id == normalized_workspace,
-                        Project.id == normalized_id,
-                        Project.state == "active",
-                    )
-                )
-                if (
-                    current is None
-                    or current.revision != project.revision
-                    or current.directory_name != project.directory_name
-                    or current.root_path != project.root_path
-                ):
-                    return False
-                unresolved = await session.scalar(
-                    select(ProjectRenameTask.id)
-                    .where(
-                        ProjectRenameTask.workspace_id == normalized_workspace,
-                        ProjectRenameTask.project_id == normalized_id,
-                        ProjectRenameTask.stage.in_(
-                            ("prepared", "directory_moved", "committed", "blocked")
-                        ),
-                    )
-                    .limit(1)
-                )
-                if unresolved is not None:
-                    return False
-                evidence = await session.scalar(
-                    select(ProjectOwnershipEvidence).where(
-                        ProjectOwnershipEvidence.workspace_id == normalized_workspace,
-                        ProjectOwnershipEvidence.project_id == normalized_id,
-                    )
-                )
-                if (
-                    evidence is None
-                    or evidence.quarantined_at is not None
-                    or evidence.pending_checkpoint_at is None
-                ):
-                    return False
-                now = datetime.now(UTC)
-                previous_identity = manifest_root_identity(evidence.manifest)
-                current_identity = manifest_root_identity(manifest)
-                if (
-                    previous_identity is not None
-                    and current_identity is not None
-                    and previous_identity != current_identity
-                ):
-                    evidence.quarantined_at = now
-                    evidence.quarantine_reason = "directory_replaced"
-                    evidence.updated_at = now
-                    await session.commit()
-                    return False
-                evidence.directory_name = current.directory_name or ""
-                evidence.manifest = manifest
-                evidence.pending_checkpoint_at = None
-                evidence.updated_at = now
-                await session.commit()
-            return True
+        return await self._ownership.finalize_ownership_checkpoint(
+            workspace_id, project_id
+        )
 
     async def finalize_pending_checkpoints(self) -> None:
         """Retry every deferred ownership checkpoint without blocking others."""
-        async with self._sessions() as session:
-            rows = list(
-                (
-                    await session.execute(
-                        select(
-                            ProjectOwnershipEvidence.workspace_id,
-                            ProjectOwnershipEvidence.project_id,
-                        )
-                        .join(
-                            Project,
-                            (
-                                Project.workspace_id
-                                == ProjectOwnershipEvidence.workspace_id
-                            )
-                            & (Project.id == ProjectOwnershipEvidence.project_id),
-                        )
-                        .where(
-                            ProjectOwnershipEvidence.pending_checkpoint_at.is_not(None),
-                            ProjectOwnershipEvidence.quarantined_at.is_(None),
-                            Project.state == "active",
-                        )
-                    )
-                ).all()
-            )
-        for workspace_id, project_id in rows:
-            try:
-                await self.finalize_ownership_checkpoint(workspace_id, project_id)
-            except (ProjectPathViolation, ProjectStorageMissing, OSError, ValueError):
-                continue
+        await self._ownership.finalize_pending_checkpoints()
 
     async def reconcile_ownership_evidence(self) -> None:
-        """Defer a trusted snapshot for Basic Memory's own metadata rewrite.
-
-        A project created while the engine was offline records evidence at
-        creation time, yet Basic Memory rewrites Markdown metadata during its
-        first index pass. Without this pass that project's evidence would stay
-        stale and a later external rename would find zero candidates. For every
-        active, trusted snapshot this opens a deferred checkpoint whenever the
-        directory still holds exactly the same files but their content changed
-        while a live engine can verify the result. Added or removed files are
-        never folded in: an unknown file requires an explicit ownership refresh,
-        so this never incorporates content the platform did not write. The
-        deferred snapshot is only adopted by the idle-index verification in
-        :meth:`finalize_pending_checkpoints`.
-        """
-        if self._sessions is None:
-            return
-        async with self._sessions() as session:
-            rows = list(
-                (
-                    await session.execute(
-                        select(
-                            ProjectOwnershipEvidence.workspace_id,
-                            ProjectOwnershipEvidence.project_id,
-                        )
-                        .join(
-                            Project,
-                            (
-                                Project.workspace_id
-                                == ProjectOwnershipEvidence.workspace_id
-                            )
-                            & (Project.id == ProjectOwnershipEvidence.project_id),
-                        )
-                        .where(
-                            ProjectOwnershipEvidence.pending_checkpoint_at.is_(None),
-                            ProjectOwnershipEvidence.quarantined_at.is_(None),
-                            Project.state == "active",
-                        )
-                    )
-                ).all()
-            )
-        for workspace_id, project_id in rows:
-            try:
-                await self._defer_first_index_checkpoint(workspace_id, project_id)
-            except (
-                ProjectPathViolation,
-                ProjectStorageMissing,
-                StorageConflict,
-                StoragePathViolation,
-                OSError,
-                ValueError,
-            ):
-                continue
+        """Defer a trusted snapshot for Basic Memory's own metadata rewrite."""
+        await self._ownership.reconcile_ownership_evidence()
 
     async def _defer_first_index_checkpoint(
         self, workspace_id: str, project_id: str
     ) -> None:
         """Open a deferred checkpoint for a same-file-set metadata rewrite."""
-        try:
-            normalized_workspace = str(UUID(workspace_id))
-            normalized_id = str(UUID(project_id))
-        except (ValueError, TypeError):
-            return
-        async with self._sessions() as session:
-            workspace = await session.scalar(
-                select(Workspace).where(Workspace.id == normalized_workspace)
-            )
-            project = await session.scalar(
-                select(Project).where(
-                    Project.workspace_id == normalized_workspace,
-                    Project.id == normalized_id,
-                    Project.state == "active",
-                )
-            )
-            if workspace is None or project is None:
-                return
-            evidence = await session.scalar(
-                select(ProjectOwnershipEvidence).where(
-                    ProjectOwnershipEvidence.workspace_id == normalized_workspace,
-                    ProjectOwnershipEvidence.project_id == normalized_id,
-                )
-            )
-            unresolved = await session.scalar(
-                select(ProjectRenameTask.id)
-                .where(
-                    ProjectRenameTask.workspace_id == normalized_workspace,
-                    ProjectRenameTask.project_id == normalized_id,
-                    ProjectRenameTask.stage.in_(
-                        ("prepared", "directory_moved", "committed", "blocked")
-                    ),
-                )
-                .limit(1)
-            )
-        if (
-            evidence is None
-            or evidence.quarantined_at is not None
-            or evidence.pending_checkpoint_at is not None
-            or unresolved is not None
-        ):
-            return
-        # Only a live engine can rewrite Markdown, and only a live engine can
-        # later prove the rewrite settled. A stopped engine is not a writer.
-        if self._running_url(workspace, self.storage(workspace)) is None:
-            return
-        try:
-            root = await self.project_root(workspace, project)
-            manifest = await asyncio.to_thread(directory_manifest, root)
-        except (
-            ProjectPathViolation,
-            ProjectStorageMissing,
-            StorageConflict,
-            StoragePathViolation,
-            ValueError,
-            OSError,
-        ):
-            return
-        if manifest == evidence.manifest:
-            return
-        recorded = self._manifest_files(evidence.manifest)
-        current = self._manifest_files(manifest)
-        if recorded is None or current is None or set(recorded) != set(current):
-            # Same file paths with changed content is Basic Memory's metadata
-            # rewrite; any added or removed file is unknown content and stays
-            # untrusted until an explicit refresh, never auto-adopted here.
-            return
-        recorded_manifest = evidence.manifest
-        async with self._sessions() as session:
-            current_evidence = await session.scalar(
-                select(ProjectOwnershipEvidence).where(
-                    ProjectOwnershipEvidence.workspace_id == normalized_workspace,
-                    ProjectOwnershipEvidence.project_id == normalized_id,
-                )
-            )
-            if (
-                current_evidence is None
-                or current_evidence.quarantined_at is not None
-                or current_evidence.pending_checkpoint_at is not None
-                or current_evidence.manifest != recorded_manifest
-            ):
-                return
-            now = datetime.now(UTC)
-            current_evidence.pending_checkpoint_at = now
-            current_evidence.updated_at = now
-            await session.commit()
+        await self._ownership.defer_first_index_checkpoint(workspace_id, project_id)
 
     async def reassociation_candidates(
         self, workspace: Workspace, project_id: str
@@ -2744,39 +2153,7 @@ class ProjectService:
         self, workspace: Workspace, project: Project, root: Path
     ) -> None:
         """Never trust a directory at the registered path without its identity."""
-        async with self._sessions() as session:
-            evidence = await session.scalar(
-                select(ProjectOwnershipEvidence).where(
-                    ProjectOwnershipEvidence.workspace_id == workspace.id,
-                    ProjectOwnershipEvidence.project_id == project.id,
-                )
-            )
-        if evidence is None:
-            return
-        if evidence.quarantined_at is not None:
-            raise ProjectQuarantined
-        expected = manifest_root_identity(evidence.manifest)
-        if expected is None:
-            return
-        actual = await asyncio.to_thread(directory_root_identity, root)
-        if actual is None:
-            raise ProjectStorageMissing
-        if actual == expected:
-            return
-        now = datetime.now(UTC)
-        async with self._sessions() as session:
-            row = await session.scalar(
-                select(ProjectOwnershipEvidence).where(
-                    ProjectOwnershipEvidence.workspace_id == workspace.id,
-                    ProjectOwnershipEvidence.project_id == project.id,
-                )
-            )
-            if row is not None and row.quarantined_at is None:
-                row.quarantined_at = now
-                row.quarantine_reason = "directory_replaced"
-                row.updated_at = now
-                await session.commit()
-        raise ProjectQuarantined
+        await self._ownership.verify_root_identity(workspace, project, root)
 
     def _validate_project_root(self, workspace: Workspace, project: Project) -> Path:
         """Derive the only permitted business root from persisted directory fields."""

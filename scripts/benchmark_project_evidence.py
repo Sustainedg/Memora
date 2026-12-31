@@ -134,7 +134,7 @@ def _worker_in_temp_root(
 ) -> dict[str, Any]:
     import httpx
     import memora.api.dependencies as deps
-    import memora.application.projects as pj
+    import memora.application.project_services.ownership as ownership_mod
     from fastapi.testclient import TestClient
     from memora.app import app
     from memora.application.agent_memory import AgentMemory
@@ -286,7 +286,7 @@ def _worker_in_temp_root(
             stack.enter_context(patch.object(asyncio.Lock, "acquire", traced_acquire))
             stack.enter_context(patch.object(asyncio.Lock, "release", traced_release))
 
-            real_manifest = pj.directory_manifest
+            real_manifest = ownership_mod.directory_manifest
             real_refresh = svc.refresh_ownership_evidence
             real_agent_update = AgentMemory.update
             real_fs_update = type(markdown_files).update
@@ -333,7 +333,9 @@ def _worker_in_temp_root(
                     }
                 return result
 
-            stack.enter_context(patch.object(pj, "directory_manifest", traced_manifest))
+            stack.enter_context(
+                patch.object(ownership_mod, "directory_manifest", traced_manifest)
+            )
             stack.enter_context(
                 patch.object(svc, "refresh_ownership_evidence", traced_refresh)
             )

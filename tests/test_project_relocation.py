@@ -2589,10 +2589,11 @@ class OwnershipQuarantineTests(ReassociationBase):
         marker = root / "替身.md"
         marker.write_text("已被替换", encoding="utf-8")
         with patch(
-            "memora.application.projects.directory_root_identity",
+            "memora.application.project_services.ownership.directory_root_identity",
             return_value=(999999, 999999),
-        ):
+        ) as patched_identity:
             body, text = await self.storage_view(workspace)
+            self.assertGreaterEqual(patched_identity.call_count, 1)
             entry = next(item for item in body["projects"] if item["id"] == project.id)
             self.assertEqual(entry["directory_status"], "conflict")
             self.assertIn("隔离", entry["hint"])
@@ -2648,11 +2649,12 @@ class OwnershipQuarantineTests(ReassociationBase):
         actor = await agents.authenticate(credential["token"])
         memory = AgentMemory(agents, actor)
         with patch(
-            "memora.application.projects.directory_root_identity",
+            "memora.application.project_services.ownership.directory_root_identity",
             return_value=(888888, 888888),
-        ):
+        ) as patched_identity:
             with self.assertRaises(ProjectQuarantined):
                 await memory.create(project.id, "agent.md", "不应写入")
+            self.assertGreaterEqual(patched_identity.call_count, 1)
             self.assertFalse((root / "agent.md").exists())
             self.assertEqual(marker.read_text(encoding="utf-8"), "替换内容")
             evidence = await self.evidence(project.id)
