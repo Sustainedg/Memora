@@ -2,7 +2,7 @@
 
 - 状态：已实施（S0 起草，S1–S1.4 重建并冻结，S2 按本 ADR 退役后台写入；离线门禁、真实 PostgreSQL 与真实 CLI 复核通过；真实 BM 跨版本迁移、浏览器和双平台 CI 仍按计划分阶段验收）
 - 日期：2026-12-26
-- 关联：`docs/任务计划/architecture-remediation-plan.md`、ADR-0002、ADR-0011、ADR-0017
+- 关联：Obsidian `项目文档/Memora/plans/archive/2026-12-31-architecture-remediation-plan.md`（已迁出仓库）、ADR-0002、ADR-0011、ADR-0017
 - 取代：ADR-0002 与 ADR-0017 中允许管理员通过 Web 接口主动发起安装/升级、手动重试和取消引擎任务的条款；其余约束（非重放、恢复点、维护阻断、锁定版本、独立 venv、候选切换）继续有效
 
 ## 背景

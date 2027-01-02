@@ -553,7 +553,7 @@ docker compose up -d
 ├─ frontend/             # 前端界面（Vue 3 / TypeScript / Vite）
 ├─ compat/               # 改名兼容层（旧包名仍可 import）
 ├─ tests/                # 自动化测试
-├─ docs/                 # 功能文档 / 任务计划 / decisions (ADR)
+├─ docs/                 # 功能文档 / decisions (ADR)
 ├─ Dockerfile
 ├─ compose.yaml
 └─ pyproject.toml

@@ -2,7 +2,7 @@
 
 - 状态：已实施（P0–P5，基线 `33ca8b3` 之后）；离线回归与静态门禁已验证，真实 Docker 构建与真实 PyPI 安装未在本次执行
 - 日期：2026-12-26
-- 关联：`docs/任务计划/pinned-engine-delivery-plan.md`、ADR-0002、ADR-0011、ADR-0015
+- 关联：Obsidian `项目文档/Memora/plans/archive/2026-12-29-pinned-engine-delivery-plan.md`（已迁出仓库）、ADR-0002、ADR-0011、ADR-0015
 
 ## 背景
 
