@@ -19,6 +19,7 @@ from memora.infrastructure.engines.basic_memory.config_store import (
 )
 from memora.infrastructure.engines.basic_memory.runtime import BasicMemoryRuntime
 from memora.infrastructure.engines.basic_memory.storage import storage_for_scope
+from memora.infrastructure.project_storage import prepare_engine_paths
 from memora.infrastructure.runtime.environments import RuntimeSelectionInvalid
 from memora.infrastructure.runtime.packages import runtime_python
 
@@ -83,15 +84,17 @@ class BasicMemoryIndexingAdapter:
         self, storage: object, config: EmbeddingProbeConfig
     ) -> None:
         python = await self._python()
+        await asyncio.to_thread(prepare_engine_paths, storage)  # type: ignore[arg-type]
         environment = BasicMemoryRuntime.workspace_environment(storage)  # type: ignore[arg-type]
         process = await asyncio.create_subprocess_exec(
             str(python),
             str(_WORKER),
-            str(storage.users_dir),
+            str(storage.users_dir),  # type: ignore[attr-defined]
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
             env=environment,
+            cwd=str(storage.runtime_dir),  # type: ignore[attr-defined]
         )
         request = {
             "action": "test",
@@ -129,15 +132,17 @@ class BasicMemoryIndexingAdapter:
         import json
 
         python = await self._python()
+        await asyncio.to_thread(prepare_engine_paths, storage)  # type: ignore[arg-type]
         environment = BasicMemoryRuntime.workspace_environment(storage)  # type: ignore[arg-type]
         process = await asyncio.create_subprocess_exec(
             str(python),
             str(_WORKER),
-            str(storage.users_dir),
+            str(storage.users_dir),  # type: ignore[attr-defined]
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
             env=environment,
+            cwd=str(storage.runtime_dir),  # type: ignore[attr-defined]
         )
         try:
             payload = {"action": "index", "project": project, "full": full}

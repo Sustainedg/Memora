@@ -526,6 +526,7 @@ class BasicMemoryRuntime(EngineRuntimePort):
                         stdout=asyncio.subprocess.PIPE,
                         stderr=log,
                         env=self.workspace_environment(storage),
+                        cwd=str(storage.runtime_dir),
                         creationflags=(
                             subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
                         ),

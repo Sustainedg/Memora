@@ -58,6 +58,7 @@ class PinnedConstantTests(unittest.TestCase):
         self.assertEqual(match.group(1), environments.PINNED_ENGINE_VERSION)
         self.assertIn("MEMORA_BUNDLED_ENGINE_DIR=/opt/memora-engine", dockerfile)
         self.assertIn("basic-memory==${BASIC_MEMORY_VERSION}", dockerfile)
+        self.assertIn("chmod -R a+rX /app", dockerfile)
 
     def test_pip_cache_directory_is_managed_under_data_root(self):
         folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)

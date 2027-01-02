@@ -133,5 +133,88 @@ class EngineStartLockTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(manager.switch_maintenance_active())
 
 
+class EngineSubprocessCwdTests(unittest.IsolatedAsyncioTestCase):
+    """Engine subprocesses must not inherit /app (or a repo root with pyproject.toml)."""
+
+    async def test_runtime_and_indexing_subprocesses_use_managed_runtime_dir_as_cwd(
+        self,
+    ) -> None:
+        from memora.domain.engine import EmbeddingProbeConfig
+        from memora.infrastructure.engines.basic_memory.config_store import (
+            BasicMemoryConfigStore,
+        )
+        from memora.infrastructure.engines.basic_memory.indexing_adapter import (
+            BasicMemoryIndexingAdapter,
+        )
+        from memora.infrastructure.engines.basic_memory.runtime import (
+            BasicMemoryRuntime,
+        )
+        from memora.infrastructure.project_storage import (
+            SharedEngineStorage,
+            ensure_shared_layout,
+        )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = await asyncio.to_thread(lambda: Path(temporary).resolve())
+            storage = SharedEngineStorage.for_root(root)
+            ensure_shared_layout(storage)
+            fake_python = root / "venv" / "bin" / "python"
+            fake_python.parent.mkdir(parents=True, exist_ok=True)
+            fake_python.write_text("", encoding="utf-8")
+
+            recorded_cwds: list[tuple[str, str | None]] = []
+
+            class _FakeStdout:
+                async def readline(self) -> bytes:
+                    return b"0\n"
+
+            class _FakeProcess:
+                def __init__(self, stdout_bytes: bytes = b'{"status":"connected"}'):
+                    self.returncode: int | None = 0
+                    self.pid = 424242
+                    self.stdout = _FakeStdout()
+                    self._stdout_bytes = stdout_bytes
+
+                async def communicate(self, _input: bytes | None = None):
+                    return (self._stdout_bytes, b"")
+
+                async def wait(self) -> int:
+                    return 0
+
+                def terminate(self) -> None:
+                    self.returncode = 0
+
+                def kill(self) -> None:
+                    self.returncode = -9
+
+            async def fake_exec(*args, **kwargs):
+                recorded_cwds.append((str(args[1]), kwargs.get("cwd")))
+                return _FakeProcess()
+
+            runtime = BasicMemoryRuntime(root)
+            runtime.runtime_python = lambda _root: fake_python
+            adapter = BasicMemoryIndexingAdapter(
+                runtime, BasicMemoryConfigStore(root), data_root=root
+            )
+            probe = EmbeddingProbeConfig(
+                provider="openai",
+                model="test-model",
+                dimensions=1024,
+                api_key="test-key",
+                api_base="https://example.invalid/v1",
+            )
+
+            with patch.object(asyncio, "create_subprocess_exec", side_effect=fake_exec):
+                await adapter.check_storage(storage, probe)
+                await adapter.rebuild_storage(storage, "main", full=False)
+                # Also verify runtime_server.py passes storage.runtime_dir as cwd.
+                await runtime.ensure_api_server(storage, root)
+
+            self.assertTrue(storage.runtime_dir.is_dir())
+            self.assertEqual(len(recorded_cwds), 3)
+            for script, cwd in recorded_cwds:
+                self.assertEqual(cwd, str(storage.runtime_dir), script)
+
+
 if __name__ == "__main__":
     unittest.main()

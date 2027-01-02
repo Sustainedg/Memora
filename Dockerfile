@@ -28,6 +28,7 @@ RUN pip install --no-cache-dir . \
          /opt/memora-engine/bin/python -m pip install --no-cache-dir --timeout 60 --retries 5 "basic-memory==${BASIC_MEMORY_VERSION}"; \
        fi \
     && /opt/memora-engine/bin/python -c "import basic_memory" \
+    && chmod -R a+rX /app \
     && chown -R root:root /opt/memora-engine \
     && chmod -R a+rX /opt/memora-engine
 USER platform
